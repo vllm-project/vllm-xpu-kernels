@@ -19,12 +19,17 @@
 
 namespace vllm {
 inline namespace VLLM_QUANT_KERNEL_NS {
-template <typename scalar_t, typename out_t, int CPT, bool CLAMP = false>
+template <
+    typename scalar_t,
+    typename out_t,
+    int CPT,
+    bool CLAMP = false,
+    typename scale_t = float>
 class silu_and_mul_per_block_quant_kernel {
  public:
   silu_and_mul_per_block_quant_kernel(
       out_t* __restrict__ out_,
-      float* __restrict__ scales_,
+      scale_t* __restrict__ scales_,
       const scalar_t* __restrict__ input_,
       const float* scale_ub_,
       const int hidden_size_,
@@ -133,7 +138,7 @@ class silu_and_mul_per_block_quant_kernel {
           const int64_t scale_idx =
               static_cast<int64_t>(token_idx) * scale_stride_token +
               static_cast<int64_t>(g_idx) * scale_stride_group;
-          scales[scale_idx] = group_scale;
+          scales[scale_idx] = mx::encode_scale<scale_t>(group_scale);
         }
       }
 
@@ -154,7 +159,7 @@ class silu_and_mul_per_block_quant_kernel {
 
  private:
   out_t* __restrict__ out;
-  float* __restrict__ scales;
+  scale_t* __restrict__ scales;
   const scalar_t* __restrict__ input;
   const float* scale_ub;
   const int hidden_size;
@@ -169,12 +174,17 @@ class silu_and_mul_per_block_quant_kernel {
 
 // MXFP8, one lane per 16-byte vector of the output. kMoE selects the routed
 // MoE scale surface; row- vs column-major is a uniform runtime switch.
-template <typename scalar_t, typename out_t, bool kMoE, bool CLAMP = false>
+template <
+    typename scalar_t,
+    typename out_t,
+    bool kMoE,
+    bool CLAMP = false,
+    typename scale_t = float>
 class silu_and_mul_mxfp8_quant_kernel {
  public:
   silu_and_mul_mxfp8_quant_kernel(
       out_t* __restrict__ out_,
-      float* __restrict__ scales_,
+      scale_t* __restrict__ scales_,
       const scalar_t* __restrict__ input_,
       const int num_vecs_,
       const int vecs_per_row_,
@@ -224,16 +234,30 @@ class silu_and_mul_mxfp8_quant_kernel {
     absmax = mx::group_absmax(item.get_sub_group(), absmax, mx::kLanesPerGroup);
     float inv_scale;
     const float y_s = mx::mxfp8_scale<out_t>(absmax, inv_scale);
+    if constexpr (!kMoE && std::is_same_v<scale_t, uint8_t>) {
+      // col_major is uniform, so the whole sub-group takes this branch.
+      if (!col_major) {
+        // Byte-sized scattered scale stores are slow; pack the 4 consecutive
+        // group scales held by lanes v, v+4, v+8, v+12 into one uint32 store.
+        mx::store_e8m0_row_major_packed(
+            item.get_sub_group(), scales, v, num_vecs, y_s);
+        if (!active) return;
+        reinterpret_cast<mx::fp8x8_t*>(out)[v] =
+            mx::mxfp8_pack8<out_t>(res, inv_scale);
+        return;
+      }
+    }
     if (!active) return;
 
     if (col % mx::kLanesPerGroup == 0) {
       if constexpr (kMoE) {
         moe_layout.store(token, col / mx::kLanesPerGroup, y_s);
       } else if (col_major) {
-        scales[(col / mx::kLanesPerGroup) * num_tokens + token] = y_s;
+        scales[(col / mx::kLanesPerGroup) * num_tokens + token] =
+            mx::encode_scale<scale_t>(y_s);
       } else {
         // Row-major: group v / 4.
-        scales[v / mx::kLanesPerGroup] = y_s;
+        scales[v / mx::kLanesPerGroup] = mx::encode_scale<scale_t>(y_s);
       }
     }
     reinterpret_cast<mx::fp8x8_t*>(out)[v] =
@@ -245,7 +269,7 @@ class silu_and_mul_mxfp8_quant_kernel {
   const int num_vecs;
   const int vecs_per_row;
   out_t* __restrict__ out;
-  float* __restrict__ scales;
+  scale_t* __restrict__ scales;
   const int num_tokens;
   const MoEScaleLayout moe_layout;
   const bool col_major;
@@ -276,9 +300,15 @@ void silu_and_mul_per_block_quant(
       "input must be float16 or bfloat16");
   TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+  const bool scale_is_e8m0 = !expert_scale_desc.has_value() &&
+                             scales.scalar_type() == torch::kFloat8_e8m0fnu;
   TORCH_CHECK(
-      expert_scale_desc.has_value() || scales.dtype() == torch::kFloat32,
-      "scales must be float32");
+      expert_scale_desc.has_value() || scale_is_e8m0 ||
+          scales.dtype() == torch::kFloat32,
+      "scales must be float32 or float8_e8m0fnu");
+  TORCH_CHECK(
+      !scale_is_e8m0 || (scale_ue8m0 && out.dtype() != torch::kInt8),
+      "float8_e8m0fnu scales require scale_ue8m0=true and an FP8 output");
   TORCH_CHECK(
       !expert_scale_desc.has_value() || scale_ue8m0,
       "expert_scale_desc emits raw e8m0 scales, so scale_ue8m0 must be set");
@@ -317,6 +347,12 @@ void silu_and_mul_per_block_quant(
                                          : scales.size(0) == num_tokens),
       "scales must have logical shape [num_tokens, num_groups], or "
       "[padded_scale_rows, num_groups] with expert_scale_desc");
+  TORCH_CHECK(
+      !scale_is_e8m0 || (scales.dim() == 2 &&
+                         (is_scale_transposed ? scales.t().is_contiguous()
+                                              : scales.is_contiguous())),
+      "float8_e8m0fnu scales must be row-major or column-major per "
+      "is_scale_transposed");
 
   const float limit = vllm::swiglu_limit_value(swiglu_limit);
   if (num_tokens == 0) return;
@@ -348,10 +384,9 @@ void silu_and_mul_per_block_quant(
           using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
           const auto* input_ptr =
               reinterpret_cast<const sycl_t*>(input.data_ptr<scalar_t>());
-          float* scales_ptr =
-              moe_layout.enabled() ? nullptr : scales.data_ptr<float>();
-          auto launch = [&](auto out_ptr, auto moe_tag) {
+          auto launch = [&](auto out_ptr, auto moe_tag, auto* scales_ptr) {
             using out_t = std::remove_pointer_t<decltype(out_ptr)>;
+            using scale_t = std::remove_pointer_t<decltype(scales_ptr)>;
             vllm::dispatch_swiglu_limit(limit, [&](auto clamp_tag) {
               queue.submit([&](sycl::handler& h) {
                 h.parallel_for(
@@ -360,7 +395,8 @@ void silu_and_mul_per_block_quant(
                         sycl_t,
                         out_t,
                         decltype(moe_tag)::value,
-                        decltype(clamp_tag)::value>(
+                        decltype(clamp_tag)::value,
+                        scale_t>(
                         out_ptr,
                         scales_ptr,
                         input_ptr,
@@ -375,9 +411,14 @@ void silu_and_mul_per_block_quant(
           };
           auto dispatch = [&](auto out_ptr) {
             if (moe_layout.enabled()) {
-              launch(out_ptr, std::true_type{});
+              launch(out_ptr, std::true_type{}, static_cast<float*>(nullptr));
+            } else if (scale_is_e8m0) {
+              launch(
+                  out_ptr,
+                  std::false_type{},
+                  reinterpret_cast<uint8_t*>(scales.data_ptr()));
             } else {
-              launch(out_ptr, std::false_type{});
+              launch(out_ptr, std::false_type{}, scales.data_ptr<float>());
             }
           };
           if (out.dtype() == torch::kFloat8_e4m3fn) {
@@ -403,11 +444,10 @@ void silu_and_mul_per_block_quant(
         using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
         const auto* input_ptr =
             reinterpret_cast<const sycl_t*>(input.data_ptr<scalar_t>());
-        float* scales_ptr =
-            moe_layout.enabled() ? nullptr : scales.data_ptr<float>();
 
-        auto launch = [&](auto out_ptr, auto cpt_tag) {
+        auto launch = [&](auto out_ptr, auto cpt_tag, auto* scales_ptr) {
           using out_t = std::remove_pointer_t<decltype(out_ptr)>;
+          using scale_t = std::remove_pointer_t<decltype(scales_ptr)>;
           vllm::dispatch_swiglu_limit(limit, [&](auto clamp_tag) {
             // The clamped path is rare, so it only gets the CPT = 1
             // instantiation (binary size).
@@ -422,7 +462,8 @@ void silu_and_mul_per_block_quant(
                       sycl_t,
                       out_t,
                       CPT,
-                      decltype(clamp_tag)::value>(
+                      decltype(clamp_tag)::value,
+                      scale_t>(
                       out_ptr,
                       scales_ptr,
                       input_ptr,
@@ -440,12 +481,27 @@ void silu_and_mul_per_block_quant(
         };
 
         auto dispatch = [&](auto out_ptr) {
+          using out_t = std::remove_pointer_t<decltype(out_ptr)>;
           vllm::dispatch_quant_chunks(
               num_tokens,
               num_chunks,
               chunks_per_group,
               eu_count,
-              [&](auto cpt_tag) { launch(out_ptr, cpt_tag); });
+              [&](auto cpt_tag) {
+                if constexpr (!std::is_same_v<out_t, int8_t>) {
+                  if (scale_is_e8m0) {
+                    launch(
+                        out_ptr,
+                        cpt_tag,
+                        reinterpret_cast<uint8_t*>(scales.data_ptr()));
+                    return;
+                  }
+                }
+                launch(
+                    out_ptr,
+                    cpt_tag,
+                    moe_layout.enabled() ? nullptr : scales.data_ptr<float>());
+              });
         };
 
         if (out.dtype() == torch::kFloat8_e4m3fn) {

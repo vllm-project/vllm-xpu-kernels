@@ -38,6 +38,50 @@ inline float group_absmax(sycl::sub_group sg, float v, int lanes) {
   return v;
 }
 
+// A power-of-two scale as stored in a float (identity) or e8m0 (uint8_t)
+// scale tensor; the e8m0 byte is the fp32 exponent field.
+template <typename scale_t>
+inline scale_t encode_scale(float pow2_scale) {
+  if constexpr (std::is_same_v<scale_t, float>) {
+    return pow2_scale;
+  } else {
+    static_assert(std::is_same_v<scale_t, uint8_t>);
+    return static_cast<uint8_t>(
+        (sycl::bit_cast<uint32_t>(pow2_scale) >> 23) & 0xFFu);
+  }
+}
+
+// Row-major e8m0 scale store: lane `v` (v % 32 == sub-group lane, L lanes per
+// group) owns group v / L of `scales`. Must be called by all lanes of the
+// sub-group (including inactive ones). Lanes with v % (4 * L) == 0 write the
+// 4 consecutive group scales as one uint32 when aligned and fully in range,
+// else fall back to byte stores. Avoids slow scattered byte stores.
+template <int L = kLanesPerGroup>
+inline void store_e8m0_row_major_packed(
+    sycl::sub_group sg,
+    uint8_t* __restrict__ scales,
+    int v,
+    int num_vecs,
+    float y_s) {
+  static_assert(4 * L <= 32);
+  const uint32_t b0 = encode_scale<uint8_t>(y_s);
+  const uint32_t b1 = sycl::shift_group_left(sg, b0, L);
+  const uint32_t b2 = sycl::shift_group_left(sg, b0, 2 * L);
+  const uint32_t b3 = sycl::shift_group_left(sg, b0, 3 * L);
+  if (v >= num_vecs || v % (4 * L) != 0) return;
+  const int g = v / L;
+  const int num_groups = num_vecs / L;
+  if (g + 4 <= num_groups && (reinterpret_cast<uintptr_t>(scales) & 3u) == 0) {
+    reinterpret_cast<uint32_t*>(scales)[g / 4] =
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  } else {
+    const uint32_t b[4] = {b0, b1, b2, b3};
+    for (int i = 0; i < 4 && g + i < num_groups; ++i) {
+      scales[g + i] = static_cast<uint8_t>(b[i]);
+    }
+  }
+}
+
 template <typename fp8_t>
 inline float mxfp8_scale(float absmax, float& inv_scale) {
   const float y = sycl::fmax(
