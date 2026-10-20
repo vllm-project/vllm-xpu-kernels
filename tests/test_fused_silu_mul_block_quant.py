@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 import tests.register_ops as ops
+from tests.ops.mx_utils import e8m0_bits
 from tests.utils import seed_everything
 
 DTYPES = [torch.float16, torch.bfloat16]
@@ -53,6 +54,22 @@ MINI_PYTEST_PARAMS = {
         "hidden_size": [1024],
         "batch_size": [1],
         "device": [XPU_DEVICES[0]],
+    },
+    "test_silu_and_mul_mxfp8_quant": {
+        "num_tokens, hidden_size": [(1, 32), (7, 96)],
+        "quant_dtype": [torch.float8_e4m3fn],
+        "dtype": [torch.bfloat16],
+        "device": [XPU_DEVICES[0]],
+    },
+    "test_silu_and_mul_per_block_quant_e8m0_scales": {
+        "num_tokens, hidden_size": [(1, 32), (83, 1024)],
+        "group_size": [32, 128],
+        "quant_dtype": [torch.float8_e4m3fn],
+        "dtype": [torch.bfloat16],
+    },
+    "test_silu_and_mul_per_block_quant_e8m0_scales_unaligned": {
+        "num_tokens, hidden_size": [(5, 1536)],
+        "scale_offset": [1],
     },
 }
 
@@ -348,6 +365,119 @@ def test_silu_and_mul_per_block_quant_swiglu_limit_disabled(swiglu_limit):
                                ref_out.view(torch.uint8),
                                atol=0,
                                rtol=0)
+
+
+def _run_per_block_quant_scale_dtype(x, group_size, quant_dtype,
+                                     is_scale_transposed, scale_dtype):
+    num_tokens, hidden = x.shape[0], x.shape[-1] // 2
+    out = torch.empty((num_tokens, hidden), dtype=quant_dtype)
+    num_groups = hidden // group_size
+    if is_scale_transposed:
+        scales = torch.empty((num_groups, num_tokens), dtype=scale_dtype).t()
+    else:
+        scales = torch.empty((num_tokens, num_groups), dtype=scale_dtype)
+    torch.ops._C.silu_and_mul_per_block_quant(out, x, scales, group_size, None,
+                                              is_scale_transposed, True)
+    return out, scales
+
+
+# group_size 32 takes the MXFP8 kernel, the others the generic one.
+@pytest.mark.parametrize("num_tokens, hidden_size", [(1, 32), (1, 1536),
+                                                     (1, 3072), (7, 96),
+                                                     (83, 1024), (300, 7168)])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+@pytest.mark.parametrize("quant_dtype",
+                         [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("is_scale_transposed", IS_SCALE_TRANSPOSED)
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_silu_and_mul_per_block_quant_e8m0_scales(
+    num_tokens: int,
+    hidden_size: int,
+    group_size: int,
+    quant_dtype: torch.dtype,
+    is_scale_transposed: bool,
+    dtype: torch.dtype,
+) -> None:
+    """e8m0 scales hold the exponents of the float32 ue8m0 scales."""
+    if hidden_size % group_size:
+        pytest.skip("hidden_size not divisible by group_size")
+    seed_everything(0)
+    torch.set_default_device(XPU_DEVICES[0])
+    x = torch.randn(num_tokens, hidden_size * 2, dtype=dtype)
+    x[:, ::97] *= 64
+    ref_q, ref_s = _run_per_block_quant_scale_dtype(x, group_size,
+                                                    quant_dtype,
+                                                    is_scale_transposed,
+                                                    torch.float32)
+    q, s = _run_per_block_quant_scale_dtype(x, group_size, quant_dtype,
+                                            is_scale_transposed,
+                                            torch.float8_e8m0fnu)
+    assert s.dtype == torch.float8_e8m0fnu
+    torch.testing.assert_close(q.view(torch.uint8),
+                               ref_q.view(torch.uint8),
+                               atol=0,
+                               rtol=0)
+    torch.testing.assert_close(s.contiguous().view(torch.uint8),
+                               e8m0_bits(ref_s),
+                               atol=0,
+                               rtol=0)
+    torch.testing.assert_close(s.float(), ref_s, atol=0, rtol=0)
+
+
+# Packed e8m0 stores with scale pointers that are not 4-byte aligned.
+@pytest.mark.parametrize("num_tokens, hidden_size", [(1, 96), (5, 1536),
+                                                     (83, 160)])
+@pytest.mark.parametrize("scale_offset", [1, 3])
+@torch.inference_mode()
+def test_silu_and_mul_per_block_quant_e8m0_scales_unaligned(
+        num_tokens: int, hidden_size: int, scale_offset: int) -> None:
+    seed_everything(0)
+    torch.set_default_device(XPU_DEVICES[0])
+    x = torch.randn(num_tokens, hidden_size * 2, dtype=torch.bfloat16)
+    x[:, ::97] *= 64
+    ref_q, ref_s = _run_per_block_quant_scale_dtype(x, 32,
+                                                    torch.float8_e4m3fn,
+                                                    False, torch.float32)
+    num_groups = hidden_size // 32
+    numel = num_tokens * num_groups
+    buf = torch.full((numel + scale_offset + 4, ), 0x55, dtype=torch.uint8)
+    scales = buf[scale_offset:scale_offset + numel].view(
+        torch.float8_e8m0fnu).view(num_tokens, num_groups)
+    out = torch.empty_like(ref_q)
+    torch.ops._C.silu_and_mul_per_block_quant(out, x, scales, 32, None, False,
+                                              True)
+    torch.testing.assert_close(out.view(torch.uint8),
+                               ref_q.view(torch.uint8),
+                               atol=0,
+                               rtol=0)
+    torch.testing.assert_close(scales.view(torch.uint8), e8m0_bits(ref_s),
+                               atol=0,
+                               rtol=0)
+    assert (buf[:scale_offset] == 0x55).all()
+    assert (buf[scale_offset + numel:] == 0x55).all()
+
+
+@torch.inference_mode()
+def test_silu_and_mul_per_block_quant_e8m0_scales_invalid() -> None:
+    torch.set_default_device(XPU_DEVICES[0])
+    x = torch.randn(4, 256, dtype=torch.bfloat16)
+    scales = torch.empty(4, 4, dtype=torch.float8_e8m0fnu)
+    for out_dtype, ue8m0 in ((torch.float8_e4m3fn, False),
+                             (torch.int8, True)):
+        out = torch.empty(4, 128, dtype=out_dtype)
+        with pytest.raises(RuntimeError, match="float8_e8m0fnu scales"):
+            torch.ops._C.silu_and_mul_per_block_quant(out, x, scales, 32,
+                                                      None, False, ue8m0)
+    # Layout must match is_scale_transposed.
+    out = torch.empty(4, 128, dtype=torch.float8_e4m3fn)
+    strided = torch.empty(4, 8, dtype=torch.float8_e8m0fnu)[:, ::2]
+    col_major = torch.empty(4, 4, dtype=torch.float8_e8m0fnu).t()
+    for bad, transposed in ((strided, False), (col_major, False),
+                            (scales, True)):
+        with pytest.raises(RuntimeError, match="row-major or column-major"):
+            torch.ops._C.silu_and_mul_per_block_quant(out, x, bad, 32, None,
+                                                      transposed, True)
 
 
 @pytest.mark.parametrize("swiglu_limit", [-1.0, float("nan")])
