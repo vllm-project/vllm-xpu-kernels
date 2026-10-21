@@ -97,6 +97,28 @@ launch_impl(sycl::queue queue, const RangeT& range, KernelT kernel) {
   });
 }
 
+// Attaches compile-time kernel properties (sub_group_size, grf_size, ...) to
+// an otherwise property-less kernel. The positional parallel_for overload
+// that takes a property list is deprecated, so properties are instead exposed
+// through the kernel functor itself, which both submission backends accept.
+template <typename KernelT, typename PropsT>
+struct KernelWithProps {
+  KernelT kernel;
+
+  // SFINAE-correct forwarding: the wrapper must advertise exactly the same
+  // call signatures as the wrapped kernel, otherwise the runtime's arity
+  // detection picks a form the kernel cannot accept (for example passing a
+  // kernel_handler to a kernel that does not take one).
+  template <typename... ArgsT>
+  auto operator()(ArgsT&&... args) const
+      -> decltype(std::declval<const KernelT&>()(
+          std::forward<ArgsT>(args)...)) {
+    return kernel(std::forward<ArgsT>(args)...);
+  }
+
+  auto get(syclexp::properties_tag) const { return PropsT{}; }
+};
+
 }  // namespace detail
 
 // Launch over a sycl::nd_range or a plain sycl::range.
@@ -108,6 +130,24 @@ template <typename KernelName = void, typename RangeT, typename KernelT>
 inline void sycl_kernel_submit(
     sycl::queue queue, const RangeT& range, const KernelT& kernel) {
   detail::launch_impl<KernelName>(queue, range, kernel);
+}
+
+// Same, with a compile-time kernel property list such as
+//   syclexp::properties{syclexp::sub_group_size<16>}
+template <
+    typename KernelName = void,
+    typename RangeT,
+    typename PropsT,
+    typename KernelT,
+    typename = std::enable_if_t<syclexp::is_property_list_v<PropsT>>>
+inline void sycl_kernel_submit(
+    sycl::queue queue,
+    const RangeT& range,
+    PropsT props,
+    const KernelT& kernel) {
+  (void)props;
+  detail::launch_impl<KernelName>(
+      queue, range, detail::KernelWithProps<KernelT, PropsT>{kernel});
 }
 
 // Launch over an nd_range built from separate global and local ranges.
