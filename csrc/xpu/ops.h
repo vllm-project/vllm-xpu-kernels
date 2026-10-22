@@ -455,6 +455,23 @@ void deepseek_fused_indexer_q_rope_fp8(
     torch::Tensor& q_fp8,
     torch::Tensor& weights_out);
 
+void deepseek_fused_indexer_qk_rope_fp8_cache(
+    const torch::Tensor& q,
+    const torch::Tensor& positions,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& index_weights,
+    double softmax_scale,
+    double head_scale,
+    torch::Tensor& q_fp8,
+    torch::Tensor& weights_out,
+    const torch::Tensor& k,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& k_norm_bias,
+    double k_norm_eps,
+    torch::Tensor& kv_cache,
+    const torch::Tensor& slot_mapping,
+    const std::optional<torch::Tensor>& k_out);
+
 void deepseek_fused_indexer_q_rope_mxfp4(
     const torch::Tensor& q,
     const torch::Tensor& positions,

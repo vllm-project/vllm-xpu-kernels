@@ -377,6 +377,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       torch::kXPU,
       &deepseek_fused_indexer_q_rope_fp8);
 
+  // Indexer Q prep above + K LayerNorm/RoPE/FP8 quant + paged-cache insert.
+  xpu_ops.def(
+      "deepseek_fused_indexer_qk_rope_fp8_cache(Tensor q, Tensor positions, "
+      "Tensor cos_sin_cache, Tensor index_weights, float softmax_scale, "
+      "float head_scale, Tensor! q_fp8, Tensor! weights_out, Tensor k, "
+      "Tensor k_norm_weight, Tensor k_norm_bias, float k_norm_eps, "
+      "Tensor! kv_cache, Tensor slot_mapping, Tensor!? k_out=None) -> ()");
+  xpu_ops.impl(
+      "deepseek_fused_indexer_qk_rope_fp8_cache",
+      torch::kXPU,
+      &deepseek_fused_indexer_qk_rope_fp8_cache);
+
   xpu_ops.def(
       "deepseek_fused_indexer_q_rope_mxfp4(Tensor q, Tensor positions, "
       "Tensor cos_sin_cache, Tensor index_weights, float softmax_scale, "
