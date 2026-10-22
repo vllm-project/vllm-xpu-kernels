@@ -101,7 +101,8 @@ void silu_and_mul_per_block_quant(
     bool is_scale_transposed,
     bool scale_ue8m0,
     std::optional<torch::Tensor> expert_scale_desc,
-    std::optional<double> swiglu_limit);
+    std::optional<double> swiglu_limit,
+    std::optional<torch::Tensor> num_valid_tokens);
 
 void silu_and_mul_mxfp4_quant(
     torch::Tensor& out,
@@ -204,7 +205,8 @@ void silu_and_mul_per_block_quant(
     bool is_scale_transposed,
     bool scale_ue8m0,
     std::optional<torch::Tensor> expert_scale_desc,
-    std::optional<double> swiglu_limit);
+    std::optional<double> swiglu_limit,
+    std::optional<torch::Tensor> num_valid_tokens);
 
 void silu_and_mul_mxfp4_quant(
     torch::Tensor& out,
@@ -431,7 +433,33 @@ void silu_and_mul_per_block_quant(
       is_scale_transposed,
       scale_ue8m0,
       expert_scale_desc,
-      swiglu_limit);
+      swiglu_limit,
+      std::nullopt);
+}
+
+void masked_silu_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const torch::Tensor& valid_token_counts,
+    std::optional<torch::Tensor> scale_ub,
+    bool is_scale_transposed,
+    bool scale_ue8m0,
+    std::optional<double> swiglu_limit) {
+  VLLM_QUANT_ROUTE(
+      silu_and_mul_per_block_quant,
+      input,
+      out,
+      input,
+      scales,
+      group_size,
+      scale_ub,
+      is_scale_transposed,
+      scale_ue8m0,
+      std::nullopt,
+      swiglu_limit,
+      valid_token_counts);
 }
 
 void silu_and_mul_mxfp4_quant(
