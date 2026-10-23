@@ -685,6 +685,7 @@ class RemapHiddenStatesFused {
     int rows_offset[TopK];
     int scale_block_off[TopK];
     int scale_block_ld[TopK];
+    int scale_block_rows[TopK];
 #pragma unroll
     for (int i = 0; i < TopK; ++i) {
       const int e = local_expert_id[i];
@@ -694,14 +695,17 @@ class RemapHiddenStatesFused {
           scale_block_off[i] = expert_pad_cumsum_ptr[e];
           scale_block_ld[i] =
               expert_pad_cumsum_ptr[e + 1] - expert_pad_cumsum_ptr[e];
+          scale_block_rows[i] = expert_cumsum_ptr[e + 1] - expert_cumsum_ptr[e];
         } else {
           scale_block_off[i] = 0;
           scale_block_ld[i] = 0;
+          scale_block_rows[i] = 0;
         }
       } else {
         rows_offset[i] = -1;
         scale_block_off[i] = 0;
         scale_block_ld[i] = 0;
+        scale_block_rows[i] = 0;
       }
     }
 
@@ -752,6 +756,13 @@ class RemapHiddenStatesFused {
                 static_cast<int64_t>(scale_block_off[i]) * scaled_hidden_size +
                 static_cast<int64_t>(k) * scale_block_ld[i] + local_row[i];
             remapped_hidden_states_scales[dst] = data;
+            // The expert's last row also zeroes the column's M padding, so
+            // the surface needs no zero fill before this kernel.
+            if (local_row[i] == scale_block_rows[i] - 1) {
+              for (int m = scale_block_rows[i]; m < scale_block_ld[i]; ++m) {
+                remapped_hidden_states_scales[dst + (m - local_row[i])] = TS(0);
+              }
+            }
           }
         }
       } else {
@@ -949,6 +960,13 @@ class ScaleRemap {
                 hidden_states_scales
                     [static_cast<int64_t>(orig_row[mi]) * scaled_hidden_size +
                      k0 + kk];
+          }
+          // Only the tile holding the expert's last row reaches here with
+          // padding after it; zero it so no fill is needed beforehand.
+          if (m_start + m_cnt == rows_e) {
+            for (int m = rows_e; m < ld; ++m) {
+              remapped_hidden_states_scales[dst_col_base + m] = TS(0);
+            }
           }
         }
       }
