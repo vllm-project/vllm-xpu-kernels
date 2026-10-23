@@ -1,6 +1,8 @@
 #pragma once
 #include <sycl/sycl.hpp>
 #include "xpu/rand/heads/DistributionTemplates.h"
+#include "sycl_launch.h"
+#include "radix_pivot.hpp"
 
 namespace TopkToppSamplerImpl {
 
@@ -278,8 +280,10 @@ struct random_sampler_only_kernel {
 };
 
 template <LogprobsMode logprobs_mode>
-struct top_k_only_kernel {
+struct top_k_only_kernel : public vllm::xpu::SyclKernelConfigConvention {
  public:
+  void sycl_ker_config_convention(sycl::handler& cgh) { slm.init(cgh); }
+
   static constexpr int sub_group_size = 16;
   static constexpr int group_size = 512;
   static constexpr int VEC_SIZE = 4;
@@ -375,6 +379,7 @@ struct top_k_only_kernel {
 
     // low, high, sample mean/std (for outlier pivot estimate) and max value
     // for softmax.
+    bool unordered = false;
     float sum_logit = 0.0f;
     float sum_sq_logit = 0.0f;
     int finite_count = 0;
@@ -388,7 +393,10 @@ struct top_k_only_kernel {
       for (int e = 0; e < VEC_SIZE; ++e) {
         float logit = local_data[e];
 
-        if (!sycl::isfinite(logit)) continue;
+        if (!sycl::isfinite(logit)) {
+          unordered |= logit != -INFINITY;
+          continue;
+        }
 
         sum_logit += logit;
         sum_sq_logit += logit * logit;
@@ -414,7 +422,10 @@ struct top_k_only_kernel {
       for (int e = 0; e < remained_vec_size; ++e) {
         float logit = local_data[e];
 
-        if (!sycl::isfinite(logit)) continue;
+        if (!sycl::isfinite(logit)) {
+          unordered |= logit != -INFINITY;
+          continue;
+        }
 
         sum_logit += logit;
         sum_sq_logit += logit * logit;
@@ -430,6 +441,7 @@ struct top_k_only_kernel {
       }
     }
 
+    const float thread_max = static_cast<float>(high);
     low = sycl::reduce_over_group(group, low, sycl::minimum<>());
     high = sycl::reduce_over_group(group, high, sycl::maximum<>());
     sum_logit = sycl::reduce_over_group(group, sum_logit, sycl::plus<>());
@@ -442,6 +454,23 @@ struct top_k_only_kernel {
       max_softmax_value = INFINITY;
     }
 
+    // Radix select finds the exact pivot in a few passes; the outlier
+    // estimate and bisection below only run when it declines the row.
+    bool found = false;
+    if ((top_k_value != vocab_size) &&
+        (sycl::isfinite(low) && sycl::isfinite(high))) {
+      found = radix_pivot::find_pivot(
+          item,
+          slm,
+          logits_ptr,
+          handle_size,
+          top_k_value,
+          thread_max,
+          unordered,
+          low,
+          pivot);
+    }
+
     // Estimate an outlier pivot from the Gaussian statistics and gather logits
     // above it into this work-item's slice of the scratch buffer. When the
     // estimate captures at least top_k_value elements the pivot search scans
@@ -450,7 +479,7 @@ struct top_k_only_kernel {
     bool use_outliers = false;
     int outlier_size = 0;
     float outlier_pivot = -INFINITY;
-    if ((top_k_value != vocab_size) &&
+    if (!found && (top_k_value != vocab_size) &&
         (sycl::isfinite(low) && sycl::isfinite(high)) && finite_count > 0) {
       float mean = sum_logit / finite_count;
       float var = sum_sq_logit / finite_count - mean * mean;
@@ -511,7 +540,7 @@ struct top_k_only_kernel {
         (outlier_size > 0) && (outlier_remained != VEC_SIZE);
 
     // topk
-    if ((top_k_value != vocab_size) &&
+    if (!found && (top_k_value != vocab_size) &&
         (sycl::isfinite(low) && sycl::isfinite(high))) {
       if (use_outliers) {
         low = outlier_pivot;
@@ -736,6 +765,7 @@ struct top_k_only_kernel {
   const int64_t seed;
   const int64_t offset;
   const float lambda;
+  radix_pivot::Slm slm;
 };
 
 template <LogprobsMode logprobs_mode>
@@ -1105,8 +1135,10 @@ struct top_p_only_kernel {
 };
 
 template <LogprobsMode logprobs_mode>
-struct top_k_top_p_kernel {
+struct top_k_top_p_kernel : public vllm::xpu::SyclKernelConfigConvention {
  public:
+  void sycl_ker_config_convention(sycl::handler& cgh) { slm.init(cgh); }
+
   static constexpr int sub_group_size = 16;
   static constexpr int group_size = 512;
   static constexpr int VEC_SIZE = 4;
@@ -1205,6 +1237,7 @@ struct top_k_top_p_kernel {
     // low, high, sample mean/std (for outlier pivot estimate) and max value
     // for softmax. mean/std are computed from this work-item's slice and then
     // reduced over the group; this approximates the full-row statistics.
+    bool unordered = false;
     float sum_logit = 0.0f;
     float sum_sq_logit = 0.0f;
     int finite_count = 0;
@@ -1218,7 +1251,10 @@ struct top_k_top_p_kernel {
       for (int e = 0; e < VEC_SIZE; ++e) {
         float logit = local_data[e];
 
-        if (!sycl::isfinite(logit)) continue;
+        if (!sycl::isfinite(logit)) {
+          unordered |= logit != -INFINITY;
+          continue;
+        }
 
         sum_logit += logit;
         sum_sq_logit += logit * logit;
@@ -1244,7 +1280,10 @@ struct top_k_top_p_kernel {
       for (int e = 0; e < remained_vec_size; ++e) {
         float logit = local_data[e];
 
-        if (!sycl::isfinite(logit)) continue;
+        if (!sycl::isfinite(logit)) {
+          unordered |= logit != -INFINITY;
+          continue;
+        }
 
         sum_logit += logit;
         sum_sq_logit += logit * logit;
@@ -1260,6 +1299,7 @@ struct top_k_top_p_kernel {
       }
     }
 
+    const float thread_max = static_cast<float>(high_k);
     low_k = sycl::reduce_over_group(group, low_k, sycl::minimum<>());
     high_k = sycl::reduce_over_group(group, high_k, sycl::maximum<>());
     sum_logit = sycl::reduce_over_group(group, sum_logit, sycl::plus<>());
@@ -1272,6 +1312,23 @@ struct top_k_top_p_kernel {
       max_softmax_value = INFINITY;
     }
 
+    // Radix select finds the exact pivot in a few passes; the outlier
+    // estimate and bisection below only run when it declines the row.
+    bool found = false;
+    if ((top_k_value != vocab_size) &&
+        (sycl::isfinite(low_k) && sycl::isfinite(high_k))) {
+      found = radix_pivot::find_pivot(
+          item,
+          slm,
+          logits_ptr,
+          handle_size,
+          top_k_value,
+          thread_max,
+          unordered,
+          low_k,
+          pivot_k);
+    }
+
     // Estimate an outlier pivot from the Gaussian statistics and gather the
     // logits above it into this work-item's own slice of the scratch buffer.
     // If the estimate captures at least top_k_value elements, the pivot binary
@@ -1282,7 +1339,7 @@ struct top_k_top_p_kernel {
     bool use_outliers = false;
     int outlier_size = 0;
     float outlier_pivot = -INFINITY;
-    if ((top_k_value != vocab_size) &&
+    if (!found && (top_k_value != vocab_size) &&
         (sycl::isfinite(low_k) && sycl::isfinite(high_k)) && finite_count > 0) {
       float mean = sum_logit / finite_count;
       float var = sum_sq_logit / finite_count - mean * mean;
@@ -1343,7 +1400,7 @@ struct top_k_top_p_kernel {
         (outlier_size > 0) && (outlier_remained != VEC_SIZE);
 
     // topk
-    if ((top_k_value != vocab_size) &&
+    if (!found && (top_k_value != vocab_size) &&
         (sycl::isfinite(low_k) && sycl::isfinite(high_k))) {
       int pivot_count_k = top_k_value;
       if (use_outliers) {
@@ -1659,6 +1716,7 @@ struct top_k_top_p_kernel {
   const int64_t seed;
   const int64_t offset;
   const float lambda;
+  radix_pivot::Slm slm;
 };
 
 template <LogprobsMode logprobs_mode>
@@ -1680,21 +1738,20 @@ void topk_topp_sampler_kernel_launcher(
     // launch top_k_only_kernel
     using KERNEL_TOPK_ONLY = top_k_only_kernel<logprobs_mode>;
     auto range = KERNEL_TOPK_ONLY::get_nd_range(batch_size, vocab_size);
-    queue.submit([&](sycl::handler& cgh) {
-      KERNEL_TOPK_ONLY task(
-          random_sampled,
-          logits_to_return,
-          logits,
-          buffer,
-          top_k,
-          seed_offsets,
-          batch_size,
-          vocab_size,
-          seed,
-          offset,
-          lambda);
-      cgh.parallel_for(range, task);
-    });
+    // SLM for the radix pivot is set up by sycl_ker_config_convention.
+    KERNEL_TOPK_ONLY task(
+        random_sampled,
+        logits_to_return,
+        logits,
+        buffer,
+        top_k,
+        seed_offsets,
+        batch_size,
+        vocab_size,
+        seed,
+        offset,
+        lambda);
+    vllm::xpu::sycl_kernel_submit(queue, range, task);
   } else if (top_k == nullptr && top_p != nullptr) {
     // launch top_p_only_kernel
     using KERNEL_TOPP_ONLY = top_p_only_kernel<logprobs_mode>;
@@ -1717,22 +1774,21 @@ void topk_topp_sampler_kernel_launcher(
     // launch top_k_top_p_kernel
     using KERNEL_TOPK_TOPP = top_k_top_p_kernel<logprobs_mode>;
     auto range = KERNEL_TOPK_TOPP::get_nd_range(batch_size, vocab_size);
-    queue.submit([&](sycl::handler& cgh) {
-      KERNEL_TOPK_TOPP task(
-          random_sampled,
-          logits_to_return,
-          logits,
-          buffer,
-          top_k,
-          top_p,
-          seed_offsets,
-          batch_size,
-          vocab_size,
-          seed,
-          offset,
-          lambda);
-      cgh.parallel_for(range, task);
-    });
+    // SLM for the radix pivot is set up by sycl_ker_config_convention.
+    KERNEL_TOPK_TOPP task(
+        random_sampled,
+        logits_to_return,
+        logits,
+        buffer,
+        top_k,
+        top_p,
+        seed_offsets,
+        batch_size,
+        vocab_size,
+        seed,
+        offset,
+        lambda);
+    vllm::xpu::sycl_kernel_submit(queue, range, task);
   } else {
     // launch random_sampler_only_kernel
     using KERNEL_SAMPLER_ONLY = random_sampler_only_kernel<logprobs_mode>;

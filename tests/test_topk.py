@@ -17,8 +17,9 @@ MINI_PYTEST_PARAMS = {
 
 @pytest.mark.parametrize("n_token", [1, 33, 40, 64, 1031])
 @pytest.mark.parametrize("n_hidden", [1024])
-@pytest.mark.parametrize("n_expert", [16, 192, 256, 384, 512, 1024])
-@pytest.mark.parametrize("topk", [2, 3, 4, 5, 8, 10])
+@pytest.mark.parametrize("n_expert",
+                         [16, 32, 64, 128, 192, 256, 384, 512, 1024])
+@pytest.mark.parametrize("topk", [2, 3, 4, 5, 6, 8, 10])
 @pytest.mark.parametrize("renormalize", [True, False])
 @pytest.mark.parametrize("has_bias", [True, False])
 @pytest.mark.parametrize("dtype",
@@ -201,8 +202,8 @@ def test_fused_topk_padding(n_token: int, n_expert: int, scoring_func: str,
 
 @pytest.mark.parametrize("n_token", [1, 33, 64])
 @pytest.mark.parametrize("n_hidden", [1024])
-@pytest.mark.parametrize("n_expert", [16, 192, 512, 1024])
-@pytest.mark.parametrize("topk", [2, 4, 5, 8])
+@pytest.mark.parametrize("n_expert", [16, 64, 128, 192, 256, 512, 1024])
+@pytest.mark.parametrize("topk", [2, 4, 5, 6, 8])
 @pytest.mark.parametrize("renormalize", [True, False])
 @pytest.mark.parametrize("has_bias", [True, False])
 @pytest.mark.parametrize("routed_scaling_factor", [1.0, 2.5])
