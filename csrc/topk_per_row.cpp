@@ -14,6 +14,7 @@
 #include "dispatch_utils.h"
 #include "utils.h"
 #include "sycl_launch.h"
+#include "topk_per_row_prune.hpp"
 
 namespace vllm {
 
@@ -4001,6 +4002,21 @@ void top_k_per_row_decode(
           topK,
           next_n);
     }
+    return;
+  }
+
+  if (vllm::topk_prune::use_for_decode(numRows, topK, stride1)) {
+    vllm::topk_prune::launch<true>(
+        queue,
+        logits.data_ptr<float>(),
+        seqLens.data_ptr<int>(),
+        nullptr,
+        nullptr,
+        indices.data_ptr<int>(),
+        numRows,
+        stride0,
+        static_cast<int>(topK),
+        static_cast<int>(next_n));
     return;
   }
 

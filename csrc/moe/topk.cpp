@@ -4,6 +4,7 @@
 #include "../dispatch_utils.h"
 #include "sycl_launch.h"
 #include "packed_topk.hpp"
+#include "topk_net.hpp"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -1017,6 +1018,24 @@ void topk_gating_kernel_launcher(
       } else {
         submit.template operator()<10, 32>();
       }
+      return;
+    }
+  }
+  if constexpr (std::is_same_v<IndType, int>) {
+    constexpr auto score = ScoringFuncParam == ScoringFunc::SOFTMAX
+                               ? topk_net::Score::SOFTMAX
+                               : topk_net::Score::SIGMOID;
+    const topk_net::Args net_args{
+        bias,
+        topk_weights,
+        topk_indices,
+        token_expert_indices,
+        is_padding,
+        num_tokens,
+        renormalize,
+        static_cast<float>(routed_scaling_factor)};
+    if (topk_net::try_launch<score>(
+            queue, gating_output, net_args, num_experts, topk)) {
       return;
     }
   }
