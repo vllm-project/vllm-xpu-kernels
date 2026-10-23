@@ -505,8 +505,8 @@ class XpuFusedMoe:
         padded_scale_rows = mxfp_scale_padded_rows(num_moe_inputs,
                                                    self.num_experts)
         if act_quant and not per_tensor_scale:
-            alloc = torch.zeros if mx_act_scale else torch.empty
-            remapped_scales = alloc(
+            # The remap kernels zero each expert's M padding themselves.
+            remapped_scales = torch.empty(
                 (padded_scale_rows if mx_act_scale else num_moe_inputs,
                  a1q_scale.shape[1]),
                 dtype=a1q_scale.dtype,

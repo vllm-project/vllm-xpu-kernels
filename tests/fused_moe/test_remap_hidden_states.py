@@ -489,9 +489,12 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
         out_hs = torch.empty((num_moe_inputs, hidden_size),
                              dtype=hidden_states.dtype,
                              device=DEVICE)
-        out_s = torch.zeros((rows, scale_k),
-                            dtype=torch.uint8,
-                            device=DEVICE)
+        # Poisoned (0xFF = NaN): the kernel must write every byte of each
+        # expert's block, including its M padding.
+        out_s = torch.full((rows, scale_k),
+                           0xFF,
+                           dtype=torch.uint8,
+                           device=DEVICE)
         rows_per_expert = torch.full((total_experts_num, ),
                                      -1,
                                      dtype=torch.int32,
@@ -548,7 +551,13 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
             ld = int(padded_rpe[e])
             idx = base + torch.arange(scale_k) * ld + m_local
             expected[idx] = src[r]
-    torch.testing.assert_close(fused_flat, expected, rtol=0, atol=0)
+    # Only the per-expert blocks are written; the slack past the last block is
+    # never read by the grouped GEMM.
+    blocks = int(scale_prefix_c[-1]) * scale_k
+    torch.testing.assert_close(fused_flat[:blocks],
+                               expected[:blocks],
+                               rtol=0,
+                               atol=0)
 
     # ---- Non-padded (expert_scale_desc=None) path + reorder_mxfp_scales ----
     # A second run exercises the desc=None scale output (written row-major and

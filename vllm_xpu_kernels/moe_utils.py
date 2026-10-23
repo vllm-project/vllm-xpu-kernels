@@ -98,7 +98,8 @@ def _alloc_mx_act_scale(x, scale_k, expert_scale_desc, scale_rows,
             x.shape[:-1] + (scale_k, ),
             device=x.device,
             dtype=torch.float8_e8m0fnu if e8m0 else torch.float32)
-    return torch.zeros((scale_rows, scale_k),
+    # The kernel zeroes each expert's M padding itself.
+    return torch.empty((scale_rows, scale_k),
                        device=x.device,
                        dtype=torch.float8_e8m0fnu)
 

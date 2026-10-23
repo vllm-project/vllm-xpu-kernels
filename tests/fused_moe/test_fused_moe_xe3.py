@@ -9,8 +9,9 @@ import vllm_xpu_kernels._xpu_C  # noqa: F401
 from tests.fused_moe.test_grouped_gemm_xe3 import (
     bfloat16_to_fp4_e2m1fn_x2, data_to_mx_scale, fp4_e2m1fn_x2_to_float,
     hp_from_1x128, hp_from_128x128, maybe_warm_up_cri_grouped_gemm)
-from tests.utils import seed_everything
-from vllm_xpu_kernels.fused_moe_interface import (USE_MXFP4_FP8_ENV,
+from tests.utils import e8m0_filled_empty, seed_everything
+from vllm_xpu_kernels.fused_moe_interface import (REF_FUSED_MOE_ENV,
+                                                  USE_MXFP4_FP8_ENV,
                                                   XpuFusedMoe, quant_fp8_act,
                                                   quant_mxfp_act)
 from vllm_xpu_kernels.moe_utils import quant_act_xpu, quant_fp8_pertensor_act
@@ -76,6 +77,12 @@ MINI_PYTEST_PARAMS = {
         "m,n,k": [(256, 512, 256)],
         "recipe": ["mxfp8", "mxfp4", "fp8block", "mxfp4_fp8"],
         "gemm1_clamp_limit": [0.05],
+    },
+    # Only the mx recipes have M-padded scale surfaces; the default bf16
+    # recipe is unsupported here.
+    "test_fused_moe_mx_scale_surfaces_need_no_fill": {
+        "m": [37],
+        "recipe": ["mxfp8", "mxfp4", "mxfp4_fp8"],
     },
 }
 
@@ -520,3 +527,63 @@ def test_fused_moe_swiglu_limit_in_act_quant(m, n, k, recipe,
     torch.testing.assert_close(fused, eager, atol=0, rtol=0)
     assert not torch.equal(fused, unclamped), \
         "the limit should clamp part of gemm1's output"
+
+
+
+@pytest.mark.parametrize("m", [5, 37, 300])
+@pytest.mark.parametrize("recipe", ["mxfp8", "mxfp4", "mxfp4_fp8"])
+def test_fused_moe_mx_scale_surfaces_need_no_fill(m, recipe, monkeypatch):
+    """The remap and act+quant kernels write every byte of the per-expert
+    M-padded activation scale surfaces the grouped GEMM reads, so NaN-poisoned
+    (0xFF) surfaces give the same output as zero-filled ones."""
+    if recipe in ("mxfp4", "mxfp4_fp8") and torch.ops._xpu_C.is_nvl_p(0):
+        pytest.skip(reason="MXFP4 is not supported on NVL_P")
+    # Run the native kernels that produce and read the padded surfaces.
+    monkeypatch.delenv(REF_FUSED_MOE_ENV, raising=False)
+    monkeypatch.setenv(USE_MXFP4_FP8_ENV,
+                       "1" if recipe == "mxfp4_fp8" else "0")
+
+    seed_everything(11)
+    n, k, e, topk = 256, 256, 8, 2
+    data_factor = 1.0 / math.sqrt(k)
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float32) * data_factor
+    w13 = torch.randn(
+        (e, 2 * n, k), device=DEVICE, dtype=torch.float32) * data_factor
+    w2 = torch.randn(
+        (e, k, n), device=DEVICE, dtype=torch.float32) * data_factor
+    w_recipe = "mxfp8" if recipe == "mxfp8" else "mxfp4"
+    w13, w13_scales = quant_mxfp_weight(w13, w_recipe)
+    w2, w2_scales = quant_mxfp_weight(w2, w_recipe)
+    scores = torch.randn((m, e), device=DEVICE, dtype=torch.float32)
+    topk_weights, topk_ids = torch.topk(scores, k=topk, dim=-1, sorted=False)
+    hidden_states, a1q_scale = quant_act_xpu(
+        _to_kernel(x).to(torch.bfloat16), recipe)
+    moe = XpuFusedMoe(w13=_to_kernel(w13),
+                      w13_scales=_to_kernel(w13_scales),
+                      w13_bias=None,
+                      w2=_to_kernel(w2),
+                      w2_scales=_to_kernel(w2_scales),
+                      w2_bias=None,
+                      n_experts_per_token=topk,
+                      activation="silu",
+                      num_experts=e,
+                      is_mxfp8=(recipe == "mxfp8"),
+                      is_mxfp4=(recipe in ("mxfp4", "mxfp4_fp8")),
+                      is_block_fp8=False)
+    assert moe.recipe == recipe
+    assert not moe._use_ref
+
+    def _run(byte):
+        out = torch.empty((m, k), dtype=torch.float32, device=KERNEL_DEVICE)
+        with e8m0_filled_empty(byte):
+            moe.apply(output=out,
+                      hidden_states=hidden_states,
+                      topk_weights=_to_kernel(topk_weights),
+                      topk_ids=_to_kernel(topk_ids),
+                      a1q_scale=a1q_scale)
+        return out
+
+    zero_filled = _run(0x00)
+    poisoned = _run(0xFF)
+    assert torch.isfinite(poisoned).all()
+    torch.testing.assert_close(poisoned, zero_filled, atol=0, rtol=0)

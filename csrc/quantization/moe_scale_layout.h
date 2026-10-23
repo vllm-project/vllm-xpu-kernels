@@ -35,13 +35,11 @@ struct MoEScaleLayout {
 
   bool enabled() const { return scale_e8m0 != nullptr; }
 
-  // Element offset of scale (row, k) in the padded surface, or -1 when `row`
-  // is past the last routed row. Expert parallelism can leave a tail of the
-  // activation buffer unrouted, and those rows must not be written.
-  int64_t offset(int row, int k) const {
+  // Expert owning `row`, or -1 when `row` is past the last routed row.
+  // Expert parallelism can leave a tail of the activation buffer unrouted,
+  // and those rows must not be written.
+  int expert_of(int row) const {
     const int* src = desc;
-    const int* dst = desc + num_experts + 1;
-
     // Last entry that starts at or before `row`. Experts with zero rows share
     // a prefix with their successor, and taking the last such entry skips
     // them. A row past the total lands on the appended total and is rejected.
@@ -56,8 +54,16 @@ struct MoEScaleLayout {
       }
     }
     const int e = lo - 1;
-    if (e < 0 || e >= num_experts) return -1;
+    return e < 0 || e >= num_experts ? -1 : e;
+  }
 
+  // Element offset of scale (row, k) in the padded surface, or -1 when `row`
+  // is past the last routed row.
+  int64_t offset(int row, int k) const {
+    const int e = expert_of(row);
+    if (e < 0) return -1;
+    const int* src = desc;
+    const int* dst = desc + num_experts + 1;
     const int ld = dst[e + 1] - dst[e];
     return static_cast<int64_t>(dst[e]) * scale_k +
            static_cast<int64_t>(k) * ld + (row - src[e]);
@@ -69,10 +75,24 @@ struct MoEScaleLayout {
         (sycl::bit_cast<uint32_t>(pow2_scale) >> 23) & 0xFFu);
   }
 
+  // Also zero the M padding of the expert's column when `row` is its last
+  // row, so the surface needs no zero fill before the kernel runs.
   void store_byte(int row, int k, uint8_t e8m0) const {
-    const int64_t idx = offset(row, k);
-    if (idx < 0) return;
+    const int e = expert_of(row);
+    if (e < 0) return;
+    const int* src = desc;
+    const int* dst = desc + num_experts + 1;
+    const int local = row - src[e];
+    const int ld = dst[e + 1] - dst[e];
+    const int64_t idx = static_cast<int64_t>(dst[e]) * scale_k +
+                        static_cast<int64_t>(k) * ld + local;
     scale_e8m0[idx] = e8m0;
+    const int rows_e = src[e + 1] - src[e];
+    if (local == rows_e - 1) {
+      for (int m = rows_e; m < ld; ++m) {
+        scale_e8m0[idx + (m - local)] = 0;
+      }
+    }
   }
 
   void store(int row, int k, float pow2_scale) const {
