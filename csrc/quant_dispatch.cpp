@@ -121,6 +121,14 @@ void silu_and_mul_per_token_group_quant_mxfp4(
     const c10::optional<torch::Tensor>& expert_scale_desc,
     std::optional<double> swiglu_limit);
 
+void fused_gelu_mxfp8_quant(
+    torch::Tensor& out,
+    const torch::Tensor& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const std::string& approximate,
+    bool is_scale_transposed);
+
 }  // namespace vllm_quant_fallback
 
 #ifdef VLLM_QUANT_ASM_AVAILABLE
@@ -224,6 +232,14 @@ void silu_and_mul_per_token_group_quant_mxfp4(
     double eps,
     const c10::optional<torch::Tensor>& expert_scale_desc,
     std::optional<double> swiglu_limit);
+
+void fused_gelu_mxfp8_quant(
+    torch::Tensor& out,
+    const torch::Tensor& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const std::string& approximate,
+    bool is_scale_transposed);
 
 }  // namespace vllm_quant_asm
 #endif  // VLLM_QUANT_ASM_AVAILABLE
@@ -498,6 +514,24 @@ void silu_and_mul_per_token_group_quant_mxfp4(
       eps,
       expert_scale_desc,
       swiglu_limit);
+}
+
+void fused_gelu_mxfp8_quant(
+    torch::Tensor& out,
+    const torch::Tensor& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const std::string& approximate,
+    bool is_scale_transposed) {
+  VLLM_QUANT_ROUTE(
+      fused_gelu_mxfp8_quant,
+      input,
+      out,
+      input,
+      scales,
+      group_size,
+      approximate,
+      is_scale_transposed);
 }
 
 #undef VLLM_QUANT_ROUTE

@@ -154,6 +154,14 @@ void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
 void situ_and_mul(
     torch::Tensor& out, torch::Tensor& input, double beta, double linear_beta);
 
+void fused_gelu_mxfp8_quant(
+    torch::Tensor& out,
+    const torch::Tensor& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const std::string& approximate,
+    bool is_scale_transposed);
+
 void fatrelu_and_mul(
     torch::Tensor& out, torch::Tensor& input, double threshold);
 

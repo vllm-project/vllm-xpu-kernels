@@ -188,6 +188,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "linear_beta=-1.0) -> ()");
   ops.impl("situ_and_mul", torch::kXPU, &situ_and_mul);
 
+  // Dense GELU + MXFP8 quantization; group_size must be 32.
+  ops.def(
+      "fused_gelu_mxfp8_quant("
+      "Tensor! out, Tensor input, Tensor! scales, "
+      "int group_size, str approximate='none', "
+      "bool is_scale_transposed=False) -> ()");
+  ops.impl("fused_gelu_mxfp8_quant", torch::kXPU, &fused_gelu_mxfp8_quant);
+
   ops.def("fatrelu_and_mul(Tensor! out, Tensor! input, float threshold) -> ()");
   ops.impl("fatrelu_and_mul", torch::kXPU, &fatrelu_and_mul);
 

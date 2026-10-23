@@ -174,6 +174,39 @@ def situ_and_mul(
     torch.ops._C.situ_and_mul(out, input, beta, linear_beta)
 
 
+def fused_gelu_mxfp8_quant(
+    input: torch.Tensor,
+    quant_dtype: torch.dtype = torch.float8_e4m3fn,
+    approximate: str = "none",
+    is_scale_transposed: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dense GELU + 32-element-group MXFP8 quantization.
+
+    input/out: [num_tokens, hidden_size]
+    scales: logical [num_tokens, hidden_size // 32], float8_e8m0fnu
+    """
+    assert input.ndim == 2
+    num_tokens, hidden_size = input.shape
+    assert hidden_size % 32 == 0
+    num_groups = hidden_size // 32
+
+    out = torch.empty((num_tokens, hidden_size),
+                      device=input.device,
+                      dtype=quant_dtype)
+    if is_scale_transposed:
+        scales = torch.empty((num_groups, num_tokens),
+                             device=input.device,
+                             dtype=torch.float8_e8m0fnu).t()
+    else:
+        scales = torch.empty((num_tokens, num_groups),
+                             device=input.device,
+                             dtype=torch.float8_e8m0fnu)
+
+    torch.ops._C.fused_gelu_mxfp8_quant(
+        out, input, scales, 32, approximate, is_scale_transposed)
+    return out, scales
+
+
 def fatrelu_and_mul(out: torch.Tensor, input: torch.Tensor,
                     threshold: float) -> None:
     torch.ops._C.fatrelu_and_mul(out, input, threshold)
