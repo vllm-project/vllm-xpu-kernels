@@ -255,7 +255,10 @@ void dequantize_and_gather_k_cache(
     const std::optional<torch::Tensor>& gather_lens,  // [batch] or None
     torch::Tensor const& block_table,  // [batch, max_blocks_per_seq]
     int64_t block_size,
-    int64_t offset);
+    int64_t offset,
+    // -1 (default) auto-detects the layout from k_cache.size(1) / block_size
+    // (584 = V4, 528 = V4.1 MXFP8); pass explicitly to override/validate.
+    int64_t bytes_per_token = -1);
 
 void indexer_k_quant_and_cache(
     torch::Tensor& k,             // [num_tokens, head_dim]

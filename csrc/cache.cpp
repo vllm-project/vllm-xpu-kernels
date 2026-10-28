@@ -574,17 +574,36 @@ class gather_cache_kernel {
   const int32_t* __restrict__ seq_starts;  // Optional: starting offsets per
 };
 
-class dequantize_and_gather_k_cache_kernel {
- public:
-  static constexpr int kSubgroupSize = 32;
-  static constexpr int kRowsPerGroup = 2;
-  // DeepseekV4 K-cache token layout: 448 FP8 values quantized in blocks of 64
-  // (7 UE8M0 scale bytes stored in an 8-byte group), followed by 64 raw BF16
-  // values, for 448 + 64 * 2 = 576 bytes per token.
+// DeepseekV4 K-cache token layout: 448 FP8 e4m3 NoPE values quantized in
+// blocks of 64 (7 UE8M0 scale bytes stored in an 8-byte group), followed by
+// 64 raw BF16 RoPE values, for 448 + 64 * 2 = 576 data bytes + 8 scale bytes
+// = 584 bytes per token.
+struct DeepseekV4KCacheLayout {
   static constexpr int kFp8Dim = 448;
   static constexpr int kQuantBlockSize = 64;
   static constexpr int kTokenDataBytes = 576;
   static constexpr int kTokenScaleBytes = 8;
+};
+
+// DeepseekV4.1 K-cache token layout: all 512 dims (RoPE included) stored as
+// FP8 e4m3 quantized in blocks of 32 (16 UE8M0 scale bytes), no BF16 tail,
+// for 512 data bytes + 16 scale bytes = 528 bytes per token.
+struct DeepseekV41KCacheLayout {
+  static constexpr int kFp8Dim = 512;
+  static constexpr int kQuantBlockSize = 32;
+  static constexpr int kTokenDataBytes = 512;
+  static constexpr int kTokenScaleBytes = 16;
+};
+
+template <typename Layout>
+class dequantize_and_gather_k_cache_kernel_impl {
+ public:
+  static constexpr int kSubgroupSize = 32;
+  static constexpr int kRowsPerGroup = 2;
+  static constexpr int kFp8Dim = Layout::kFp8Dim;
+  static constexpr int kQuantBlockSize = Layout::kQuantBlockSize;
+  static constexpr int kTokenDataBytes = Layout::kTokenDataBytes;
+  static constexpr int kTokenScaleBytes = Layout::kTokenScaleBytes;
   // Trailing raw BF16 values and the resulting dequantized head dim.
   static constexpr int kTailDim =
       (kTokenDataBytes - kFp8Dim) / sizeof(at::BFloat16);
@@ -593,7 +612,7 @@ class dequantize_and_gather_k_cache_kernel {
   static constexpr int kVecSize = 8;
   static constexpr int kNumFp8Vecs = kFp8Dim / kVecSize;
 
-  dequantize_and_gather_k_cache_kernel(
+  dequantize_and_gather_k_cache_kernel_impl(
       at::BFloat16* __restrict__ out,
       const uint8_t* __restrict__ k_cache,
       const int32_t* __restrict__ seq_lens,
@@ -659,17 +678,26 @@ class dequantize_and_gather_k_cache_kernel {
         out_ + static_cast<int64_t>(batch_idx) * out_stride0_ +
         static_cast<int64_t>(offset_ + out_row) * out_stride1_;
 
-    // Load all scale bytes at once; they share one 8-byte group.
-    const uint64_t scale_bits =
-        *reinterpret_cast<const uint64_t*>(token_scale_ptr);
+    // V4 keeps all scale bytes in one 8-byte group; V4.1 has 16 scale bytes,
+    // so fall back to per-quant-block byte reads for the wider record.
+    uint64_t scale_bits = 0;
+    if constexpr (kTokenScaleBytes <= 8) {
+      scale_bits = *reinterpret_cast<const uint64_t*>(token_scale_ptr);
+    }
 
     // kQuantBlockSize is a multiple of kVecSize, so each vector stays inside
     // one quant block and shares a single scale.
     constexpr int kVecsPerQuantBlock = kQuantBlockSize / kVecSize;
     for (int vec_idx = lane; vec_idx < kNumFp8Vecs; vec_idx += kSubgroupSize) {
       // A UE8M0 byte is the IEEE-754 biased exponent of 2^(byte-127).
-      const uint32_t exponent_bits = static_cast<uint32_t>(
-          (scale_bits >> ((vec_idx / kVecsPerQuantBlock) * 8)) & 0xFFu);
+      const int scale_idx = vec_idx / kVecsPerQuantBlock;
+      uint32_t exponent_bits;
+      if constexpr (kTokenScaleBytes <= 8) {
+        exponent_bits =
+            static_cast<uint32_t>((scale_bits >> (scale_idx * 8)) & 0xFFu);
+      } else {
+        exponent_bits = static_cast<uint32_t>(token_scale_ptr[scale_idx]);
+      }
       const float scale = sycl::bit_cast<float>(exponent_bits << 23);
 
       const vec_n_t<uint8_t, kVecSize> src =
@@ -688,11 +716,19 @@ class dequantize_and_gather_k_cache_kernel {
           out_row_ptr + vec_idx * kVecSize) = dst;
     }
 
-    // Tail BF16 payload [448:512]: 64 values == 32 words, one per work-item.
-    const uint32_t* tail_src =
-        reinterpret_cast<const uint32_t*>(token_data_ptr + kFp8Dim);
-    uint32_t* tail_dst = reinterpret_cast<uint32_t*>(out_row_ptr + kFp8Dim);
-    tail_dst[lane] = tail_src[lane];
+    // Raw BF16 tail (V4 [448:512]); V4.1 has no tail. Each uint32 word holds
+    // two BF16 values and is copied by one work-item.
+    if constexpr (kTailDim > 0) {
+      constexpr int kTailWords =
+          kTailDim * sizeof(at::BFloat16) / sizeof(uint32_t);
+      const uint32_t* tail_src =
+          reinterpret_cast<const uint32_t*>(token_data_ptr + kFp8Dim);
+      uint32_t* tail_dst = reinterpret_cast<uint32_t*>(out_row_ptr + kFp8Dim);
+#pragma unroll
+      for (int w = lane; w < kTailWords; w += kSubgroupSize) {
+        tail_dst[w] = tail_src[w];
+      }
+    }
   }
 
  private:
@@ -709,6 +745,12 @@ class dequantize_and_gather_k_cache_kernel {
   int32_t offset_;
   int32_t max_rows_;
 };
+
+// V4 (584 B) is the default record; V4.1 (528 B) is the all-dims MXFP8 record.
+using dequantize_and_gather_k_cache_kernel =
+    dequantize_and_gather_k_cache_kernel_impl<DeepseekV4KCacheLayout>;
+using dequantize_and_gather_k_mxfp8_cache_kernel =
+    dequantize_and_gather_k_cache_kernel_impl<DeepseekV41KCacheLayout>;
 
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
 class indexer_k_quant_and_cache_kernel {
@@ -1612,7 +1654,39 @@ void dequantize_and_gather_k_cache(
     const std::optional<torch::Tensor>& gather_lens,
     torch::Tensor const& block_table,
     int64_t block_size,
-    int64_t offset) {
+    int64_t offset,
+    int64_t bytes_per_token) {
+  using V4Kernel = vllm::dequantize_and_gather_k_cache_kernel;
+  using V41Kernel = vllm::dequantize_and_gather_k_mxfp8_cache_kernel;
+  constexpr int64_t kV4BytesPerToken =
+      V4Kernel::kTokenDataBytes + V4Kernel::kTokenScaleBytes;
+  constexpr int64_t kV41BytesPerToken =
+      V41Kernel::kTokenDataBytes + V41Kernel::kTokenScaleBytes;
+
+  // bytes_per_token == -1 (the default) means "auto-detect": V4 and V4.1
+  // MXFP8 k_cache records are the only two layouts this op understands, and
+  // they are indistinguishable from out/head_dim alone (both report
+  // kHeadDim == 512). Each record size is an exact multiple of the kernel's
+  // cache_vec_bytes alignment (8 bytes), so a k_cache row is never padded and
+  // k_cache.size(1) / block_size recovers the exact per-token byte width.
+  // Callers may still pass bytes_per_token explicitly to force a layout or to
+  // fail fast on a malformed k_cache shape.
+  if (bytes_per_token == -1) {
+    TORCH_CHECK(
+        block_size > 0 && k_cache.size(1) % block_size == 0,
+        "cannot auto-detect bytes_per_token: k_cache block bytes (",
+        k_cache.size(1),
+        ") is not an exact multiple of block_size (",
+        block_size,
+        "); pass bytes_per_token explicitly");
+    bytes_per_token = k_cache.size(1) / block_size;
+  }
+  TORCH_CHECK(
+      bytes_per_token == kV4BytesPerToken ||
+          bytes_per_token == kV41BytesPerToken,
+      "bytes_per_token must be 584 (V4) or 528 (V4.1), got ",
+      bytes_per_token);
+  const bool is_v41 = bytes_per_token == kV41BytesPerToken;
   CHECK_DEVICE(out);
   CHECK_CONTIGUOUS(seq_lens);
   if (gather_lens.has_value()) {
@@ -1674,10 +1748,7 @@ void dequantize_and_gather_k_cache(
       block_table.size(1) > 0,
       "block_table must have at least one block per sequence");
 
-  const int64_t min_block_bytes =
-      block_size *
-      (vllm::dequantize_and_gather_k_cache_kernel::kTokenDataBytes +
-       vllm::dequantize_and_gather_k_cache_kernel::kTokenScaleBytes);
+  const int64_t min_block_bytes = block_size * bytes_per_token;
   TORCH_CHECK(
       k_cache.stride(1) == 1,
       "k_cache must be byte-addressable contiguous on the last dimension");
@@ -1743,22 +1814,29 @@ void dequantize_and_gather_k_cache(
   const at::DeviceGuard device_guard(out.device());
   auto& queue = vllm::xpu::vllmGetQueue();
 
-  vllm::xpu::sycl_kernel_submit(
-      queue,
-      sycl::nd_range<2>(grid * block, block),
-      vllm::dequantize_and_gather_k_cache_kernel(
-          out.data_ptr<at::BFloat16>(),
-          k_cache.data_ptr<uint8_t>(),
-          seq_lens.data_ptr<int32_t>(),
-          gather_lens_ptr,
-          block_table.data_ptr<int32_t>(),
-          out_stride0,
-          out_stride1,
-          cache_block_stride,
-          block_table_stride,
-          block_size_i32,
-          offset_i32,
-          static_cast<int32_t>(max_token_hint)));
+  auto submit = [&]<typename Kernel>() {
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<2>(grid * block, block),
+        Kernel(
+            out.data_ptr<at::BFloat16>(),
+            k_cache.data_ptr<uint8_t>(),
+            seq_lens.data_ptr<int32_t>(),
+            gather_lens_ptr,
+            block_table.data_ptr<int32_t>(),
+            out_stride0,
+            out_stride1,
+            cache_block_stride,
+            block_table_stride,
+            block_size_i32,
+            offset_i32,
+            static_cast<int32_t>(max_token_hint)));
+  };
+  if (is_v41) {
+    submit.template operator()<V41Kernel>();
+  } else {
+    submit.template operator()<V4Kernel>();
+  }
 }
 
   // Macro to dispatch the kernel based on the data type.
