@@ -406,6 +406,13 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "                     bool skip_scale=False) -> ()");
   cache_ops.impl("concat_and_cache_mla", torch::kXPU, &concat_and_cache_mla);
 
+    cache_ops.def(
+            "mla_norm_rope_cache(Tensor kv_c, Tensor weight, Tensor(a!) norm_out, "
+            "Tensor(b!) query, Tensor(c!) key, Tensor positions, Tensor cos_sin, "
+            "Tensor(d!) kv_cache, Tensor slot_mapping, float epsilon, "
+            "str cache_dtype) -> ()");
+    cache_ops.impl("mla_norm_rope_cache", torch::kXPU, &mla_norm_rope_cache);
+
   // Gather cache blocks from src_cache to dst.
   cache_ops.def(
       "gather_cache(Tensor src_cache, Tensor! dst, Tensor block_table, "

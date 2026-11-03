@@ -213,6 +213,19 @@ void reshape_and_cache_flash(
     torch::Tensor& k_scale,
     torch::Tensor& v_scale);
 
+void mla_norm_rope_cache(
+    torch::Tensor kv_c,
+    torch::Tensor weight,
+    torch::Tensor norm_out,
+    torch::Tensor query,
+    torch::Tensor key,
+    torch::Tensor positions,
+    torch::Tensor cos_sin,
+    torch::Tensor kv_cache,
+    torch::Tensor slot_mapping,
+    double epsilon,
+    const std::string& cache_dtype);
+
 void concat_and_cache_mla(
     torch::Tensor& kv_c,
     torch::Tensor& k_pe,
