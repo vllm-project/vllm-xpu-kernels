@@ -709,7 +709,8 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/utils/host_alloc.cpp"
       "csrc/utils/mem_info.cpp"
       "csrc/topk_per_row.cpp"
-      "csrc/ngram_embedding_kernels.cpp")
+      "csrc/ngram_embedding_kernels.cpp"
+      "csrc/persistent_topk.cpp")
   # mla_norm_rope_cache lives in the Xe3 companion when it is built; otherwise
   # _C carries the portable copy so the op stays resolvable.
   if(NOT TARGET quant_asm_xe_3)
