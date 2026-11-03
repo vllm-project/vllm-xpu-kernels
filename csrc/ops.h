@@ -390,6 +390,14 @@ void top_k_per_row_decode(
     int64_t stride1,
     int64_t topK);
 
+void persistent_topk(
+    const torch::Tensor& logits,
+    const torch::Tensor& lengths,
+    torch::Tensor& output,
+    torch::Tensor& workspace,
+    int64_t topK,
+    int64_t maxSeqLen);
+
 void top_k_per_row_prefill(
     const torch::Tensor& logits,
     const torch::Tensor& rowStarts,

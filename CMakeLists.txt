@@ -674,7 +674,8 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/utils/host_register.cpp"
       "csrc/utils/mem_info.cpp"
       "csrc/topk_per_row.cpp"
-      "csrc/ngram_embedding_kernels.cpp")
+      "csrc/ngram_embedding_kernels.cpp"
+      "csrc/persistent_topk.cpp")
   include_directories("/usr/include")
 
   define_gpu_extension_target(

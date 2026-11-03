@@ -328,6 +328,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "int numRows, int stride0, int stride1, int topK) -> ()");
   ops.impl("top_k_per_row_decode", torch::kXPU, &top_k_per_row_decode);
 
+  ops.def(
+      "persistent_topk(Tensor logits, Tensor lengths, Tensor! output, "
+      "Tensor! workspace, int k, int max_seq_len) -> ()");
+  ops.impl("persistent_topk", torch::kXPU, &persistent_topk);
+
   // Synchronous raw-pointer memcpy helper (0=H2D, 1=D2H, 2=D2D).
   // This is intentionally pointer-based to support allocator-managed buffers.
   ops.def(

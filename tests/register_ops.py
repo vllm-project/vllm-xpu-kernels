@@ -916,3 +916,21 @@ def ngram_compute_n_gram_ids(
         column_starts,
         n_gram_ids,
     )
+
+
+def persistent_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    k: int,
+    max_seq_len: int,
+) -> None:
+    torch.ops._C.persistent_topk(
+        logits,
+        lengths,
+        output,
+        workspace,
+        k,
+        max_seq_len,
+    )
