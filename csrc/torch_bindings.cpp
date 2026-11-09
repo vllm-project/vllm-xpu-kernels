@@ -333,6 +333,40 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor! workspace, int k, int max_seq_len) -> ()");
   ops.impl("persistent_topk", torch::kXPU, &persistent_topk);
 
+  // DeepSeek-V4 DSA fused top-k transform ops (port of sglang CUDA kernels).
+  // Arg order mirrors sglang's XPU dispatch (dsv4/topk.py).
+  ops.def(
+      "topk_transform_ragged(Tensor! scores, Tensor seq_lens, "
+      "Tensor! out_indices, Tensor out_offsets, Tensor? row_starts) -> ()");
+  ops.impl("topk_transform_ragged", torch::kXPU, &topk_transform_ragged);
+
+  ops.def(
+      "topk_transform_paged(Tensor scores, Tensor seq_lens, "
+      "Tensor? page_table, Tensor! out_indices, int page_size, "
+      "Tensor? out_raw_indices) -> ()");
+  ops.impl("topk_transform_paged", torch::kXPU, &topk_transform_paged);
+
+  ops.def(
+      "topk_transform_sparse(Tensor logits, Tensor valid_lens, "
+      "Tensor blocks, Tensor! out_indices, int block_size) -> ()");
+  ops.impl("topk_transform_sparse", torch::kXPU, &topk_transform_sparse);
+
+  // DSA top-k v2 (direct SYCL port of sglang CUDA kernels, csrc/dsa_topk/).
+  ops.def(
+      "dsa_topk_paged(Tensor scores, Tensor seq_lens, Tensor? page_table, "
+      "Tensor! out_indices, int page_size, Tensor!? out_raw_indices) -> ()");
+  ops.impl("dsa_topk_paged", torch::kXPU, &dsa_topk_paged);
+
+  ops.def(
+      "dsa_topk_ragged(Tensor! scores, Tensor seq_lens, Tensor! out_indices, "
+      "Tensor out_offsets, Tensor? row_starts) -> ()");
+  ops.impl("dsa_topk_ragged", torch::kXPU, &dsa_topk_ragged);
+
+  ops.def(
+      "dsa_topk_sparse(Tensor logits, Tensor valid_lens, Tensor blocks, "
+      "Tensor! out_indices, int block_size) -> ()");
+  ops.impl("dsa_topk_sparse", torch::kXPU, &dsa_topk_sparse);
+
   // Synchronous raw-pointer memcpy helper (0=H2D, 1=D2H, 2=D2D).
   // This is intentionally pointer-based to support allocator-managed buffers.
   ops.def(
@@ -406,12 +440,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "                     bool skip_scale=False) -> ()");
   cache_ops.impl("concat_and_cache_mla", torch::kXPU, &concat_and_cache_mla);
 
-    cache_ops.def(
-            "mla_norm_rope_cache(Tensor kv_c, Tensor weight, Tensor(a!) norm_out, "
-            "Tensor(b!) query, Tensor(c!) key, Tensor positions, Tensor cos_sin, "
-            "Tensor(d!) kv_cache, Tensor slot_mapping, float epsilon, "
-            "str cache_dtype) -> ()");
-    cache_ops.impl("mla_norm_rope_cache", torch::kXPU, &mla_norm_rope_cache);
+  cache_ops.def(
+      "mla_norm_rope_cache(Tensor kv_c, Tensor weight, Tensor(a!) norm_out, "
+      "Tensor(b!) query, Tensor(c!) key, Tensor positions, Tensor cos_sin, "
+      "Tensor(d!) kv_cache, Tensor slot_mapping, float epsilon, "
+      "str cache_dtype) -> ()");
+  cache_ops.impl("mla_norm_rope_cache", torch::kXPU, &mla_norm_rope_cache);
 
   // Gather cache blocks from src_cache to dst.
   cache_ops.def(
