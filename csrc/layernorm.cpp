@@ -583,7 +583,10 @@ void call_rms_norm_kernel(
   }
 }
 
-template <typename scalar_t, int width, bool HasWeight>
+// When KeepInReg is set the kernel must be launched with exactly
+// hidden_size / width work-items, so each work-item handles a single vector
+// and can reuse it from registers instead of re-reading residual.
+template <typename scalar_t, int width, bool HasWeight, bool KeepInReg = false>
 class fused_add_rms_norm_kernel {
  public:
   fused_add_rms_norm_kernel(
@@ -622,6 +625,7 @@ class fused_add_rms_norm_kernel {
     auto* __restrict__ residual_v = reinterpret_cast<vec_t*>(residual);
     auto* __restrict__ weight_v = reinterpret_cast<const vec_t*>(weight);
 
+    vec_t cached;
     for (int idx = item_ct1.get_local_id(2); idx < vec_hidden_size;
          idx += item_ct1.get_local_range(2)) {
       int id = item_ct1.get_group(2) * vec_hidden_size + idx;
@@ -635,6 +639,9 @@ class fused_add_rms_norm_kernel {
         variance += x * x;
       }
       residual_v[id] = temp;
+      if constexpr (KeepInReg) {
+        cached = temp;
+      }
     }
 
     variance = sycl::reduce_over_group(
@@ -652,7 +659,12 @@ class fused_add_rms_norm_kernel {
          idx += item_ct1.get_local_range(2)) {
       int id = item_ct1.get_group(2) * vec_hidden_size + idx;
       int64_t strided_id = item_ct1.get_group(2) * vec_input_stride + idx;
-      vec_t res = residual_v[id];
+      vec_t res;
+      if constexpr (KeepInReg) {
+        res = cached;
+      } else {
+        res = residual_v[id];
+      }
       vec_t w;
       if constexpr (HasWeight) {
         w = weight_v[idx];
@@ -685,7 +697,7 @@ class fused_add_rms_norm_kernel {
 };
 
 template <typename scalar_t, bool HasWeight>
-class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight> {
+class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight, false> {
  public:
   fused_add_rms_norm_kernel(
       scalar_t* __restrict__ input_,     // [..., hidden_size]
@@ -790,14 +802,17 @@ void call_fused_add_rms_norm_kernel(
   sycl::range<3> grid(1, 1, num_tokens);
   auto& queue = vllm::xpu::vllmGetQueue();
 
-  if (can_vec) {
-    sycl::range<3> block(
-        1, 1, std::min(hidden_size / vector_width, max_block_size));
+  auto launch_vec = [&](auto keep_in_reg, int block_size) {
+    sycl::range<3> block(1, 1, block_size);
     queue.submit([&](sycl::handler& cgh) {
       sycl::local_accessor<float, 1> s_variance(sycl::range<1>(1), cgh);
       cgh.parallel_for(
           sycl::nd_range<3>(grid * block, block),
-          fused_add_rms_norm_kernel<sycl_t, vector_width, HasWeight>(
+          fused_add_rms_norm_kernel<
+              sycl_t,
+              vector_width,
+              HasWeight,
+              decltype(keep_in_reg)::value>(
               (sycl_t*)input_ptr,
               (sycl_t*)residual_ptr,
               input_stride,
@@ -808,6 +823,17 @@ void call_fused_add_rms_norm_kernel(
               s_variance,
               weight_bias));
     });
+  };
+
+  if (can_vec) {
+    const int vec_hidden_size = hidden_size / vector_width;
+    // Keep the summed vector in registers (one vector per work-item) to skip
+    // re-reading residual. Small batches are latency bound and do not gain.
+    if (vec_hidden_size <= 1024 && num_tokens >= 256) {
+      launch_vec(std::true_type{}, vec_hidden_size);
+    } else {
+      launch_vec(std::false_type{}, std::min(vec_hidden_size, max_block_size));
+    }
   } else {
     sycl::range<3> block(1, 1, std::min(hidden_size, max_block_size));
     queue.submit([&](sycl::handler& cgh) {
