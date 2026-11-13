@@ -1503,46 +1503,50 @@ static bool topKPerRowReduce(
     return (k < numChunks ? k : k - numChunks) * kChunk;
   };
   auto loadChunk =
-      [&](int chunk, float (&val)[kMaxRegItems], int (&off)[kMaxRegItems]) {
-        if (vecLoads) {
-          const float* body = rowBase + head;
+      // Must be inlined: val/off are passed by reference, so an outlined call
+      // forces them into private (global) memory. IGC 26.44 stopped inlining
+      // this on its own, which made the prefill kernel ~12x slower.
+      [&](int chunk, float (&val)[kMaxRegItems], int (&off)[kMaxRegItems])
+          __attribute__((always_inline)) {
+            if (vecLoads) {
+              const float* body = rowBase + head;
 #pragma unroll
-          for (int j = 0; j < kMaxRegItems / 4; ++j) {
-            const int o = chunk + (threadIdx_x + j * kThreadsPerRow) * 4;
-            if (o + 3 < bodyLen) {
-              const sycl::float4 w =
-                  *reinterpret_cast<const sycl::float4*>(body + o);
-              val[4 * j] = w.x();
-              val[4 * j + 1] = w.y();
-              val[4 * j + 2] = w.z();
-              val[4 * j + 3] = w.w();
+              for (int j = 0; j < kMaxRegItems / 4; ++j) {
+                const int o = chunk + (threadIdx_x + j * kThreadsPerRow) * 4;
+                if (o + 3 < bodyLen) {
+                  const sycl::float4 w =
+                      *reinterpret_cast<const sycl::float4*>(body + o);
+                  val[4 * j] = w.x();
+                  val[4 * j + 1] = w.y();
+                  val[4 * j + 2] = w.z();
+                  val[4 * j + 3] = w.w();
+                } else {
+#pragma unroll
+                  for (int e = 0; e < 4; ++e) {
+                    val[4 * j + e] = o + e < bodyLen ? body[o + e] : 0.f;
+                  }
+                }
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                  off[4 * j + e] = o + e < bodyLen ? head + o + e : rowLen;
+                }
+              }
+            } else if (stride1 == 1) {
+#pragma unroll
+              for (int i = 0; i < kMaxRegItems; ++i) {
+                off[i] = chunk + threadIdx_x + i * kThreadsPerRow;
+                val[i] = off[i] < rowLen ? rowBase[off[i]] : 0.f;
+                off[i] = off[i] < rowLen ? off[i] : rowLen;
+              }
             } else {
 #pragma unroll
-              for (int e = 0; e < 4; ++e) {
-                val[4 * j + e] = o + e < bodyLen ? body[o + e] : 0.f;
+              for (int i = 0; i < kMaxRegItems; ++i) {
+                off[i] = chunk + threadIdx_x + i * kThreadsPerRow;
+                val[i] = off[i] < rowLen ? rowBase[off[i] * stride1] : 0.f;
+                off[i] = off[i] < rowLen ? off[i] : rowLen;
               }
             }
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-              off[4 * j + e] = o + e < bodyLen ? head + o + e : rowLen;
-            }
-          }
-        } else if (stride1 == 1) {
-#pragma unroll
-          for (int i = 0; i < kMaxRegItems; ++i) {
-            off[i] = chunk + threadIdx_x + i * kThreadsPerRow;
-            val[i] = off[i] < rowLen ? rowBase[off[i]] : 0.f;
-            off[i] = off[i] < rowLen ? off[i] : rowLen;
-          }
-        } else {
-#pragma unroll
-          for (int i = 0; i < kMaxRegItems; ++i) {
-            off[i] = chunk + threadIdx_x + i * kThreadsPerRow;
-            val[i] = off[i] < rowLen ? rowBase[off[i] * stride1] : 0.f;
-            off[i] = off[i] < rowLen ? off[i] : rowLen;
-          }
-        }
-      };
+          };
 
   {
     int zero[kBinsPerThread * kCopies] = {};
