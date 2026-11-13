@@ -8,6 +8,8 @@ unordered index set; ties at the threshold may pick any equal element, so the
 *selected values* (sorted) are compared, not the indices.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -18,7 +20,24 @@ DEVICE = REF_DEVICE
 KERNEL_DEVICE = "xpu"
 
 
-def _check_row_values(values_row, n, selected_row, k):
+def _fast_bin_tol(v):
+    """Width of the coarse histogram bin around float v: the DSA kernels bin on
+    the top 12 bits of the ordered fp16 key, i.e. 16 consecutive fp16 values,
+    so 16 fp16 ulps at |v| (subnormal ulp floor 2^-24), plus one ulp of slack
+    for the fp32 -> fp16 rounding at the bin edge."""
+    a = abs(float(v))
+    ulp = 2.0**-24 if a < 2.0**-14 else 2.0 ** (math.floor(math.log2(a)) - 10)
+    return 17 * ulp
+
+
+def _check_row_values(values_row, n, selected_row, k, fast_tie=False):
+    """Selected indices are valid, unique, -1 past min(k, n), and their values
+    equal a CPU top-k exactly. fast_tie relaxes only the values: under the
+    FAST contract (DSA_TOPK_MODE=0) a threshold bin with more than kMaxNumTie
+    members keeps an arbitrary subset of them, so the sorted selection may
+    differ from the exact top-k only inside the threshold bin -- by at most one
+    coarse bin width at the k-th value. Everything above that bin is still
+    checked exactly by the sorted comparison."""
     values_row = values_row.cpu()
     selected_row = selected_row.cpu()
     count = min(k, n)
@@ -30,15 +49,34 @@ def _check_row_values(values_row, n, selected_row, k):
         return
     got = values_row[:n][idx].sort(descending=True).values
     want = values_row[:n].topk(count).values
-    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    if not fast_tie:
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+        return
+    tol = _fast_bin_tol(want[-1])
+    diff = (got - want).abs()
+    assert torch.all(diff <= tol), (
+        f"FAST tie tolerance exceeded: max |diff| {diff.max().item():.3e} > "
+        f"{tol:.3e} (k-th value {want[-1].item():.6g})"
+    )
+    # Nothing selected may lie below the k-th value's bin.
+    assert got[-1] >= want[-1] - tol, "selection reaches below the k-th bin"
 
 
 # ---------------------------------------------------------------------------
 # raw mode (page_table=None)
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("n,k", [(8192, 512), (4000, 512), (300, 512),
-                                 (16384, 2048), (2048, 2048), (8192, 2048),
-                                 (16384, 512)])
+@pytest.mark.parametrize(
+    "n,k",
+    [
+        (8192, 512),
+        (4000, 512),
+        (300, 512),
+        (16384, 2048),
+        (2048, 2048),
+        (8192, 2048),
+        (16384, 512),
+    ],
+)
 @torch.inference_mode()
 def test_paged_raw(n, k):
     torch.manual_seed(n * 7 + k)
@@ -46,8 +84,9 @@ def test_paged_raw(n, k):
     scores = torch.rand(B, n, device=DEVICE, dtype=torch.float32)
     seq_lens = torch.full((B,), n, dtype=torch.int32, device=DEVICE)
     out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
-    dsa_topk_paged(scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), None,
-                   out, 1, None)
+    dsa_topk_paged(
+        scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), None, out, 1, None
+    )
     torch.xpu.synchronize()
     sel = out.cpu().long()
     for b in range(B):
@@ -66,13 +105,21 @@ def test_paged_page_table(page_size, n, k):
     num_pages = (n + page_size - 1) // page_size
     scores = torch.rand(B, n, device=DEVICE, dtype=torch.float32)
     seq_lens = torch.full((B,), n, dtype=torch.int32, device=DEVICE)
-    page_table = torch.stack([
-        torch.randperm(num_pages, dtype=torch.int32, device=DEVICE)
-        for _ in range(B)
-    ])
+    page_table = torch.stack(
+        [
+            torch.randperm(num_pages, dtype=torch.int32, device=DEVICE)
+            for _ in range(B)
+        ]
+    )
     out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
-    dsa_topk_paged(scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE),
-                   page_table.to(KERNEL_DEVICE), out, page_size, None)
+    dsa_topk_paged(
+        scores.to(KERNEL_DEVICE),
+        seq_lens.to(KERNEL_DEVICE),
+        page_table.to(KERNEL_DEVICE),
+        out,
+        page_size,
+        None,
+    )
     torch.xpu.synchronize()
     sel = out.cpu().long()
     pt = page_table.cpu().long()
@@ -100,22 +147,26 @@ def test_paged_trivial(n):
     scores = torch.rand(B, max(n, 1), device=DEVICE, dtype=torch.float32)
     seq_lens = torch.full((B,), n, dtype=torch.int32, device=DEVICE)
     out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
-    dsa_topk_paged(scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), None,
-                   out, 1, None)
+    dsa_topk_paged(
+        scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), None, out, 1, None
+    )
     torch.xpu.synchronize()
     sel = out.cpu().long()
     for b in range(B):
         count = min(k, n)
-        assert torch.equal(sel[b, :count],
-                           torch.arange(count, dtype=torch.long))
+        assert torch.equal(
+            sel[b, :count], torch.arange(count, dtype=torch.long)
+        )
         assert torch.all(sel[b, count:] == -1)
 
 
 # ---------------------------------------------------------------------------
 # streaming path (long rows > 16384): raw mode
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("n,k", [(16385, 512), (32768, 512), (65536, 2048),
-                                 (131072, 2048), (100000, 512)])
+@pytest.mark.parametrize(
+    "n,k",
+    [(16385, 512), (32768, 512), (65536, 2048), (131072, 2048), (100000, 512)],
+)
 @torch.inference_mode()
 def test_paged_streaming(n, k):
     torch.manual_seed(n + k)
@@ -123,8 +174,9 @@ def test_paged_streaming(n, k):
     scores = torch.rand(B, n, device=DEVICE, dtype=torch.float32)
     seq_lens = torch.full((B,), n, dtype=torch.int32, device=DEVICE)
     out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
-    dsa_topk_paged(scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), None,
-                   out, 1, None)
+    dsa_topk_paged(
+        scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), None, out, 1, None
+    )
     torch.xpu.synchronize()
     sel = out.cpu().long()
     for b in range(B):
@@ -135,18 +187,24 @@ def test_paged_streaming(n, k):
 # ragged (prefill): row b selects top-k of scores[b][ks : ks+seq_len],
 # emits selected_pos + out_offset
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("n,k", [(8192, 512), (16384, 2048), (4000, 512),
-                                 (32768, 512), (300, 512)])
+@pytest.mark.parametrize(
+    "n,k", [(8192, 512), (16384, 2048), (4000, 512), (32768, 512), (300, 512)]
+)
 @torch.inference_mode()
 def test_ragged(n, k):
     torch.manual_seed(n * 3 + k)
     B, width = 4, n
     scores = torch.rand(B, width, device=DEVICE, dtype=torch.float32)
     seq_lens = torch.full((B,), n, dtype=torch.int32, device=DEVICE)
-    offsets = (torch.arange(B, dtype=torch.int32, device=DEVICE) * 100)
+    offsets = torch.arange(B, dtype=torch.int32, device=DEVICE) * 100
     out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
-    dsa_topk_ragged(scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), out,
-                    offsets.to(KERNEL_DEVICE), None)
+    dsa_topk_ragged(
+        scores.to(KERNEL_DEVICE),
+        seq_lens.to(KERNEL_DEVICE),
+        out,
+        offsets.to(KERNEL_DEVICE),
+        None,
+    )
     torch.xpu.synchronize()
     sel = out.cpu().long()
     off = offsets.cpu().long()
@@ -169,14 +227,20 @@ def test_ragged_row_starts():
     seq_lens = torch.full((B,), n, dtype=torch.int32, device=DEVICE)
     offsets = torch.zeros(B, dtype=torch.int32, device=DEVICE)
     out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
-    dsa_topk_ragged(scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), out,
-                    offsets.to(KERNEL_DEVICE), row_starts.to(KERNEL_DEVICE))
+    dsa_topk_ragged(
+        scores.to(KERNEL_DEVICE),
+        seq_lens.to(KERNEL_DEVICE),
+        out,
+        offsets.to(KERNEL_DEVICE),
+        row_starts.to(KERNEL_DEVICE),
+    )
     torch.xpu.synchronize()
     sel = out.cpu().long()
     rs = row_starts.cpu().long()
     for b in range(B):
-        window = scores[b][rs[b]:rs[b] + n]
+        window = scores[b][rs[b] : rs[b] + n]
         _check_row_values(window, n, sel[b], k)
+
 
 @pytest.mark.parametrize("n,k", [(8192, 512), (16384, 2048)])
 @pytest.mark.parametrize("fill", ["grid", "two_values", "zeros"])
@@ -193,8 +257,9 @@ def test_paged_ties(n, k, fill):
         scores = torch.rand(B, n, device=DEVICE) * keep.float()
     seq_lens = torch.full((B,), n, dtype=torch.int32, device=DEVICE)
     out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
-    dsa_topk_paged(scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), None,
-                   out, 1, None)
+    dsa_topk_paged(
+        scores.to(KERNEL_DEVICE), seq_lens.to(KERNEL_DEVICE), None, out, 1, None
+    )
     torch.xpu.synchronize()
     sel = out.cpu().long()
     for b in range(B):
@@ -204,8 +269,9 @@ def test_paged_ties(n, k, fill):
 # ---------------------------------------------------------------------------
 # sparse (cand): bf16 logits + block transform
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("n,k", [(16384, 512), (8192, 512), (400, 512),
-                                 (16384, 2048), (4000, 512)])
+@pytest.mark.parametrize(
+    "n,k", [(16384, 512), (8192, 512), (400, 512), (16384, 2048), (4000, 512)]
+)
 @torch.inference_mode()
 def test_sparse(n, k):
     torch.manual_seed(n ^ (k * 3))
@@ -213,13 +279,20 @@ def test_sparse(n, k):
     num_blocks = (n + block_size - 1) // block_size
     logits = torch.rand(B, n, device=DEVICE, dtype=torch.bfloat16)
     valid_lens = torch.full((B,), n, dtype=torch.int32, device=DEVICE)
-    blocks = torch.stack([
-        torch.randperm(num_blocks, dtype=torch.int32, device=DEVICE)
-        for _ in range(B)
-    ])
+    blocks = torch.stack(
+        [
+            torch.randperm(num_blocks, dtype=torch.int32, device=DEVICE)
+            for _ in range(B)
+        ]
+    )
     out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
-    dsa_topk_sparse(logits.to(KERNEL_DEVICE), valid_lens.to(KERNEL_DEVICE),
-                    blocks.to(KERNEL_DEVICE), out, block_size)
+    dsa_topk_sparse(
+        logits.to(KERNEL_DEVICE),
+        valid_lens.to(KERNEL_DEVICE),
+        blocks.to(KERNEL_DEVICE),
+        out,
+        block_size,
+    )
     torch.xpu.synchronize()
     sel = out.cpu().long()
     blk = blocks.cpu().long()
@@ -236,3 +309,99 @@ def test_sparse(n, k):
             if v >= 0:
                 col[s] = inv[v]
         _check_row_values(vals[b], n, col, k)
+
+
+# ---------------------------------------------------------------------------
+# ragged medium / long rows (4096 < width <= 65536): sampled-capture paths
+# plus the exact fallback for rows they give up on. Mixed row lengths (short /
+# unsampled / full), non-zero row_starts and out_offsets, and distributions
+# that defeat the sampled plan (ties, clustered, hidden spikes, all equal).
+# ---------------------------------------------------------------------------
+def _ragged_case_scores(fill, B, width):
+    g = torch.Generator(device="cpu").manual_seed(1234 + width)
+    if fill == "uniform":
+        s = torch.rand(B, width, generator=g)
+    elif fill == "randn":
+        s = torch.randn(B, width, generator=g)
+    elif fill == "grid":  # many exact ties
+        s = torch.randn(B, width, generator=g).mul_(2.0).round_().div_(2.0)
+    elif fill == "two_values":
+        s = (torch.rand(B, width, generator=g) < 0.05).float()
+    elif fill == "equal":
+        s = torch.full((B, width), 0.25)
+    elif fill == "clustered":  # top-k crowded into one fp16 key
+        s = 1.0 + torch.rand(B, width, generator=g) * 1e-4
+    elif fill == "spike_hidden":  # spikes the planner's sample misses
+        s = torch.rand(B, width, generator=g)
+        s[:, 300 : 300 + 2048 : 3] += 10.0
+    else:
+        raise ValueError(fill)
+    return s.to(DEVICE)
+
+
+# 4097..16384: medium capture (topk <= 1024); 16385..65536: long segmented
+# capture (topk <= 512; topk 1024 there keeps the streaming path).
+@pytest.mark.parametrize(
+    "width", [4097, 8192, 10240, 16384, 16385, 40960, 65536]
+)
+# "clustered": every value of the row lands in one fp16 key, the capture gives
+# the row up, and the exact DSA path -- built FAST only (DSA_TOPK_MODE=0) --
+# keeps an arbitrary kMaxNumTie (2048) subset of an over-full threshold bin
+# (the sglang FAST contract; same with DSA_TOPK_NO_CAPTURE=1). Checked with the
+# FAST tie tolerance; every other distribution must be exact.
+@pytest.mark.parametrize(
+    "fill",
+    [
+        "uniform",
+        "randn",
+        "grid",
+        "two_values",
+        "equal",
+        "clustered",
+        "spike_hidden",
+    ],
+)
+@pytest.mark.parametrize("k", [512, 1024])
+@torch.inference_mode()
+def test_ragged_capture(width, fill, k):
+    B = 8
+    scores = _ragged_case_scores(fill, B, width)
+    # lengths: trivial, too short to sample, mid, full; starts inside the row
+    lens = [
+        min(width, x)
+        for x in (
+            k // 2,
+            300,
+            width // 2 + 7,
+            width - 5,
+            width,
+            width,
+            2000,
+            width - 1,
+        )
+    ]
+    starts = [0, 3, 1, 5, 0, 0, 17, 1]
+    lens = [min(n, width - st) for n, st in zip(lens, starts)]
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device=DEVICE)
+    row_starts = torch.tensor(starts, dtype=torch.int32, device=DEVICE)
+    offsets = torch.arange(B, dtype=torch.int32, device=DEVICE) * 1000
+    out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
+    dsa_topk_ragged(
+        scores.to(KERNEL_DEVICE).clone(),
+        seq_lens.to(KERNEL_DEVICE),
+        out,
+        offsets.to(KERNEL_DEVICE),
+        row_starts.to(KERNEL_DEVICE),
+    )
+    torch.xpu.synchronize()
+    sel = out.cpu().long()
+    off = offsets.cpu().long()
+    sc = scores.cpu()
+    for b in range(B):
+        col = sel[b].clone()
+        valid = col >= 0
+        col[valid] -= off[b]
+        window = sc[b][starts[b] : starts[b] + lens[b]]
+        _check_row_values(
+            window, lens[b], col, k, fast_tie=(fill == "clustered")
+        )

@@ -120,21 +120,52 @@ struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
     // Scalar head [lo, vec_lo).
     for (uint32_t i = lo + tid; i < vec_lo; i += kBlockSize)
       fn(row[i], i);
-    // Vectorized body: each thread takes stride-kBlockSize Vec4s.
+    // Vectorized body: each thread takes stride-kBlockSize Vec4s, kBatch per
+    // iteration issued back to back (see TopKRadixBase::for_each_input).
+    // base = row + vec_lo with vec_lo a multiple of 4, so alignment is a row
+    // property, resolved once.
     const uint32_t num_vec =
         vec_hi > vec_lo ? (vec_hi - vec_lo) / kVecSize : 0u;
     const float* base = row + vec_lo;
-    for (uint32_t v = tid; v < num_vec; v += kBlockSize) {
+    if (vec_t::is_vec_aligned(base))
+      chunk_body<true>(base, vec_lo, num_vec, tid, fn);
+    else
+      chunk_body<false>(base, vec_lo, num_vec, tid, fn);
+    // Scalar tail [vec_hi, hi).
+    for (uint32_t i = vec_hi + tid; i < hi; i += kBlockSize)
+      fn(row[i], i);
+  }
+
+  template <bool kAligned, typename F>
+  static inline void chunk_body(
+      const float* base,
+      uint32_t vec_lo,
+      uint32_t num_vec,
+      uint32_t tid,
+      F& fn) {
+    constexpr uint32_t kStride = kBlockSize;
+    uint32_t v = tid;
+    for (; v + (kBatch - 1) * kStride < num_vec; v += kBatch * kStride) {
+      vec_t cur[kBatch];
+#pragma unroll
+      for (uint32_t u = 0; u < kBatch; ++u)
+        cur[u].template load_t<kAligned>(base, v + u * kStride);
+#pragma unroll
+      for (uint32_t u = 0; u < kBatch; ++u) {
+        const uint32_t idx0 = vec_lo + (v + u * kStride) * kVecSize;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize; ++j)
+          fn(cur[u][j], idx0 + j);
+      }
+    }
+    for (; v < num_vec; v += kStride) {
       vec_t cur;
-      cur.load(base, v);
+      cur.template load_t<kAligned>(base, v);
       const uint32_t idx0 = vec_lo + v * kVecSize;
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j)
         fn(cur[j], idx0 + j);
     }
-    // Scalar tail [vec_hi, hi).
-    for (uint32_t i = vec_hi + tid; i < hi; i += kBlockSize)
-      fn(row[i], i);
   }
 
   [[sycl::reqd_sub_group_size(32)]] void

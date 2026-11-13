@@ -12,8 +12,10 @@
 
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 #include "dispatch_utils.h"
 #include "utils.h"
@@ -23,6 +25,7 @@
 #include "dsa_topk/topk_register.hpp"
 #include "dsa_topk/topk_streaming.hpp"
 #include "dsa_topk/topk_coop.hpp"
+#include "dsa_topk/topk_capture.hpp"
 
 namespace vllm {
 namespace dsa_topk {
@@ -166,6 +169,235 @@ struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
 
     TopKProblem problem{in, out, topk, seq_len, offset, 0};
     run_forward<kLevel>(item, problem, &smem_[0]);
+  }
+};
+
+// ===========================================================================
+// Ragged (prefill) sampled-capture path for medium rows (see
+// topk_capture.hpp): 128 threads a row, single streaming pass. A row the
+// capture cannot finish (prediction miss, too short to sample, too long to
+// address) is appended to a fail list ws[1 + i] (count in ws[0]) and redone
+// exactly by RaggedFallbackKernel. Output contract identical to RaggedKernel.
+// ===========================================================================
+struct RaggedCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
+  sycl::local_accessor<char, 1> smem_;
+  const float* scores_;
+  const int32_t* seq_lens_;
+  const int32_t* row_starts_;  // may be null
+  const int32_t* out_offsets_;
+  int32_t* out_;
+  int32_t* ws_;  // [0] fail count, [1 + i] failed row ids
+  int64_t score_stride_;
+  uint32_t topk_;
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem_ = sycl::local_accessor<char, 1>(
+        sycl::range<1>(sizeof(cap::CaptureSmem)), cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void
+  operator()(sycl::nd_item<1> item) const {
+    const uint32_t bx = item.get_group(0);
+    const uint32_t tx = item.get_local_linear_id();
+    const uint32_t topk = topk_;
+    const uint32_t seq_len = static_cast<uint32_t>(seq_lens_[bx]);
+    const int32_t row_start = row_starts_ ? row_starts_[bx] : 0;
+    const int32_t offset = out_offsets_[bx];
+    int32_t* out = out_ + static_cast<int64_t>(bx) * topk;
+    const float* in =
+        scores_ + static_cast<int64_t>(bx) * score_stride_ + row_start;
+
+    if (seq_len <= topk) {
+      for (uint32_t t = tx; t < topk; t += cap::kThreads)
+        out[t] = t < seq_len ? static_cast<int32_t>(t) + offset : -1;
+      return;
+    }
+    // Uniform per row: every thread reads the same seq_len / result.
+    bool done = false;
+    if (seq_len >= static_cast<uint32_t>(cap::kCapMinRow) &&
+        seq_len <= static_cast<uint32_t>(cap::kMaxRow)) {
+      auto& f = *reinterpret_cast<cap::CaptureSmem*>(&smem_[0]);
+      done = cap::captureRow(
+          item,
+          f,
+          in,
+          static_cast<int>(seq_len),
+          out,
+          static_cast<int>(topk),
+          offset);
+    }
+    if (!done && tx == 0) {
+      const int32_t i = GAtomic(ws_[0]).fetch_add(1);
+      ws_[1 + i] = static_cast<int32_t>(bx);
+    }
+  }
+};
+
+// Exact redo of the rows a capture path listed, on the existing 1024-thread
+// path. Fixed grid; each work-group walks the list with a grid stride, so an
+// empty list costs one read a group. Every listed row has seq_len > topk.
+template <int kLevel>
+struct RaggedFallbackKernel : vllm::xpu::SyclKernelConfigConvention {
+  sycl::local_accessor<char, 1> smem_;
+  float* scores_;
+  const int32_t* seq_lens_;
+  const int32_t* row_starts_;  // may be null
+  const int32_t* out_offsets_;
+  int32_t* out_;
+  const int32_t* fail_count_;
+  const int32_t* fail_list_;
+  int64_t score_stride_;
+  uint32_t topk_;
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem_ = sycl::local_accessor<char, 1>(sycl::range<1>(sizeof(AllSmem)), cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void
+  operator()(sycl::nd_item<1> item) const {
+    const int32_t n = fail_count_[0];
+    const int32_t grid = static_cast<int32_t>(item.get_group_range(0));
+    for (int32_t i = static_cast<int32_t>(item.get_group(0)); i < n;
+         i += grid) {
+      const uint32_t bx = static_cast<uint32_t>(fail_list_[i]);
+      const uint32_t seq_len = static_cast<uint32_t>(seq_lens_[bx]);
+      const int32_t row_start = row_starts_ ? row_starts_[bx] : 0;
+      const float* in =
+          scores_ + static_cast<int64_t>(bx) * score_stride_ + row_start;
+      int32_t* out = out_ + static_cast<int64_t>(bx) * topk_;
+      TopKProblem problem{in, out, topk_, seq_len, out_offsets_[bx], 0};
+      run_forward<kLevel>(item, problem, &smem_[0]);
+      sycl::group_barrier(item.get_group());  // SLM reused by the next row
+    }
+  }
+};
+
+// ===========================================================================
+// Ragged long rows (16384 < width <= 65536): segmented single-pass capture,
+// K0 plan / K1 capture per 8192-column segment / K2 select (topk_capture.hpp),
+// rows given up on redone by RaggedFallbackKernel<2> (streaming). 128 threads.
+// ===========================================================================
+struct RaggedLongArgs {
+  const float* scores;
+  const int32_t* seq_lens;
+  const int32_t* row_starts;  // may be null
+  const int32_t* out_offsets;
+  int32_t* out;
+  int64_t score_stride;
+  uint32_t topk;
+  cap::LongWs ws;
+
+  inline const float* row(uint32_t bx) const {
+    return scores + static_cast<int64_t>(bx) * score_stride +
+           (row_starts ? row_starts[bx] : 0);
+  }
+};
+
+struct RaggedLongPlanKernel : vllm::xpu::SyclKernelConfigConvention {
+  sycl::local_accessor<char, 1> smem_;
+  RaggedLongArgs a_;
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem_ = sycl::local_accessor<char, 1>(
+        sycl::range<1>(sizeof(cap::LongPlanSmem)), cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void
+  operator()(sycl::nd_item<1> item) const {
+    const uint32_t bx = item.get_group(0);
+    const uint32_t tx = item.get_local_linear_id();
+    const int length = a_.seq_lens[bx];
+    // K2 (a later launch) is the first to append; reset its count here.
+    if (bx == 0 && tx == 0) a_.ws.failCount[0] = 0;
+    if (length <= static_cast<int>(a_.topk) || length > cap::kMaxRow) {
+      // trivial rows: K2 writes them; too-long rows: fail -> exact redo
+      if (tx == 0) {
+        a_.ws.cutKey[bx] = -1;
+        a_.ws.count[bx] = 0;
+        a_.ws.fail[bx] = length > cap::kMaxRow ? 1 : 0;
+      }
+      return;
+    }
+    auto& s = *reinterpret_cast<cap::LongPlanSmem*>(&smem_[0]);
+    cap::longPlan(
+        item,
+        s,
+        a_.row(bx),
+        length,
+        static_cast<int>(a_.topk),
+        static_cast<int>(bx),
+        a_.ws);
+  }
+};
+
+struct RaggedLongCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
+  sycl::local_accessor<char, 1> smem_;
+  RaggedLongArgs a_;
+  int nseg_;
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem_ = sycl::local_accessor<char, 1>(
+        sycl::range<1>(sizeof(cap::LongCaptureSmem)), cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void
+  operator()(sycl::nd_item<1> item) const {
+    const int g = item.get_group(0);
+    const uint32_t bx = static_cast<uint32_t>(g / nseg_);
+    const int segStart = (g % nseg_) * cap::kLongSeg;
+    const int length = a_.seq_lens[bx];
+    const int cutKey = a_.ws.cutKey[bx];
+    if (length <= static_cast<int>(a_.topk) || cutKey < 0 || segStart >= length)
+      return;
+    auto& s = *reinterpret_cast<cap::LongCaptureSmem*>(&smem_[0]);
+    cap::longCapture(
+        item,
+        s,
+        a_.row(bx),
+        segStart,
+        sycl::min(cap::kLongSeg, length - segStart),
+        cutKey,
+        static_cast<int>(bx),
+        a_.ws);
+  }
+};
+
+struct RaggedLongSelectKernel : vllm::xpu::SyclKernelConfigConvention {
+  sycl::local_accessor<char, 1> smem_;
+  RaggedLongArgs a_;
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem_ = sycl::local_accessor<char, 1>(
+        sycl::range<1>(sizeof(cap::LongSelectSmem)), cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void
+  operator()(sycl::nd_item<1> item) const {
+    const uint32_t bx = item.get_group(0);
+    const uint32_t tx = item.get_local_linear_id();
+    const uint32_t topk = a_.topk;
+    const uint32_t length = static_cast<uint32_t>(a_.seq_lens[bx]);
+    const int32_t offset = a_.out_offsets[bx];
+    int32_t* out = a_.out + static_cast<int64_t>(bx) * topk;
+    if (length <= topk) {
+      for (uint32_t t = tx; t < topk; t += cap::kThreads)
+        out[t] = t < length ? static_cast<int32_t>(t) + offset : -1;
+      return;
+    }
+    auto& s = *reinterpret_cast<cap::LongSelectSmem*>(&smem_[0]);
+    const bool done = cap::longSelect(
+        item,
+        s,
+        a_.row(bx),
+        out,
+        static_cast<int>(topk),
+        offset,
+        static_cast<int>(bx),
+        a_.ws);
+    if (!done && tx == 0) {
+      const int32_t i = GAtomic(a_.ws.failCount[0]).fetch_add(1);
+      a_.ws.failList[i] = static_cast<int32_t>(bx);
+    }
   }
 };
 
@@ -484,6 +716,107 @@ void dsa_topk_ragged(
   int32_t* o = out_indices.data_ptr<int32_t>();
   const int64_t sstride = scores.stride(0);
   const int level = level_for(scores.size(1));
+
+  // Sampled single-pass capture paths (128 threads), with the rows they give
+  // up on redone exactly by the existing 1024-thread path:
+  //   4096 < width <= 16384, topk <= 1024 : one capture group a row;
+  //   16384 < width <= 65536, topk <= 512 : K0 plan / K1 segment capture /
+  //                                         K2 select (reads the row ~once).
+  // DSA_TOPK_NO_CAPTURE forces the old paths (A/B and debugging).
+  const int64_t width = scores.size(1);
+  static const bool kNoCapture = std::getenv("DSA_TOPK_NO_CAPTURE") != nullptr;
+  const bool medium = width > 4096 && width <= 16384 &&
+                      topk <= static_cast<uint32_t>(cap::kCapMaxTopK);
+  const bool lng = width > 16384 && width <= cap::kMaxRow && topk <= 512;
+  if (!kNoCapture && (medium || lng)) {
+    const auto iopts =
+        at::TensorOptions().dtype(at::kInt).device(scores.device());
+    const int64_t nb = static_cast<int64_t>(B);
+    // Exact redo of listed rows: two resident 1024-thread groups per Xe core.
+    const uint32_t grid = std::min<uint32_t>(
+        B, 2u * static_cast<uint32_t>(probe_xe_cores(queue)));
+    const sycl::range<1> fb_global(
+        static_cast<size_t>(grid) * TopKConfig::kBlockSize);
+    const sycl::range<1> fb_local(TopKConfig::kBlockSize);
+    auto fallback = [&](auto k, const int32_t* count, const int32_t* list) {
+      k.scores_ = s;
+      k.seq_lens_ = sl;
+      k.row_starts_ = rs;
+      k.out_offsets_ = off;
+      k.out_ = o;
+      k.fail_count_ = count;
+      k.fail_list_ = list;
+      k.score_stride_ = sstride;
+      k.topk_ = topk;
+      vllm::xpu::sycl_kernel_submit(queue, fb_global, fb_local, k);
+    };
+    const sycl::range<1> cap_local(cap::kThreads);
+
+    if (medium) {
+      auto ws = at::empty({nb + 1}, iopts);  // [0] count, [1 + i] rows
+      int32_t* w = ws.data_ptr<int32_t>();
+      queue.memset(w, 0, sizeof(int32_t));
+      RaggedCaptureKernel kc;
+      kc.scores_ = s;
+      kc.seq_lens_ = sl;
+      kc.row_starts_ = rs;
+      kc.out_offsets_ = off;
+      kc.out_ = o;
+      kc.ws_ = w;
+      kc.score_stride_ = sstride;
+      kc.topk_ = topk;
+      vllm::xpu::sycl_kernel_submit(
+          queue,
+          sycl::range<1>(static_cast<size_t>(B) * cap::kThreads),
+          cap_local,
+          kc);
+      if (level == 0)
+        fallback(RaggedFallbackKernel<0>{}, w, w + 1);
+      else
+        fallback(RaggedFallbackKernel<1>{}, w, w + 1);
+      return;
+    }
+
+    // Long rows. meta: cutKey[B] | count[B] | fail[B] | failList[B] | failCount
+    // (all written by K0 before use, no memset); cap: B x kCapSlots.
+    auto meta = at::empty({4 * nb + 1}, iopts);
+    auto capbuf = at::empty({nb, static_cast<int64_t>(cap::kCapSlots)}, iopts);
+    int32_t* m = meta.data_ptr<int32_t>();
+    RaggedLongArgs a{
+        s,
+        sl,
+        rs,
+        off,
+        o,
+        sstride,
+        topk,
+        cap::LongWs{
+            m,
+            m + nb,
+            m + 2 * nb,
+            capbuf.data_ptr<int32_t>(),
+            m + 3 * nb,
+            m + 4 * nb}};
+    const sycl::range<1> per_row(static_cast<size_t>(B) * cap::kThreads);
+    const int nseg =
+        static_cast<int>((width + cap::kLongSeg - 1) / cap::kLongSeg);
+    RaggedLongPlanKernel k0;
+    k0.a_ = a;
+    vllm::xpu::sycl_kernel_submit(queue, per_row, cap_local, k0);
+    RaggedLongCaptureKernel k1;
+    k1.a_ = a;
+    k1.nseg_ = nseg;
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::range<1>(static_cast<size_t>(B) * nseg * cap::kThreads),
+        cap_local,
+        k1);
+    RaggedLongSelectKernel k2;
+    k2.a_ = a;
+    vllm::xpu::sycl_kernel_submit(queue, per_row, cap_local, k2);
+    fallback(RaggedFallbackKernel<2>{}, a.ws.failCount, a.ws.failList);
+    return;
+  }
 
   if (level == 0)
     launch_ragged<0>(queue, s, sl, rs, off, o, B, sstride, topk);
