@@ -62,6 +62,45 @@ struct Vec4 {
                  ? sycl::bit_cast<float>(static_cast<uint32_t>(p[j]) << 16)
                  : pad;
   }
+  // Unchecked vector loads: caller guarantees the row base is aligned to one
+  // vector (16 B fp32 / 8 B bf16), so no per-load alignment branch.
+  inline void load_aligned(const float* ptr, int64_t vi) {
+    v = *reinterpret_cast<const sycl::vec<float, 4>*>(ptr + vi * 4);
+  }
+  inline void load_aligned(const sycl::ext::oneapi::bfloat16* ptr, int64_t vi) {
+    const sycl::vec<uint16_t, 4> h =
+        *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
+            reinterpret_cast<const uint16_t*>(ptr) + vi * 4);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      v[j] = sycl::bit_cast<float>(static_cast<uint32_t>(h[j]) << 16);
+  }
+  // Scalar element loads, no alignment requirement and no alignment check.
+  inline void load_scalar(const float* ptr, int64_t vi) {
+    const float* p = ptr + vi * 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      v[j] = p[j];
+  }
+  inline void load_scalar(const sycl::ext::oneapi::bfloat16* ptr, int64_t vi) {
+    load(ptr, vi);  // bf16 load() is already the scalar form
+  }
+  // Compile-time choice. ptr + vi * 4 moves by whole vectors, so whether a
+  // load is vector-aligned depends only on the row base: callers test it ONCE
+  // per row (is_vec_aligned) and pick the instantiation, instead of the
+  // per-load runtime check in load(), which made every unrolled load site
+  // carry both a vector and a scalar code path behind a branch.
+  template <bool kAligned, typename T>
+  inline void load_t(const T* ptr, int64_t vi) {
+    if constexpr (kAligned)
+      load_aligned(ptr, vi);
+    else
+      load_scalar(ptr, vi);
+  }
+  template <typename T>
+  static inline bool is_vec_aligned(const T* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) % (4 * sizeof(T))) == 0;
+  }
   inline float operator[](uint32_t j) const { return v[j]; }
   inline float& operator[](uint32_t j) {
     return reinterpret_cast<float*>(&v)[j];
@@ -100,26 +139,54 @@ struct TopKRadixBase : TieOps {
 
   // for_each_input: single-block vectorized scan, fn(value, index). N==1 path
   // only (cluster scan not ported in stage 1).
+  //
+  // Each thread walks vectors tx, tx + kBlockSize, ... . The body is batched:
+  // kBatch vectors per iteration, issued back to back with no checks between
+  // them (the only check is one loop condition per batch), so kBatch loads
+  // are in flight at once. Alignment is a row property and is resolved once.
+  static constexpr uint32_t kBatch = 4;
+
   template <typename F>
   static void for_each_input(
       const sycl::nd_item<1>& item, const float* in, uint32_t seq_len, F&& fn) {
+    if (vec_t::is_vec_aligned(in))
+      for_each_input_impl<true>(item, in, seq_len, fn);
+    else
+      for_each_input_impl<false>(item, in, seq_len, fn);
+  }
+
+  template <bool kAligned, typename F>
+  static void for_each_input_impl(
+      const sycl::nd_item<1>& item, const float* in, uint32_t seq_len, F& fn) {
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t num_full = seq_len / kVecSize;
     constexpr uint32_t kStride = kBlockSize;
     uint32_t vi = tx;
-    if (vi < num_full) {
-      vec_t next_vec;
-      next_vec.load(in, vi);
-      do {
-        const vec_t cur = next_vec;
-        vi += kStride;
-        if (vi < num_full) next_vec.load(in, vi);
-        const uint32_t base = (vi - kStride) * kVecSize;
+    // Full batches: all kBatch vectors of this lane are in range.
+    for (; vi + (kBatch - 1) * kStride < num_full; vi += kBatch * kStride) {
+      vec_t cur[kBatch];
+#pragma unroll
+      for (uint32_t u = 0; u < kBatch; ++u)
+        cur[u].template load_t<kAligned>(in, vi + u * kStride);
+#pragma unroll
+      for (uint32_t u = 0; u < kBatch; ++u) {
+        const uint32_t base = (vi + u * kStride) * kVecSize;
 #pragma unroll
         for (uint32_t j = 0; j < kVecSize; ++j)
-          fn(cur[j], base + j);
-      } while (vi < num_full);
+          fn(cur[u][j], base + j);
+      }
     }
+    // Remainder: fewer than kBatch full vectors left for this lane.
+    for (; vi < num_full; vi += kStride) {
+      vec_t cur;
+      cur.template load_t<kAligned>(in, vi);
+      const uint32_t base = vi * kVecSize;
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j)
+        fn(cur[j], base + j);
+    }
+    // vi is now this lane's first vector index >= num_full; the lane whose
+    // sequence lands exactly on num_full owns the partial tail (if any).
     if (vi == num_full) {
       const uint32_t base = vi * kVecSize;
       if (base == seq_len) return;
