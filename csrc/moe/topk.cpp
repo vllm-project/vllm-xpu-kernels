@@ -3,7 +3,6 @@
 #include "../utils.h"
 #include "../dispatch_utils.h"
 #include "sycl_launch.h"
-#include "packed_topk.hpp"
 #include "topk_net.hpp"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
@@ -302,11 +301,10 @@ template <
     typename InputdType,
     typename IndType,
     ScoringFunc ScoringFuncParam,
-    bool HAS_BIAS,
-    bool COMPACT>
+    bool FAST_PATH>
 class TopKGating {
   using Scratch = std::conditional_t<
-      COMPACT,
+      FAST_PATH,
       sycl::local_accessor<uint64_t, 1>,
       EmptyTopkScratch>;
 
@@ -504,7 +502,9 @@ class TopKGating {
 
     static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
 
-    if constexpr (COMPACT) {
+    // Falls through to repeated argmax when the candidates do not fit in one
+    // sub-group (e.g. crowded ties).
+    if constexpr (FAST_PATH) {
       if (compact_topk<ELTS_PER_LDG, COLS_PER_GROUP_LDG>(
               row_chunk,
               sg,
@@ -517,10 +517,12 @@ class TopKGating {
       }
     }
 
+    // Bias is a runtime branch so it does not double the instantiations.
+    const bool has_bias = !FAST_PATH && bias != nullptr;
     // If bias is not null, use biased value for selection
     float row_chunk_with_bias[VPT];
     // Apply correction bias
-    if constexpr (HAS_BIAS) {
+    if (has_bias) {
 #pragma unroll
       for (int ldg = 0; ldg < LDG_PER_THREAD; ++ldg) {
 #pragma unroll
@@ -551,9 +553,9 @@ class TopKGating {
       float max_val_with_bias = row_chunk_with_bias[0];
       float max_val = row_chunk[0];
       int expert_local = start_col;
-      if constexpr (
-          !HAS_BIAS && VPT >= 8 && VPT % 4 == 0 &&
-          THREADS_PER_ROW == WARP_SIZE_PARAM) {
+      constexpr bool kChunkedArgmax =
+          VPT >= 8 && VPT % 4 == 0 && THREADS_PER_ROW == WARP_SIZE_PARAM;
+      if (kChunkedArgmax && !has_bias) {
         local_argmax<ELTS_PER_LDG, COLS_PER_GROUP_LDG>(
             row_chunk_with_bias, start_col, max_val_with_bias, expert_local);
       } else {
@@ -591,7 +593,7 @@ class TopKGating {
             local_max_with_bias == max_val_with_bias ? expert_local
                                                      : 0x7fffffff,
             sycl::minimum<int>());
-        if constexpr (HAS_BIAS) {
+        if (has_bias) {
           max_val = sycl::select_from_group(
               sg, max_val, (expert / ELTS_PER_LDG) % THREADS_PER_ROW);
         } else {
@@ -891,10 +893,10 @@ void topk_gating_launcher_helper(
 
   sycl::range<2> grid(1, num_blocks);
   sycl::range<2> block(WARPS_PER_TB, WARP_SIZE_PARAM);
-  auto submit = [&]<bool HAS_BIAS, bool COMPACT>() {
+  auto submit = [&]<bool FAST_PATH>() {
     queue.submit([&](sycl::handler& cgh) {
       auto candidate_scratch = [&]() {
-        if constexpr (COMPACT) {
+        if constexpr (FAST_PATH) {
           return sycl::local_accessor<uint64_t, 1>(
               sycl::range<1>(WARPS_PER_TB * WARP_SIZE_PARAM), cgh);
         } else {
@@ -912,8 +914,7 @@ void topk_gating_launcher_helper(
               InputdType,
               IndType,
               ScoringFuncParam,
-              HAS_BIAS,
-              COMPACT>(
+              FAST_PATH>(
               candidate_scratch,
               input,
               finished,
@@ -930,19 +931,19 @@ void topk_gating_launcher_helper(
               is_padding));
     });
   };
-  if (bias != nullptr) {
-    submit.template operator()<true, false>();
-  } else {
-    if constexpr (
-        EXPERTS == 512 && std::is_same_v<InputdType, float> &&
-        ScoringFuncParam == ScoringFunc::SOFTMAX && ROWS_PER_WARP == 1) {
-      if (num_rows >= 4096 && k == 10) {
-        submit.template operator()<false, true>();
-        return;
-      }
+  // The fast path covers logits [40, 512] and [32768, 512] with top-10.
+  if constexpr (
+      EXPERTS == 512 && std::is_same_v<InputdType, float> &&
+      std::is_same_v<IndType, int> &&
+      ScoringFuncParam == ScoringFunc::SOFTMAX) {
+    // Candidate compaction keeps one row per sub-group in SLM scratch.
+    static_assert(ROWS_PER_WARP == 1);
+    if (bias == nullptr && k == 10) {
+      submit.template operator()<true>();
+      return;
     }
-    submit.template operator()<false, false>();
   }
+  submit.template operator()<false>();
 }
 
 #define LAUNCH_TOPK(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES, SCORING_FUNC)        \
@@ -986,41 +987,6 @@ void topk_gating_kernel_launcher(
     const double routed_scaling_factor,
     const bool* is_padding,
     sycl::queue& queue) {
-  if constexpr (
-      ScoringFuncParam == ScoringFunc::SOFTMAX && sizeof(InputdType) == 2 &&
-      std::is_same_v<IndType, int>) {
-    if (num_experts == 512 && bias == nullptr && num_tokens > 0 &&
-        num_tokens <= 2048 && (topk == 3 || topk == 10)) {
-      const bool narrow_subgroup = num_tokens > 512;
-      constexpr int wg = 64;
-      auto submit = [&]<int TOPK, int SG_SIZE>() {
-        const size_t groups = (num_tokens + wg / SG_SIZE - 1) / (wg / SG_SIZE);
-        queue.parallel_for(
-            sycl::nd_range<1>{{groups * wg}, {wg}},
-            packed_topk::PackedTopK<InputdType, TOPK, SG_SIZE>{
-                gating_output,
-                topk_weights,
-                topk_indices,
-                token_expert_indices,
-                is_padding,
-                {renormalize},
-                routed_scaling_factor,
-                num_tokens});
-      };
-      if (topk == 3) {
-        if (narrow_subgroup) {
-          submit.template operator()<3, 16>();
-        } else {
-          submit.template operator()<3, 32>();
-        }
-      } else if (narrow_subgroup) {
-        submit.template operator()<10, 16>();
-      } else {
-        submit.template operator()<10, 32>();
-      }
-      return;
-    }
-  }
   if constexpr (std::is_same_v<IndType, int>) {
     constexpr auto score = ScoringFuncParam == ScoringFunc::SOFTMAX
                                ? topk_net::Score::SOFTMAX
