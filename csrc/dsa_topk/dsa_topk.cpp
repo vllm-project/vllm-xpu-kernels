@@ -26,6 +26,7 @@
 #include "dsa_topk/topk_streaming.hpp"
 #include "dsa_topk/topk_coop.hpp"
 #include "dsa_topk/topk_capture.hpp"
+#include "dsa_topk/topk_bf16_small.hpp"
 
 namespace vllm {
 namespace dsa_topk {
@@ -463,6 +464,60 @@ struct SparseKernel : vllm::xpu::SyclKernelConfigConvention {
   }
 };
 
+// ===========================================================================
+// Sparse (cand) kernel, bf16-native: exact two-pass 8-bit radix select on
+// ordered 16-bit bf16 keys (port of sglang topk_bf16_small.cuh, adapted for
+// Xe; see topk_bf16_small.hpp). Same interface and output as SparseKernel.
+// Requires 16 B aligned rows; otherwise (or DSA_TOPK_SPARSE_LEGACY=1) the
+// fp32 register path SparseKernel is used.
+// ===========================================================================
+struct SparseBF16Kernel : vllm::xpu::SyclKernelConfigConvention {
+  using C = bf16s::Config;
+  sycl::local_accessor<uint32_t, 1> smem_;
+  const uint16_t* logits_;
+  const int32_t* valid_lens_;
+  const int32_t* blocks_;
+  int32_t* out_;
+  int64_t logit_stride_;
+  int64_t block_stride_;
+  uint32_t topk_;
+  uint32_t block_bits_;
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem_ =
+        sycl::local_accessor<uint32_t, 1>(sycl::range<1>(C::kSmemWords), cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(bf16s::Config::kSG)]] void
+  operator()(sycl::nd_item<1> item) const {
+    const uint32_t bx = item.get_group(0);
+    const uint32_t tx = item.get_local_linear_id();
+    const uint32_t topk = topk_;
+    const uint32_t n = static_cast<uint32_t>(valid_lens_[bx]);
+    int32_t* out = out_ + static_cast<int64_t>(bx) * topk;
+    const int32_t* blk = blocks_ + static_cast<int64_t>(bx) * block_stride_;
+    const uint32_t bmask = (1u << block_bits_) - 1u;
+    const auto xform = [&](uint32_t j) -> int32_t {
+      return (blk[j >> block_bits_] << block_bits_) |
+             static_cast<int32_t>(j & bmask);
+    };
+
+    if (n <= topk) {
+      for (uint32_t t = tx; t < topk; t += C::kBlockSize)
+        out[t] = t < n ? xform(t) : -1;
+      return;
+    }
+
+    uint32_t* smem = &smem_[0];
+    const uint16_t* row = logits_ + static_cast<int64_t>(bx) * logit_stride_;
+    const uint32_t num_staged =
+        bf16s::select_row<C::kSG>(item, row, n, topk, smem);
+    const uint32_t* stage = smem + C::kUnion;
+    for (uint32_t t = tx; t < topk; t += C::kBlockSize)
+      out[t] = t < num_staged ? xform(stage[t]) : -1;
+  }
+};
+
 // ---------------------------------------------------------------------------
 template <int kLevel>
 static void launch_paged(
@@ -856,6 +911,32 @@ void dsa_topk_sparse(
   int32_t* o = out_indices.data_ptr<int32_t>();
   const uint32_t block_bits =
       static_cast<uint32_t>(std::log2(static_cast<double>(block_size)));
+  // bf16-native exact radix select; needs 16 B aligned rows.
+  // DSA_TOPK_SPARSE_LEGACY=1 forces the fp32 register path.
+  static const bool kSparseLegacy =
+      std::getenv("DSA_TOPK_SPARSE_LEGACY") != nullptr;
+  const bool aligned =
+      (reinterpret_cast<uintptr_t>(logits.data_ptr()) % 16 == 0) &&
+      (logits.stride(0) % bf16s::Config::kVecSize == 0) &&
+      logits.stride(1) == 1;
+  if (!kSparseLegacy && aligned && topk <= bf16s::Config::kMaxTopK &&
+      logits.size(1) <= (int64_t)bf16s::Config::kMaxSeqLen) {
+    const sycl::range<1> global(
+        static_cast<size_t>(B) * bf16s::Config::kBlockSize);
+    const sycl::range<1> local(bf16s::Config::kBlockSize);
+    SparseBF16Kernel k;
+    k.logits_ = reinterpret_cast<const uint16_t*>(logits.data_ptr());
+    k.valid_lens_ = vl;
+    k.blocks_ = bk;
+    k.out_ = o;
+    k.logit_stride_ = logits.stride(0);
+    k.block_stride_ = blocks.stride(0);
+    k.topk_ = topk;
+    k.block_bits_ = block_bits;
+    vllm::xpu::sycl_kernel_submit(queue, global, local, k);
+    return;
+  }
+
   const int level = level_for(logits.size(1));  // 0 or 1 (<=16384)
 
   if (level == 0)
