@@ -97,7 +97,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "Tensor rms_norm_weight, float rms_norm_eps, Tensor cos_sin_cache, "
       "Tensor! k_cache, Tensor kv_slot_mapping, int kv_cache_block_size, "
       "int compress_ratio, int overlap, int rope_head_dim, int token_stride, "
-      "int scale_dim, int kv_block_stride) -> ()");
+      "int scale_dim, int kv_block_stride, Tensor(a!)? workspace=None) -> ()");
   xpu_ops.impl(
       "fused_kv_compress_norm_rope_insert_sparse_attn",
       torch::kXPU,
