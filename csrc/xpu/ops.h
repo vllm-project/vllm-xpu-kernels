@@ -471,7 +471,8 @@ void deepseek_fused_indexer_qk_rope_fp8_cache(
     double k_norm_eps,
     torch::Tensor& kv_cache,
     const torch::Tensor& slot_mapping,
-    const std::optional<torch::Tensor>& k_out);
+    const std::optional<torch::Tensor>& k_out,
+    bool rope_first);
 
 void deepseek_fused_indexer_q_rope_mxfp4(
     const torch::Tensor& q,
