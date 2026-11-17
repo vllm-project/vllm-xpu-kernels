@@ -51,6 +51,16 @@ inline scale_t encode_scale(float pow2_scale) {
   }
 }
 
+// Stores a power-of-two scale into a float or e8m0 scale tensor chosen at
+// runtime; keeps the scale dtype out of the kernel templates (binary size).
+inline void store_scale(void* scales, int64_t idx, bool e8m0, float y_s) {
+  if (e8m0) {
+    static_cast<uint8_t*>(scales)[idx] = encode_scale<uint8_t>(y_s);
+  } else {
+    static_cast<float*>(scales)[idx] = y_s;
+  }
+}
+
 // Row-major e8m0 scale store: lane `v` (v % 32 == sub-group lane, L lanes per
 // group) owns group v / L of `scales`. Must be called by all lanes of the
 // sub-group (including inactive ones). Lanes with v % (4 * L) == 0 write the

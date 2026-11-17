@@ -179,14 +179,9 @@ class rms_norm_dynamic_per_token_quant_kernel {
   const int hidden_size;
 };
 
-// ue8m0 is a uniform runtime switch to keep the instantiation count (and
-// binary size) down. uint8_t (e8m0) scales are only used with ue8m0 set.
-template <
-    typename scalar_t,
-    typename out_t,
-    bool has_residual,
-    int CPT,
-    typename scale_t = float>
+// ue8m0 and the scale dtype (float or e8m0) are uniform runtime switches to
+// keep the instantiation count (and binary size) down.
+template <typename scalar_t, typename out_t, bool has_residual, int CPT>
 class rms_norm_per_block_quant_kernel
     : public vllm::xpu::SyclKernelScratchConvention {
  public:
@@ -195,7 +190,7 @@ class rms_norm_per_block_quant_kernel
       scalar_t* __restrict__ residual_,
       const scalar_t* __restrict__ input_,
       const scalar_t* __restrict__ weight_,
-      scale_t* __restrict__ scales_,
+      void* __restrict__ scales_,
       const float epsilon_,
       const int hidden_size_,
       const int group_size_,
@@ -203,7 +198,8 @@ class rms_norm_per_block_quant_kernel
       const int64_t scale_stride_token_,
       const int64_t scale_stride_group_,
       const int64_t input_stride_,
-      const bool scale_ue8m0_)
+      const bool scale_ue8m0_,
+      const bool scale_e8m0_)
       : out(out_),
         residual(residual_),
         input(input_),
@@ -216,7 +212,8 @@ class rms_norm_per_block_quant_kernel
         scale_stride_token(scale_stride_token_),
         scale_stride_group(scale_stride_group_),
         input_stride(input_stride_),
-        scale_ue8m0(scale_ue8m0_) {}
+        scale_ue8m0(scale_ue8m0_),
+        scale_e8m0(scale_e8m0_) {}
 
   size_t sycl_ker_scratch_bytes() const {
     return static_cast<size_t>(hidden_size) * sizeof(scalar_t);
@@ -344,7 +341,7 @@ class rms_norm_per_block_quant_kernel
         const int64_t scale_idx =
             token_idx * scale_stride_token +
             static_cast<int64_t>(g_idx) * scale_stride_group;
-        scales[scale_idx] = mx::encode_scale<scale_t>(group_scale);
+        mx::store_scale(scales, scale_idx, scale_e8m0, group_scale);
       }
 
       if (active) {
@@ -376,7 +373,7 @@ class rms_norm_per_block_quant_kernel
   scalar_t* __restrict__ residual;
   const scalar_t* __restrict__ input;
   const scalar_t* __restrict__ weight;
-  scale_t* __restrict__ scales;
+  void* __restrict__ scales;
   const float epsilon;
   const int hidden_size;
   const int group_size;
@@ -385,6 +382,7 @@ class rms_norm_per_block_quant_kernel
   const int64_t scale_stride_group;
   const int64_t input_stride;
   const bool scale_ue8m0;
+  const bool scale_e8m0;
 };
 
 template <typename scalar_t, bool has_residual>
@@ -1359,56 +1357,59 @@ void call_rms_norm_per_block_quant_kernel(
       input.scalar_type(),
       " input");
 
-  auto launch_res = [&](auto cpt_tag, auto res_tag, auto* scales_ptr) {
-    using scale_t = std::remove_pointer_t<decltype(scales_ptr)>;
-    // fp32 input only uses CPT == 1, or CPT == 4 for groups wider than a
-    // sub-group; fold CPT == 2 onto 1 so it is not instantiated (binary size).
-    constexpr int CPT = sizeof(scalar_t) != 2 && decltype(cpt_tag)::value == 2
-                            ? 1
-                            : decltype(cpt_tag)::value;
-    // Only the variance pass reduces over the group; the quantized store loop
-    // reduces within a sub-group, so it uses the barrier-free sizing rule.
-    const int64_t block_size = fused_norm_quant_block_size(
-        num_tokens, eu_count, num_chunks / CPT, 1, false);
-    vllm::xpu::sycl_kernel_submit(
-        queue,
-        sycl::nd_range<1>(num_tokens * block_size, block_size),
-        rms_norm_per_block_quant_kernel<
-            sycl_t,
-            out_t,
-            decltype(res_tag)::value,
-            CPT,
-            scale_t>(
-            out_ptr,
-            residual_ptr,
-            (const sycl_t*)input_ptr,
-            (const sycl_t*)weight_ptr,
-            scales_ptr,
-            epsilon,
-            hidden_size,
-            group_size,
-            static_cast<int>(num_tokens),
-            scale_stride_token,
-            scale_stride_group,
-            input_stride,
-            scale_ue8m0));
-  };
-  auto with_scales = [&](auto cpt_tag, auto* scales_ptr) {
+  auto launch_res =
+      [&](auto cpt_tag, auto res_tag, void* scales_ptr, bool scale_e8m0) {
+        // fp32 input only uses CPT == 1, or CPT == 4 for groups wider than a
+        // sub-group; fold CPT == 2 onto 1 so it is not instantiated (binary
+        // size).
+        constexpr int CPT =
+            sizeof(scalar_t) != 2 && decltype(cpt_tag)::value == 2
+                ? 1
+                : decltype(cpt_tag)::value;
+        // Only the variance pass reduces over the group; the quantized store
+        // loop reduces within a sub-group, so it uses the barrier-free sizing
+        // rule.
+        const int64_t block_size = fused_norm_quant_block_size(
+            num_tokens, eu_count, num_chunks / CPT, 1, false);
+        vllm::xpu::sycl_kernel_submit(
+            queue,
+            sycl::nd_range<1>(num_tokens * block_size, block_size),
+            rms_norm_per_block_quant_kernel<
+                sycl_t,
+                out_t,
+                decltype(res_tag)::value,
+                CPT>(
+                out_ptr,
+                residual_ptr,
+                (const sycl_t*)input_ptr,
+                (const sycl_t*)weight_ptr,
+                scales_ptr,
+                epsilon,
+                hidden_size,
+                group_size,
+                static_cast<int>(num_tokens),
+                scale_stride_token,
+                scale_stride_group,
+                input_stride,
+                scale_ue8m0,
+                scale_e8m0));
+      };
+  auto with_scales = [&](auto cpt_tag, void* scales_ptr, bool scale_e8m0) {
     if (residual_ptr != nullptr) {
-      launch_res(cpt_tag, std::true_type{}, scales_ptr);
+      launch_res(cpt_tag, std::true_type{}, scales_ptr, scale_e8m0);
     } else {
-      launch_res(cpt_tag, std::false_type{}, scales_ptr);
+      launch_res(cpt_tag, std::false_type{}, scales_ptr, scale_e8m0);
     }
   };
   auto launch = [&](auto cpt_tag) {
     // e8m0 scales are only accepted with scale_ue8m0 and FP8 output.
     if constexpr (!std::is_same_v<out_t, int8_t>) {
       if (scale_is_e8m0) {
-        with_scales(cpt_tag, scales_e8m0);
+        with_scales(cpt_tag, scales_e8m0, true);
         return;
       }
     }
-    with_scales(cpt_tag, scales_f32);
+    with_scales(cpt_tag, scales_f32, false);
   };
 
   if (cpt == 4) {
