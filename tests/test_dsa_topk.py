@@ -311,6 +311,96 @@ def test_sparse(n, k):
         _check_row_values(vals[b], n, col, k)
 
 
+def _sparse_columns(logits, valid_lens, k, block_size=8):
+    """Run dsa_topk_sparse with a random block table; return the selected
+    logical columns (-1 kept) per row, on the host."""
+    B, width = logits.shape
+    num_blocks = (width + block_size - 1) // block_size
+    blocks = torch.stack(
+        [torch.randperm(num_blocks, dtype=torch.int32) for _ in range(B)]
+    )
+    out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
+    dsa_topk_sparse(
+        logits,
+        valid_lens.to(KERNEL_DEVICE),
+        blocks.to(KERNEL_DEVICE),
+        out,
+        block_size,
+    )
+    torch.xpu.synchronize()
+    sel = out.cpu().long()
+    # slot = blocks[b, col // bs] * bs + col % bs  ->  col
+    inv = torch.empty(B, num_blocks, dtype=torch.long)
+    inv.scatter_(1, blocks.long(), torch.arange(num_blocks).expand(B, -1))
+    # Keep negative outputs as they are (-1 padding, or -777 / garbage that
+    # _check_row_values must reject); map only nonnegative slots.
+    m = sel >= 0
+    col = sel.clone()
+    col[m] = (inv.gather(1, (sel.clamp(min=0) // block_size))[m] * block_size
+              + sel[m] % block_size)
+    return col
+
+
+def _sparse_case_logits(fill, B, width):
+    if fill == "randn":  # mixed signs
+        return torch.randn(B, width).to(torch.bfloat16)
+    if fill == "ties":  # few distinct values: big tie at the k-th value
+        return (torch.randint(-4, 5, (B, width)).float() * 0.25).to(
+            torch.bfloat16)
+    if fill == "signed_zeros":  # -0 / +0 / small values around the pivot
+        x = torch.randint(-1, 2, (B, width)).float() * 1e-3
+        x[torch.rand(B, width) < 0.5] = 0.0
+        x[torch.rand(B, width) < 0.25] = -0.0
+        return x.to(torch.bfloat16)
+    if fill == "bin0":  # k-th value in key bin 0: -inf / huge negatives,
+        # one 0 per 32-element work-item slice so 0 is each sub-group's mode
+        x = torch.full((B, width), float("-inf"))
+        x[:, 1::4] = -3.0e38
+        x[:, ::32] = 0.0
+        return x.to(torch.bfloat16)
+    if fill == "wide_range":  # many exponents, both signs
+        e = torch.randint(-60, 60, (B, width)).float()
+        s = torch.where(torch.rand(B, width) < 0.5, -1.0, 1.0)
+        return (s * torch.exp2(e) * (1 + torch.rand(B, width))).to(
+            torch.bfloat16)
+    raise ValueError(fill)
+
+
+@pytest.mark.parametrize(
+    "fill", ["randn", "ties", "signed_zeros", "wide_range", "bin0"])
+@pytest.mark.parametrize("k", [512, 2048])
+@torch.inference_mode()
+def test_sparse_bf16_rows(fill, k):
+    """bf16-native cand kernel: value distributions that stress the ordered
+    keys (signs, -0/+0, ties, wide exponent range) and per-row lengths that
+    stress the padding (partial last vector, short rows, n <= k, full)."""
+    fills = ["randn", "ties", "signed_zeros", "wide_range", "bin0"]
+    torch.manual_seed(100 * fills.index(fill) + k)
+    width = 16384
+    lens = [16384, 16383, 9001, 3001, k + 1, k, k // 2, 0]
+    B = len(lens)
+    logits = _sparse_case_logits(fill, B, width)
+    valid_lens = torch.tensor(lens, dtype=torch.int32)
+    col = _sparse_columns(logits.to(KERNEL_DEVICE), valid_lens, k)
+    vals = logits.float()
+    for b in range(B):
+        _check_row_values(vals[b], lens[b], col[b], k)
+
+
+@torch.inference_mode()
+def test_sparse_unaligned_fallback():
+    """A row base that is not 16 B aligned takes the fp32 register path."""
+    torch.manual_seed(7)
+    B, width, k = 3, 8193, 512
+    base = torch.randn(B, width + 1).to(torch.bfloat16).to(KERNEL_DEVICE)
+    logits = base[:, 1:]  # 2 B offset, stride 8194 (not a multiple of 8)
+    lens = torch.tensor([8193, 5000, 600], dtype=torch.int32)
+    col = _sparse_columns(logits, lens, k)
+    vals = logits.float().cpu()
+    for b in range(B):
+        _check_row_values(vals[b], int(lens[b]), col[b], k)
+
+
 # ---------------------------------------------------------------------------
 # ragged medium / long rows (4096 < width <= 65536): sampled-capture paths
 # plus the exact fallback for rows they give up on. Mixed row lengths (short /
