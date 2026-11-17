@@ -2,8 +2,9 @@
 """Correctness tests for deepseek_fused_indexer_qk_rope_fp8_cache.
 
 The op fuses the sparse-attention indexer prep of DeepSeek-V3.2-style indexers
-(e.g. HY V4): K LayerNorm + Q/K GPT-J RoPE + per-head Q FP8 quant + weight fold
-+ K FP8 quant + paged indexer-cache insert. It is checked against
+(e.g. HY V4, GLM-5): K LayerNorm + Q/K GPT-J RoPE + per-head Q FP8 quant +
+weight fold + K FP8 quant + paged indexer-cache insert, with the RoPE dims last
+(HY V4) or first (rope_first, GLM-5). It is checked against
   * a PyTorch reference mirroring the numerics of the unfused vLLM path
     (bit-exact, except for rare 1-ulp LayerNorm rounding differences), and
   * the unfused XPU kernels it replaces (rotary_embedding,
@@ -36,6 +37,7 @@ NUM_TOKENS = [1, 13, 256]
 NUM_HEADS = [32, 64]
 BLOCK_SIZES = [16, 64]
 COS_SIN_DTYPES = [torch.bfloat16, torch.float32]
+ROPE_FIRST = [False, True]
 
 # override pytest parameters when enable mini pytest
 MINI_PYTEST_PARAMS = {
@@ -46,6 +48,11 @@ MINI_PYTEST_PARAMS = {
         "cos_sin_dtype": [torch.bfloat16],
     },
 }
+
+
+def _rope_cols(rope_first: bool) -> slice:
+    """Columns of a 128-wide row that RoPE rotates."""
+    return slice(0, ROPE_DIM) if rope_first else slice(NOPE_DIM, HEAD_DIM)
 
 
 def _bf16(x: torch.Tensor) -> torch.Tensor:
@@ -79,16 +86,14 @@ def _quant_k(k: torch.Tensor):
     return _quant_fp8(k, scale), scale
 
 
-def _reference(inp):
+def _reference(inp, rope_first=False):
     """Unfused indexer prep on CPU -> (q_fp8, weights_out, k_bf16)."""
     cos_sin = inp["cos_sin_cache"].cpu().float()[inp["positions"].cpu()]
     cos, sin = cos_sin[:, :ROPE_DIM // 2], cos_sin[:, ROPE_DIM // 2:]
+    rope = _rope_cols(rope_first)
 
     q = inp["q"].cpu().float()
-    q = torch.cat((q[..., :NOPE_DIM],
-                   _rope_gptj_bf16(q[..., NOPE_DIM:], cos[:, None],
-                                   sin[:, None])),
-                  dim=-1)
+    q[..., rope] = _rope_gptj_bf16(q[..., rope], cos[:, None], sin[:, None])
     q_scale = _ceil_pow2(
         (q.abs().amax(-1) / FP8_MAX).clamp(min=1.0 / (FP8_MAX * 512.0)))
     q_fp8 = _quant_fp8(q, q_scale)
@@ -99,9 +104,7 @@ def _reference(inp):
         F.layer_norm(inp["k"].cpu().float(), (HEAD_DIM, ),
                      inp["k_norm_weight"].cpu(), inp["k_norm_bias"].cpu(),
                      LN_EPS))
-    k = torch.cat((k[:, :NOPE_DIM], _rope_gptj_bf16(k[:, NOPE_DIM:], cos,
-                                                     sin)),
-                  dim=-1)
+    k[:, rope] = _rope_gptj_bf16(k[:, rope], cos, sin)
     return q_fp8, weights_out, k.to(torch.bfloat16)
 
 
@@ -185,7 +188,7 @@ def _make_inputs(num_tokens,
     }
 
 
-def _run_fused(inp, with_k_out=True, q_fp8_dtype=FP8):
+def _run_fused(inp, with_k_out=True, q_fp8_dtype=FP8, rope_first=False):
     num_tokens, num_heads, _ = inp["q"].shape
     q_fp8 = torch.empty_like(inp["q"], dtype=q_fp8_dtype)
     weights_out = torch.empty(num_tokens,
@@ -201,7 +204,7 @@ def _run_fused(inp, with_k_out=True, q_fp8_dtype=FP8):
         inp["q"], inp["positions"], inp["cos_sin_cache"], inp["weights"],
         inp["softmax_scale"], inp["head_scale"], q_fp8, weights_out, inp["k"],
         inp["k_norm_weight"], inp["k_norm_bias"], LN_EPS, kv_cache,
-        inp["slot_mapping"], k_out)
+        inp["slot_mapping"], k_out, rope_first)
     return q_fp8, weights_out, kv_cache, k_out
 
 
@@ -236,11 +239,13 @@ def _check_cache(inp, kv_cache, k_bf16):
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
 @pytest.mark.parametrize("block_size", BLOCK_SIZES)
 @pytest.mark.parametrize("cos_sin_dtype", COS_SIN_DTYPES)
+@pytest.mark.parametrize("rope_first", ROPE_FIRST)
 def test_fused_indexer_qk_rope_fp8_cache(num_tokens, num_heads, block_size,
-                                         cos_sin_dtype):
+                                         cos_sin_dtype, rope_first):
     inp = _make_inputs(num_tokens, num_heads, block_size, cos_sin_dtype)
-    q_fp8, weights_out, kv_cache, k_out = _run_fused(inp)
-    ref_q_fp8, ref_weights, ref_k = _reference(inp)
+    q_fp8, weights_out, kv_cache, k_out = _run_fused(inp,
+                                                     rope_first=rope_first)
+    ref_q_fp8, ref_weights, ref_k = _reference(inp, rope_first)
 
     torch.testing.assert_close(q_fp8.cpu().view(torch.uint8),
                                ref_q_fp8.view(torch.uint8),
@@ -251,19 +256,23 @@ def test_fused_indexer_qk_rope_fp8_cache(num_tokens, num_heads, block_size,
     _check_cache(inp, kv_cache, k_out)
 
     # k_out is a debug output only: without it the results are identical.
-    q_fp8_2, weights_out_2, kv_cache_2, _ = _run_fused(inp, with_k_out=False)
+    q_fp8_2, weights_out_2, kv_cache_2, _ = _run_fused(inp,
+                                                       with_k_out=False,
+                                                       rope_first=rope_first)
     assert torch.equal(q_fp8_2.view(torch.uint8), q_fp8.view(torch.uint8))
     assert torch.equal(weights_out_2, weights_out)
     assert torch.equal(kv_cache_2, kv_cache)
 
 
 @pytest.mark.parametrize("num_tokens", [5, 70])
-def test_fused_indexer_padded_batch(num_tokens):
+@pytest.mark.parametrize("rope_first", ROPE_FIRST)
+def test_fused_indexer_padded_batch(num_tokens, rope_first):
     """slot_mapping may cover only the first tokens of a padded batch."""
     num_slots = num_tokens - 3
     inp = _make_inputs(num_tokens, 32, 16, num_slots=num_slots, seed=1)
-    q_fp8, weights_out, kv_cache, k_out = _run_fused(inp)
-    ref_q_fp8, ref_weights, ref_k = _reference(inp)
+    q_fp8, weights_out, kv_cache, k_out = _run_fused(inp,
+                                                     rope_first=rope_first)
+    ref_q_fp8, ref_weights, ref_k = _reference(inp, rope_first)
 
     torch.testing.assert_close(q_fp8.cpu().view(torch.uint8),
                                ref_q_fp8.view(torch.uint8),
@@ -286,20 +295,23 @@ def test_fused_indexer_uint8_q_output():
 
 @pytest.mark.parametrize("num_tokens", [1, 64, 300])
 @pytest.mark.parametrize("num_heads", [32, 64])
-def test_fused_indexer_matches_unfused_kernels(num_tokens, num_heads):
+@pytest.mark.parametrize("rope_first", ROPE_FIRST)
+def test_fused_indexer_matches_unfused_kernels(num_tokens, num_heads,
+                                               rope_first):
     """Compare with the unfused XPU kernels used by vLLM (bf16 RoPE cache)."""
     inp = _make_inputs(num_tokens, num_heads, 64, seed=3)
-    q_fp8, weights_out, kv_cache, k_out = _run_fused(inp)
+    q_fp8, weights_out, kv_cache, k_out = _run_fused(inp,
+                                                     rope_first=rope_first)
 
     # Unfused path: LayerNorm -> rotary_embedding (in place on the rope
     # slices) -> per_token_group_fp8_quant -> weight fold ->
     # indexer_k_quant_and_cache.
+    rope = _rope_cols(rope_first)
     q = inp["q"].clone()
     k = F.layer_norm(inp["k"].float(), (HEAD_DIM, ), inp["k_norm_weight"],
                      inp["k_norm_bias"], LN_EPS).to(torch.bfloat16)
-    torch.ops._C.rotary_embedding(inp["positions"], q[..., NOPE_DIM:],
-                                  k[:, NOPE_DIM:], ROPE_DIM,
-                                  inp["cos_sin_cache"], False)
+    torch.ops._C.rotary_embedding(inp["positions"], q[..., rope], k[:, rope],
+                                  ROPE_DIM, inp["cos_sin_cache"], False)
     q2 = q.view(-1, HEAD_DIM)
     ref_q_fp8 = torch.empty_like(q2, dtype=FP8)
     q_scale = torch.empty(q2.shape[0], 1, dtype=torch.float32, device=DEVICE)

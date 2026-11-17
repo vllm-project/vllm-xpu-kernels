@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Fused sparse-attention indexer prep (DeepSeek-V3.2-style lightning indexer,
-// e.g. HY V4), in one launch:
+// e.g. HY V4, GLM-5), in one launch:
 //   K: LayerNorm -> GPT-J RoPE -> per-token FP8 quant -> paged-cache insert
 //   Q: GPT-J RoPE -> per-head FP8 quant -> weight fold
 // It replaces the unfused vLLM sequence LayerNorm + rotary_embedding (q, k) +
@@ -16,8 +16,9 @@
 //
 // Launch: per token, one sub-group (16 lanes) per 2 Q heads plus one extra
 // sub-group for K. Lane l owns elements {32j + 2l, 32j + 2l + 1} of every
-// 32-element quarter j of a 128-wide row; quarters 2 and 3 hold the rope dims,
-// so lane l rotates pairs l and 16 + l.
+// 32-element quarter j of a 128-wide row. The rope dims are quarters 2 and 3
+// ([nope | rope], HY V4) or, with rope_first, quarters 0 and 1 ([rope | nope],
+// DeepSeek-V3.2 / GLM-5); either way lane l rotates pairs l and 16 + l.
 
 #include <sycl/sycl.hpp>
 #include "utils.h"
@@ -115,8 +116,11 @@ inline void rope_pair_bf16(float& x, float& y, float c, float s) {
   y = bf16_round(ry);
 }
 
-template <typename cache_t>
+template <typename cache_t, bool ROPE_FIRST>
 class deepseek_fused_indexer_qk_rope_fp8_cache_kernel {
+  // First rope element among a lane's 8 (x[2j], x[2j + 1] of quarter j).
+  static constexpr int PE = ROPE_FIRST ? 0 : 4;
+
  public:
   deepseek_fused_indexer_qk_rope_fp8_cache_kernel(
       const bf16_t* __restrict__ q,
@@ -216,8 +220,8 @@ class deepseek_fused_indexer_qk_rope_fp8_cache_kernel {
         x[2 * j] = bf16_lo(packed[hc][j]);
         x[2 * j + 1] = bf16_hi(packed[hc][j]);
       }
-      rope_pair_bf16(x[4], x[5], c0, s0);
-      rope_pair_bf16(x[6], x[7], c1, s1);
+      rope_pair_bf16(x[PE], x[PE + 1], c0, s0);
+      rope_pair_bf16(x[PE + 2], x[PE + 3], c1, s1);
 
       float amax = 0.0f;
 #pragma unroll
@@ -287,8 +291,8 @@ class deepseek_fused_indexer_qk_rope_fp8_cache_kernel {
       }
     }
 
-    rope_pair_bf16(x[4], x[5], c0, s0);
-    rope_pair_bf16(x[6], x[7], c1, s1);
+    rope_pair_bf16(x[PE], x[PE + 1], c0, s0);
+    rope_pair_bf16(x[PE + 2], x[PE + 3], c1, s1);
 
     if (k_out_ != nullptr) {
       uint32_t* ko = reinterpret_cast<uint32_t*>(k_out_ + tok * HEAD_DIM);
@@ -376,7 +380,8 @@ void deepseek_fused_indexer_qk_rope_fp8_cache(
     double k_norm_eps,
     torch::Tensor& kv_cache,
     const torch::Tensor& slot_mapping,
-    const std::optional<torch::Tensor>& k_out) {
+    const std::optional<torch::Tensor>& k_out,
+    bool rope_first) {
   using namespace vllm::fused_indexer_qk;
   constexpr const char* kName = "deepseek_fused_indexer_qk_rope_fp8_cache";
 
@@ -509,7 +514,7 @@ void deepseek_fused_indexer_qk_rope_fp8_cache(
   const at::DeviceGuard device_guard(device);
   auto& queue = vllm::xpu::vllmGetQueue();
 
-  auto launch = [&](const auto* cos_sin_ptr) {
+  auto launch = [&](const auto* cos_sin_ptr, auto rope_first_tag) {
     using cache_t =
         std::remove_cv_t<std::remove_pointer_t<decltype(cos_sin_ptr)>>;
     vllm::xpu::sycl_kernel_submit(
@@ -518,7 +523,9 @@ void deepseek_fused_indexer_qk_rope_fp8_cache(
             {static_cast<size_t>(num_tokens),
              static_cast<size_t>(num_sub_groups * SG_SIZE)},
             {1, static_cast<size_t>(SG_SIZE)}),
-        deepseek_fused_indexer_qk_rope_fp8_cache_kernel<cache_t>(
+        deepseek_fused_indexer_qk_rope_fp8_cache_kernel<
+            cache_t,
+            decltype(rope_first_tag)::value>(
             reinterpret_cast<const bf16_t*>(q.data_ptr()),
             q.stride(0),
             positions.data_ptr<int64_t>(),
@@ -544,16 +551,23 @@ void deepseek_fused_indexer_qk_rope_fp8_cache(
             num_tokens,
             num_heads));
   };
+  auto dispatch = [&](const auto* cos_sin_ptr) {
+    if (rope_first) {
+      launch(cos_sin_ptr, std::true_type{});
+    } else {
+      launch(cos_sin_ptr, std::false_type{});
+    }
+  };
 
   switch (cos_sin_cache.scalar_type()) {
     case at::kFloat:
-      launch(cos_sin_cache.data_ptr<float>());
+      dispatch(cos_sin_cache.data_ptr<float>());
       break;
     case at::kBFloat16:
-      launch(reinterpret_cast<const bf16_t*>(cos_sin_cache.data_ptr()));
+      dispatch(reinterpret_cast<const bf16_t*>(cos_sin_cache.data_ptr()));
       break;
     case at::kHalf:
-      launch(reinterpret_cast<const sycl::half*>(cos_sin_cache.data_ptr()));
+      dispatch(reinterpret_cast<const sycl::half*>(cos_sin_cache.data_ptr()));
       break;
     default:
       TORCH_CHECK(
