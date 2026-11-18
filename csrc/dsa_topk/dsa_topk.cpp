@@ -26,6 +26,7 @@
 #include "dsa_topk/topk_streaming.hpp"
 #include "dsa_topk/topk_coop.hpp"
 #include "dsa_topk/topk_capture.hpp"
+#include "dsa_topk/dsa_topk_ragged_wg.h"
 #include "dsa_topk/topk_bf16_small.hpp"
 
 namespace vllm {
@@ -51,7 +52,17 @@ struct PageTransform {
   }
 };
 
-// Dispatch one row's selection by level (0/1=register, 2=streaming).
+// SLM bytes a level needs (level 3 adds the histogram copies).
+template <int kLevel>
+inline constexpr size_t smem_bytes() {
+  if constexpr (kLevel == 3)
+    return sizeof(TopKStreamingDecode::SmemT);
+  else
+    return sizeof(AllSmem);
+}
+
+// Dispatch one row's selection by level (0/1=register, 2=streaming,
+// 3=decode streaming: histogram copies, see TopKStreamingHC).
 template <int kLevel>
 inline void run_forward(
     const sycl::nd_item<1>& item, const TopKProblem& problem, void* sm) {
@@ -59,6 +70,8 @@ inline void run_forward(
     Register2::forward(item, problem, sm);
   } else if constexpr (kLevel == 1) {
     Register4::forward(item, problem, sm);
+  } else if constexpr (kLevel == 3) {
+    TopKStreamingDecode::forward(item, problem, sm);
   } else {
     TopKStreaming::forward(item, problem, sm);
   }
@@ -69,6 +82,7 @@ inline void run_forward(
 // ===========================================================================
 template <int kLevel, bool kPaged>
 struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
+  static_assert(kLevel != 2, "paged long rows use level 3 (decode streaming)");
   sycl::local_accessor<char, 1> smem_;
   sycl::local_accessor<int32_t, 1> stage_;
   const float* scores_;
@@ -81,7 +95,8 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
   uint32_t page_bits_;
 
   void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(sycl::range<1>(sizeof(AllSmem)), cgh);
+    smem_ = sycl::local_accessor<char, 1>(
+        sycl::range<1>(smem_bytes<kLevel>()), cgh);
     stage_ = sycl::local_accessor<int32_t, 1>(
         sycl::range<1>(kPaged ? TopKConfig::kMaxTopK : 1), cgh);
   }
@@ -115,6 +130,11 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
         scores_ + static_cast<int64_t>(bx) * score_stride_, out, topk, seq_len};
     int32_t* stage = kPaged ? &stage_[0] : out;
     if constexpr (kPaged) problem.out = stage;
+    // Decode streaming: row bx starts both passes (bx % 16) / 16 into the
+    // row. Rows are 512 KB apart at 128K; reading the same offsets in
+    // lockstep cost DRAM efficiency once phase 1 was fast (32 rows x 128K,
+    // cold: 45.6 -> 35.6 us).
+    if constexpr (kLevel == 3) problem.rot = (bx % 16) * (seq_len / 4 / 16);
 
     run_forward<kLevel>(item, problem, &smem_[0]);
 
@@ -275,8 +295,9 @@ struct RaggedFallbackKernel : vllm::xpu::SyclKernelConfigConvention {
 
 // ===========================================================================
 // Ragged long rows (16384 < width <= 65536): segmented single-pass capture,
-// K0 plan / K1 capture per 8192-column segment / K2 select (topk_capture.hpp),
-// rows given up on redone by RaggedFallbackKernel<2> (streaming). 128 threads.
+// K0 plan / K1 capture per kLongSeg-column segment / K2 select
+// (topk_capture.hpp), rows given up on redone by RaggedFallbackKernel<2>
+// (streaming). 128 threads.
 // ===========================================================================
 struct RaggedLongArgs {
   const float* scores;
@@ -649,11 +670,14 @@ static bool launch_coop(
   if (numGroups < 1) numGroups = 1;
   int ctasPerGroup = xeCores / numGroups;
   if (numGroups * ctasPerGroup > xeCores) ctasPerGroup = xeCores / numGroups;
-  // Cooperation only pays off when each row gets many WGs. Below ~16 WGs/row
-  // the single-WG streaming path (which runs many rows in parallel) is faster;
-  // the crossover was measured at ctasPerGroup 16 (rows<=2) vs 8 (rows>=4) for
-  // decode L=131072. Fall back to streaming otherwise.
-  if (ctasPerGroup < 16) return false;
+  // Cooperation pays off while each row gets enough WGs; otherwise the
+  // single-WG streaming path (many rows in parallel) is faster. Measured
+  // (kernel us, cold, torch.rand, topk 512, coop vs decode streaming):
+  //   64K : 4 rows (8 WGs) 17.8 vs 18.6, 8 rows (4 WGs) 20.1 vs 19.1;
+  //   128K: 8 rows (4 WGs) 25.0 vs 29.3, 16 rows (2 WGs) 32.0 vs 29.9.
+  // So >= 8 WGs a row up to 64K columns, >= 4 beyond.
+  const int minCtas = score_stride > 65536 ? 4 : 8;
+  if (ctasPerGroup < minCtas) return false;
 
   const int64_t stateInts = (int64_t)numGroups * CoopBase::kStateInts;
   auto opts = at::TensorOptions().dtype(at::kInt).device(device);
@@ -741,7 +765,7 @@ void dsa_topk_paged(
             page_bits,
             paged,
             scores.device()))
-      launch_paged<2>(
+      launch_paged<3>(
           queue, s, sl, pt, o, B, sstride, pt_stride, topk, page_bits, paged);
   }
 }
@@ -833,9 +857,9 @@ void dsa_topk_ragged(
     }
 
     // Long rows. meta: cutKey[B] | count[B] | fail[B] | failList[B] | failCount
-    // (all written by K0 before use, no memset); cap: B x kCapSlots.
+    // (all written by K0 before use, no memset); cap: B x kLongSlots.
     auto meta = at::empty({4 * nb + 1}, iopts);
-    auto capbuf = at::empty({nb, static_cast<int64_t>(cap::kCapSlots)}, iopts);
+    auto capbuf = at::empty({nb, static_cast<int64_t>(cap::kLongSlots)}, iopts);
     int32_t* m = meta.data_ptr<int32_t>();
     RaggedLongArgs a{
         s,
@@ -870,6 +894,27 @@ void dsa_topk_ragged(
     k2.a_ = a;
     vllm::xpu::sycl_kernel_submit(queue, per_row, cap_local, k2);
     fallback(RaggedFallbackKernel<2>{}, a.ws.failCount, a.ws.failList);
+    return;
+  }
+
+  // Smaller work-groups: same algorithm and selection, more rows resident per
+  // Xe core (1024-item groups fit 2, the rows are latency-bound). Per-width
+  // best size measured on prefill rows: 8K 201 -> 131 us (256), 16K 347 ->
+  // 270 (512), 32K 566 -> 415 (256), 64K 831 -> 733 (512).
+  // DSA_TOPK_RAGGED_WG=1024 forces the original 1024-item kernels (A/B).
+  static const bool kWg1024 = [] {
+    const char* e = std::getenv("DSA_TOPK_RAGGED_WG");
+    return e != nullptr && std::atoi(e) == 1024;
+  }();
+  if (!kWg1024) {
+    if (width <= 8192)  // TopKRegister<8> x 256 items
+      ragged_wg256(queue, s, sl, rs, off, o, B, sstride, topk, false);
+    else if (width <= 16384)  // TopKRegister<8> x 512 items
+      ragged_wg512(queue, s, sl, rs, off, o, B, sstride, topk, false);
+    else if (width <= 32768)  // TopKStreaming x 256 items
+      ragged_wg256(queue, s, sl, rs, off, o, B, sstride, topk, true);
+    else  // TopKStreaming x 512 items
+      ragged_wg512(queue, s, sl, rs, off, o, B, sstride, topk, true);
     return;
   }
 

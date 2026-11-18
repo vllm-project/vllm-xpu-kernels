@@ -680,7 +680,9 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/ngram_embedding_kernels.cpp"
       "csrc/persistent_topk.cpp"
       "csrc/topk_transform.cpp"
-      "csrc/dsa_topk/dsa_topk.cpp")
+      "csrc/dsa_topk/dsa_topk.cpp"
+      "csrc/dsa_topk/dsa_topk_ragged_wg256.cpp"
+      "csrc/dsa_topk/dsa_topk_ragged_wg512.cpp")
   include_directories("/usr/include")
 
   define_gpu_extension_target(

@@ -8,32 +8,84 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#include <type_traits>
 
 #include "topk_config.hpp"
 #include "topk_radix_base.hpp"
 #include "topk_warp.hpp"
 
-namespace vllm {
-namespace dsa_topk {
+// Inner namespace is a macro so a translation unit can instantiate these
+// kernels with another work-group size (DSA_TOPK_BLOCK) without ODR
+// clashes (dsa_topk_ragged_wg.inc).
+#ifndef DSA_TOPK_NS
+  #define DSA_TOPK_NS dsa_topk
+#endif
 
-struct TopKStreaming : TopKRadixBase<12> {
+namespace vllm {
+namespace DSA_TOPK_NS {
+
+// kCopies > 1 (decode, TopKStreamingDecode): phase 1 spreads the coarse
+// histogram over kCopies SLM copies -- sub-group g adds into copy
+// g % kCopies -- and every thread then sums its bins across the copies into
+// smem->histogram. Xe serializes same-address SLM atomics (NV merges them),
+// and the values of a row crowd into few coarse bins (torch.rand: half of
+// all elements in 64 of 4096 bins): phase 1 of a 128K row took 18.7 us
+// against 10.9 us for the compare-only phase 3; with 8 copies 10.3 us.
+// Same histogram, same selection. kCopies 1 is the original code path.
+template <uint32_t kCopies>
+struct TopKStreamingHC : TopKRadixBase<12> {
+  struct SmemHC {
+    Smem s;
+    alignas(16) uint32_t copies[kCopies > 1 ? kCopies* kHistSize : 1];
+  };
+  using SmemT = std::conditional_t<(kCopies > 1), SmemHC, Smem>;
+
   static void
   forward(const sycl::nd_item<1>& item, TopKProblem problem, void* _smem) {
-    auto group = item.get_group();
     const uint32_t tx = item.get_local_linear_id();
     Smem* smem = static_cast<Smem*>(_smem);
 
-    init_histogram(item, smem->histogram);
+    uint32_t* hist = smem->histogram;
+    if constexpr (kCopies > 1) {
+      SmemHC* hc = static_cast<SmemHC*>(_smem);
+      constexpr uint32_t kItems = kCopies * kHistSize / kBlockSize;
+#pragma unroll
+      for (uint32_t i = 0; i < kItems; ++i)
+        hc->copies[tx * kItems + i] = 0;
+      hist = hc->copies + ((tx / kWarpSize) % kCopies) * kHistSize;
+    } else {
+      init_histogram(item, smem->histogram);
+    }
     if (tx == 0) {
       smem->count_eq = 0;
       smem->count_gt = 0;
     }
-    sycl::group_barrier(group);
+    slm_barrier(item);
 
     // Phase 1: load and build histogram.
-    for_each_input(item, problem.in, problem.seq_len, [&](float val, uint32_t) {
-      slm_atomic_add(smem->histogram[extract_coarse_bin<kHistBits>(val)], 1);
-    });
+    for_each_input(
+        item,
+        problem.in,
+        problem.seq_len,
+        [&](float val, uint32_t) {
+          slm_atomic_add(hist[extract_coarse_bin<kHistBits>(val)], 1);
+        },
+        problem.rot);
+    if constexpr (kCopies > 1) {
+      // Merge the copies into the histogram find_threshold reads.
+      SmemHC* hc = static_cast<SmemHC*>(_smem);
+      constexpr uint32_t kItems = kHistSize / kBlockSize;
+      slm_barrier(item);
+#pragma unroll
+      for (uint32_t i = 0; i < kItems; ++i) {
+        const uint32_t b = tx * kItems + i;
+        uint32_t sum = 0;
+#pragma unroll
+        for (uint32_t c = 0; c < kCopies; ++c)
+          sum += hc->copies[c * kHistSize + b];
+        smem->histogram[b] = sum;
+      }
+    }
     const uint32_t num_padding = problem.input_start;
     if (tx == 0 && num_padding != 0) {
       slm_atomic_sub(
@@ -41,7 +93,7 @@ struct TopKStreaming : TopKRadixBase<12> {
           num_padding);
       slm_atomic_add(smem->histogram[0], num_padding);
     }
-    sycl::group_barrier(group);
+    slm_barrier(item);
 
     // Phase 2: find the threshold bin.
     find_threshold(
@@ -59,7 +111,10 @@ struct TopKStreaming : TopKRadixBase<12> {
     const uint32_t topk = problem.topk;
 
     for_each_input(
-        item, problem.in, problem.seq_len, [&](float val, uint32_t idx) {
+        item,
+        problem.in,
+        problem.seq_len,
+        [&](float val, uint32_t idx) {
           if (val >= v_hi) {
             const uint32_t pos = slm_atomic_add(smem->count_gt, 1);
             if (pos < topk) problem.emit(pos, idx);
@@ -67,13 +122,17 @@ struct TopKStreaming : TopKRadixBase<12> {
             const uint32_t pos = slm_atomic_add(smem->count_eq, 1);
             if (pos < kMaxNumTie) smem->tie_values[pos] = {val, idx};
           }
-        });
+        },
+        problem.rot);
 
     // Phase 4: handle ties. (EXACT refine_ties added in stage 2.)
-    sycl::group_barrier(group);
+    slm_barrier(item);
     handle_staged_ties(item, problem, smem);
   }
 };
 
-}  // namespace dsa_topk
+using TopKStreaming = TopKStreamingHC<1>;
+using TopKStreamingDecode = TopKStreamingHC<8>;
+
+}  // namespace DSA_TOPK_NS
 }  // namespace vllm
