@@ -12,11 +12,22 @@
 #include "topk_config.hpp"
 #include "topk_warp.hpp"
 
+// Inner namespace is a macro so a translation unit can instantiate these
+// kernels with another work-group size (DSA_TOPK_BLOCK) without ODR
+// clashes (dsa_topk_ragged_wg.inc).
+#ifndef DSA_TOPK_NS
+  #define DSA_TOPK_NS dsa_topk
+#endif
+
 namespace vllm {
-namespace dsa_topk {
+namespace DSA_TOPK_NS {
 
 struct TieOps : TopKConfig {
   using TieHandleSmem = TopKConfig::TieHandleSmem;
+  // Work-item that zeroes the radix counters (one not zeroing a histogram
+  // word when there are more than kRadixSize work-items).
+  static constexpr uint32_t kCounterTx =
+      kBlockSize > kRadixSize ? kRadixSize : 0u;
 
   // is_greater over TieValue: value desc, index asc on equal values.
   static inline bool tie_greater(const TieValue& a, const TieValue& b) {
@@ -31,7 +42,6 @@ struct TieOps : TopKConfig {
       const uint32_t total_active,
       const uint32_t topk_remain,
       TieHandleSmem* smem) {
-    auto group = item.get_group();
     auto sg = item.get_sub_group();
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t lane_id = tx % kWarpSize;
@@ -46,7 +56,7 @@ struct TieOps : TopKConfig {
     }
     const uint32_t warp_inc = warp_inclusive_sum(sg, local_sum);
     if (lane_id == kWarpSize - 1) smem->warp_sum[warp_id] = warp_inc;
-    sycl::group_barrier(group);
+    slm_barrier(item);
 
     uint32_t prefix =
         warp_reduce_sum(sg, lane_id < warp_id ? smem->warp_sum[lane_id] : 0u);
@@ -59,7 +69,7 @@ struct TieOps : TopKConfig {
         smem->match = {tx * kRefineItems + i, above, counts[i]};
       }
     }
-    sycl::group_barrier(group);
+    slm_barrier(item);
   }
 
   // select_smallest_indices: emit the `need` smallest of `count` distinct
@@ -72,7 +82,6 @@ struct TieOps : TopKConfig {
       const TopKProblem problem,
       const uint32_t pos,
       TieHandleSmem* smem) {
-    auto group = item.get_group();
     auto sg = item.get_sub_group();
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t lane_id = tx % kWarpSize;
@@ -87,8 +96,8 @@ struct TieOps : TopKConfig {
       ikey[i] = active[i] ? top - list[t] : 0u;
     }
     if (tx < kRadixSize) smem->histogram[0][tx] = 0;
-    if (tx == kRadixSize) smem->counter = 0;
-    sycl::group_barrier(group);
+    if (tx == kCounterTx) smem->counter = 0;
+    slm_barrier(item);
     uint32_t total = count;
     uint32_t parity = 0;
     const uint32_t bits = top == 0 ? 1u : 32u - sycl::clz(top);
@@ -100,14 +109,14 @@ struct TieOps : TopKConfig {
       }
       if (tx < kRadixSize) smem->histogram[parity ^ 1][tx] = 0;
       parity ^= 1;
-      sycl::group_barrier(group);
+      slm_barrier(item);
       uint32_t hist_val = 0, warp_inc = 0;
       if (tx < kRadixSize) {
         hist_val = histogram[tx];
         warp_inc = warp_inclusive_sum(sg, hist_val);
         if (lane_id == kWarpSize - 1) smem->warp_sum[warp_id] = warp_inc;
       }
-      sycl::group_barrier(group);
+      slm_barrier(item);
       if (tx < kRadixSize) {
         const uint32_t inter = warp_reduce_sum(
             sg, lane_id < warp_id ? smem->warp_sum[lane_id] : 0u);
@@ -115,7 +124,7 @@ struct TieOps : TopKConfig {
         if (above < need && above + hist_val >= need)
           smem->match = {tx, above, hist_val};
       }
-      sycl::group_barrier(group);
+      slm_barrier(item);
       const auto m = smem->match;
       const uint32_t threshold_bin = m.bin, above_count = m.above_count,
                      equal_count = m.equal_count;
@@ -154,7 +163,6 @@ struct TieOps : TopKConfig {
       const uint32_t num_ties,
       const uint32_t topk,
       TieHandleSmem* smem) {
-    auto group = item.get_group();
     auto sg = item.get_sub_group();
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t lane_id = tx % kWarpSize;
@@ -173,8 +181,8 @@ struct TieOps : TopKConfig {
     }
     uint32_t topk_remain = topk;
     if (tx < kRadixSize) smem->histogram[0][tx] = 0;
-    if (tx == kRadixSize) smem->counter = smem->counter_final = 0;
-    sycl::group_barrier(group);
+    if (tx == kCounterTx) smem->counter = smem->counter_final = 0;
+    slm_barrier(item);
     uint32_t total_active = num_ties;
     uint32_t* list =
         reinterpret_cast<uint32_t*>(const_cast<TieValue*>(tie_buffer));
@@ -190,7 +198,7 @@ struct TieOps : TopKConfig {
         if (active[i]) slm_atomic_add(histogram[(key[i] >> shift) & 0xFFu], 1);
       }
       if (round < 3 && tx < kRadixSize) smem->histogram[hist_idx ^ 1][tx] = 0;
-      sycl::group_barrier(group);
+      slm_barrier(item);
 
       uint32_t hist_val = 0, warp_inc = 0;
       if (tx < kRadixSize) {
@@ -198,7 +206,7 @@ struct TieOps : TopKConfig {
         warp_inc = warp_inclusive_sum(sg, hist_val);
         if (lane_id == kWarpSize - 1) smem->warp_sum[warp_id] = warp_inc;
       }
-      sycl::group_barrier(group);
+      slm_barrier(item);
       if (tx < kRadixSize) {
         const uint32_t inter = warp_reduce_sum(
             sg, lane_id < warp_id ? smem->warp_sum[lane_id] : 0u);
@@ -207,7 +215,7 @@ struct TieOps : TopKConfig {
         if (above < topk_remain && above + hist_val >= topk_remain)
           smem->match = {tx, above, hist_val};
       }
-      sycl::group_barrier(group);
+      slm_barrier(item);
 
       const auto m = smem->match;
       const uint32_t threshold_bin = m.bin, above_count = m.above_count,
@@ -245,7 +253,7 @@ struct TieOps : TopKConfig {
     }
     if constexpr (kDeterministic) {
       if (straddle) {
-        sycl::group_barrier(group);
+        slm_barrier(item);
         const uint32_t pos = base + topk - topk_remain;
         if (total_active <= kWarpSize) {
           if (warp_id == 0 && lane_id < total_active) {
@@ -283,6 +291,26 @@ struct TieOps : TopKConfig {
         problem.emit(base + t, tie_buffer[t].idx);
       for (uint32_t t = num_ties + tx; t < topk; t += kBlockSize)
         problem.emit(base + t, base + t);
+    } else if (kNumWarps < kWarpSize && num_ties <= kWarpSize * 4) {
+      // Fewer than kWarpSize warps (256 / 512-item groups,
+      // dsa_topk_ragged_wg.inc): the fast paths below assume one warp per
+      // tie up to kWarpSize ties. Warp w ranks targets w, w + kNumWarps, ...
+      // against all ties (invalid ties never compare greater). Same ranks.
+      const TieValue invalid = TieValue::invalid();
+      TieValue tie[4];
+#pragma unroll
+      for (uint32_t c = 0; c < 4; ++c)
+        tie[c] = lane_id + c * kWarpSize < num_ties
+                     ? tie_buffer[lane_id + c * kWarpSize]
+                     : invalid;
+      for (uint32_t t = warp_id; t < num_ties; t += kNumWarps) {
+        const TieValue target = tie_buffer[t];
+        uint32_t rank = 0;
+#pragma unroll
+        for (uint32_t c = 0; c < 4; ++c)
+          rank += warp_sum_bool(sg, tie_greater(tie[c], target));
+        if (lane_id == 0 && rank < topk) problem.emit(base + rank, target.idx);
+      }
     } else if (num_ties <= kWarpSize) {
       // Every lane of each subgroup must reach warp_sum_bool_masked (it calls
       // reduce_over_group, a subgroup collective). Do not early-return lanes;
@@ -349,12 +377,11 @@ struct TieOps : TopKConfig {
       radix_tie_select<1>(
           item, tie_buffer, problem, base, num_ties, topk, smem);
     } else {
-      static_assert(kTieItems == 2);
-      radix_tie_select<2>(
+      radix_tie_select<kTieItems>(
           item, tie_buffer, problem, base, num_ties, topk, smem);
     }
   }
 };
 
-}  // namespace dsa_topk
+}  // namespace DSA_TOPK_NS
 }  // namespace vllm

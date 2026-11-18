@@ -312,76 +312,58 @@ inline bool capSelect(
   sycl::group_barrier(grp);
   if (sgId != 0) return true;
 
-  // Boundary-bin entries ranked by one sub-group from registers: fp16 key
-  // first, rereading floats only for an equal-key group the cut splits.
+  // Boundary-bin entries ranked by one sub-group in a single pass on
+  // (fp32 value desc, column asc): every lane loads its entries' floats up
+  // front (one memory latency), then ranks against batches of entries read
+  // from SLM. The original ranked by fp16 key with one sub-group shuffle per
+  // entry, then again on floats for a key group the cut splits (almost every
+  // row with single-key bins): each shuffle step is a ~120 ns round trip on
+  // Xe. The fp16 key is a monotone function of the value, so this is the
+  // same total order -- and the same selected set -- as the original.
   constexpr int kTieRegs = kCapTieMax / kSG;
-  float tk[kTieRegs], tf[kTieRegs];
-  int ti[kTieRegs], gt[kTieRegs], eqc[kTieRegs], eqb[kTieRegs];
+  float tf[kTieRegs];
+  int ti[kTieRegs], rk[kTieRegs];
 #pragma unroll
   for (int k = 0; k < kTieRegs; ++k) {
     const int j = k * kSG + lane;
-    tk[k] = j < ties ? t.key[j] : -1.0f;
-    ti[k] = j < ties ? t.col[j] : 0x7fffffff;
-    gt[k] = eqc[k] = eqb[k] = 0;
-    tf[k] = 0.0f;
+    ti[k] = j < ties ? t.col[j] : 0;
+    rk[k] = 0;
   }
-  const int used = (ties + kSG - 1) / kSG;
 #pragma unroll
-  for (int kk = 0; kk < kTieRegs; ++kk) {
-    if (kk >= used) break;
-    const int n = sycl::min(ties - kk * kSG, kSG);
-    for (int q = 0; q < n; ++q) {
-      const float wk = sycl::select_from_group(sg, tk[kk], q);
-      const int wi = sycl::select_from_group(sg, ti[kk], q);
+  for (int k = 0; k < kTieRegs; ++k)
+    tf[k] = k * kSG + lane < ties ? input[ti[k]] : 0.0f;
+  const int used = (ties + kSG - 1) / kSG;
+  // Floats into SLM next to the columns; then every lane walks all entries
+  // kBatch at a time: kBatch uniform-address SLM loads issued together (one
+  // round trip per batch instead of one per entry).
+#pragma unroll
+  for (int k = 0; k < kTieRegs; ++k)
+    if (k * kSG + lane < ties) t.key[k * kSG + lane] = tf[k];
+  sycl::group_barrier(sg);
+  constexpr int kBatch = 8;
+  for (int j0 = 0; j0 < ties; j0 += kBatch) {
+    float wf[kBatch];
+    int wi[kBatch];
+#pragma unroll
+    for (int u = 0; u < kBatch; ++u) {
+      const int j = sycl::min(j0 + u, ties - 1);
+      wf[u] = t.key[j];
+      wi[u] = t.col[j];
+    }
+#pragma unroll
+    for (int u = 0; u < kBatch; ++u) {
+      if (j0 + u >= ties) break;  // uniform
 #pragma unroll
       for (int k = 0; k < kTieRegs; ++k) {
-        if (k < used) {
-          gt[k] += wk > tk[k] ? 1 : 0;
-          eqc[k] += wk == tk[k] ? 1 : 0;
-          eqb[k] += (wk == tk[k] && wi < ti[k]) ? 1 : 0;
-        }
+        if (k < used)
+          rk[k] += (wf[u] > tf[k] || (wf[u] == tf[k] && wi[u] < ti[k])) ? 1 : 0;
       }
     }
   }
-  bool split = false;
 #pragma unroll
   for (int k = 0; k < kTieRegs; ++k) {
-    const bool valid = k * kSG + lane < ties;
-    const bool cut = valid && gt[k] < need && gt[k] + eqc[k] > need;
-    if (valid && gt[k] + eqc[k] <= need)
-      out[accepted + gt[k] + eqb[k]] = ti[k] + bias;
-    if (cut) tf[k] = input[ti[k]];
-    split |= cut;
-  }
-  if (sycl::any_of_group(sg, split)) {
-    int r2[kTieRegs] = {};
-#pragma unroll
-    for (int kk = 0; kk < kTieRegs; ++kk) {
-      if (kk >= used) break;
-      const int n = sycl::min(ties - kk * kSG, kSG);
-      for (int q = 0; q < n; ++q) {
-        const float wk = sycl::select_from_group(sg, tk[kk], q);
-        const float wf = sycl::select_from_group(sg, tf[kk], q);
-        const int wi = sycl::select_from_group(sg, ti[kk], q);
-#pragma unroll
-        for (int k = 0; k < kTieRegs; ++k) {
-          if (k < used) {
-            r2[k] +=
-                (wk == tk[k] && (wf > tf[k] || (wf == tf[k] && wi < ti[k])))
-                    ? 1
-                    : 0;
-          }
-        }
-      }
-    }
-#pragma unroll
-    for (int k = 0; k < kTieRegs; ++k) {
-      const bool valid = k * kSG + lane < ties;
-      if (valid && gt[k] < need && gt[k] + eqc[k] > need &&
-          gt[k] + r2[k] < need) {
-        out[accepted + gt[k] + r2[k]] = ti[k] + bias;
-      }
-    }
+    if (k * kSG + lane < ties && rk[k] < need)
+      out[accepted + rk[k]] = ti[k] + bias;
   }
   return true;
 }
@@ -575,11 +557,12 @@ inline bool captureRow(
 // Long rows (up to 64K columns), ported from top_k_per_row's segmented path
 // (LongPlanKernel / LongCaptureKernel / LongSelectKernel). One work-group
 // streaming a whole 256 KB row reads slower than neighbouring groups each
-// reading a 32 KB stretch, so:
+// reading a short stretch, so:
 //   K0 (longPlan)    one group a row: sample 256 contiguous floats in every
-//                    256 x 32, cut at the rank projecting to 2 x topK, refined
+//                    256 x 32, cut at the rank projecting to
+//                    kLongRankNum / kCapRankDen (2.25) x topK, refined
 //                    to a single fp16 key;
-//   K1 (longCapture) one group per 8192-column segment: one streaming pass,
+//   K1 (longCapture) one group per kLongSeg-column segment: one streaming pass,
 //                    captures packed (column | key offset << 16) appended to
 //                    the row's global buffer with one device atomic a group;
 //   K2 (longSelect)  one group a row: single-key selection histogram over the
@@ -587,19 +570,28 @@ inline bool captureRow(
 //   rows any step gives up on go to a fail list for the exact DSA path.
 // The full row is read 1 + 1/32 times instead of twice.
 // ===========================================================================
-static constexpr int kLongSeg = 8192;
+// Columns per K1 work-group: 2048 measured best on Xe (prefill 64K rows: K1
+// 479 -> 433 us vs the original 8192; 1024: 525, 4096: 445).
+static constexpr int kLongSeg = 2048;
 static constexpr int kLongSampItems = 32;
 static constexpr int kLongSampBlock = 256;
 static constexpr int kLongSampStride = 32;
-static constexpr int kLongRankNum = 64;
+// A row fails (exact redo on one 1024-item group, ~20 us of exposed latency
+// per prefill 64K op) when the capture misses topK (cut too high) or
+// overflows kLongSlots (cut too low). The original 2.0x margin with 1792
+// slots failed 4 of 12288 uniform 56K rows, in both directions; 2.25x with
+// 2560 slots: 0 of 12288, K2 +2 us. (Sampling 1/16 instead of 1/32 also
+// reaches 0 but K0 costs +20 us.)
+static constexpr int kLongRankNum = 72;  // / kCapRankDen: 2.25 x topK
+static constexpr int kLongSlots = 2560;  // captures per row
 static constexpr int kLongSelBins = 1 << kCapKeyBits;
 
-// Per-row state, B entries each, plus the capture buffer (B x kCapSlots).
+// Per-row state, B entries each, plus the capture buffer (B x kLongSlots).
 struct LongWs {
   int* cutKey;     // fp16 key the row captures below; -1: no capture
   int* count;      // captures appended to the row's buffer so far
   int* fail;       // set when the row must be redone exactly
-  int* cap;        // kCapSlots packed captures per row
+  int* cap;        // kLongSlots packed captures per row
   int* failList;   // rows to redo, appended by K2
   int* failCount;  // length of failList (reset by K0 row 0)
 };
@@ -704,7 +696,7 @@ inline void longPlan(
     // Captured keys are those below cutKey; 0x8000 would split -0 from +0.
     const int cutKey = (coarse << kSubBits) + j + 1;
     const bool ok =
-        cutKey != 0x8000 && int64_t(c) * length <= int64_t(kCapSlots) * nsamp;
+        cutKey != 0x8000 && int64_t(c) * length <= int64_t(kLongSlots) * nsamp;
     ws.cutKey[row] = ok ? cutKey : -1;
     ws.count[row] = 0;
     ws.fail[row] = ok ? 0 : 1;
@@ -804,14 +796,14 @@ inline void longCapture(
   }
   sycl::group_barrier(grp);
   const int base = s.vars[1];
-  int* dst = ws.cap + int64_t(row) * kCapSlots;
+  int* dst = ws.cap + int64_t(row) * kLongSlots;
   for (int j = 0; j < runs; ++j) {
     const int at = base + pre + j;
-    if (at < kCapSlots) dst[at] = s.idx[tid * kCapLaneSlots + j];
+    if (at < kLongSlots) dst[at] = s.idx[tid * kCapLaneSlots + j];
   }
   for (int j = tid; j < ov; j += kThreads) {
     const int at = base + totalRuns + j;
-    if (at < kCapSlots) dst[at] = s.idx[kThreads * kCapLaneSlots + j];
+    if (at < kLongSlots) dst[at] = s.idx[kThreads * kCapLaneSlots + j];
   }
 }
 
@@ -834,12 +826,12 @@ inline bool longSelect(
   const int tid = item.get_local_linear_id();
   const auto grp = item.get_group();
   const int cnt = ws.count[row];
-  if (ws.fail[row] != 0 || cnt < topK || cnt > kCapSlots) return false;
+  if (ws.fail[row] != 0 || cnt < topK || cnt > kLongSlots) return false;
   for (int b = tid; b < kLongSelBins; b += kThreads)
     s.sel[b] = 0;
-  constexpr int kPerThr = (kCapSlots + kThreads - 1) / kThreads;
+  constexpr int kPerThr = (kLongSlots + kThreads - 1) / kThreads;
   const int rounds = (cnt + kThreads - 1) / kThreads;
-  const int* src = ws.cap + int64_t(row) * kCapSlots;
+  const int* src = ws.cap + int64_t(row) * kLongSlots;
   int pk[kPerThr];
 #pragma unroll
   for (int r = 0; r < kPerThr; ++r) {

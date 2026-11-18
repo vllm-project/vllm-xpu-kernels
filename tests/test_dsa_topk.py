@@ -495,3 +495,73 @@ def test_ragged_capture(width, fill, k):
         _check_row_values(
             window, lens[b], col, k, fast_tie=(fill == "clustered")
         )
+
+
+# ---------------------------------------------------------------------------
+# paged long rows (16384 < width <= 131072), raw and page-table mode, mixed
+# row lengths, distributions with many ties / one fp16 key / all equal. With
+# B = 6 on 32 Xe cores: widths > 65536 take the cooperative path (5 WGs a
+# row), the others the decode streaming kernel (histogram copies, staggered
+# row starts).
+# ---------------------------------------------------------------------------
+def _invert_page_table(sel_row, pt_row, page_size, num_pages):
+    inv = torch.full((num_pages * page_size,), -1, dtype=torch.long)
+    base = pt_row.long() * page_size
+    for off in range(page_size):
+        inv[base + off] = torch.arange(num_pages) * page_size + off
+    col = sel_row.clone()
+    valid = col >= 0
+    col[valid] = inv[col[valid]]
+    return col
+
+
+@pytest.mark.parametrize("width", [16385, 40960, 65536, 100000, 131072])
+@pytest.mark.parametrize(
+    "fill",
+    [
+        "uniform",
+        "randn",
+        "grid",
+        "two_values",
+        "equal",
+        "clustered",
+        "spike_hidden",
+    ],
+)
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("page_size", [0, 64])
+@torch.inference_mode()
+def test_paged_long(width, fill, k, page_size):
+    B = 6
+    scores = _ragged_case_scores(fill, B, width)
+    lens = [k // 2, 300, width // 2 + 7, width - 5, width, width - 1]
+    lens = [min(width, n) for n in lens]
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device=DEVICE)
+    pt = None
+    num_pages = 0
+    if page_size:
+        num_pages = (width + page_size - 1) // page_size
+        g = torch.Generator(device="cpu").manual_seed(width + k)
+        pt = torch.stack(
+            [torch.randperm(num_pages, generator=g, dtype=torch.int32)
+             for _ in range(B)]
+        )
+    out = torch.full((B, k), -777, dtype=torch.int32, device=KERNEL_DEVICE)
+    dsa_topk_paged(
+        scores.to(KERNEL_DEVICE),
+        seq_lens.to(KERNEL_DEVICE),
+        pt.to(KERNEL_DEVICE) if pt is not None else None,
+        out,
+        max(page_size, 1),
+        None,
+    )
+    torch.xpu.synchronize()
+    sel = out.cpu().long()
+    sc = scores.cpu()
+    for b in range(B):
+        col = sel[b]
+        if page_size:
+            col = _invert_page_table(col, pt[b], page_size, num_pages)
+        _check_row_values(
+            sc[b], lens[b], col, k, fast_tie=(fill == "clustered")
+        )

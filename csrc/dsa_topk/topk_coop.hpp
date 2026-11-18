@@ -15,8 +15,9 @@
 //   2. device-wide spin-barrier;
 //   3. every WG copies the global histogram into SLM and runs find_threshold
 //      (same bin for all);
-//   4. each WG collects its chunk: above -> global-atomic output cursor (emit
-//      directly), ties -> global-atomic tie cursor into a global tie buffer;
+//   4. each WG collects its chunk into SLM, then claims its above / tie runs
+//      with one global atomic per counter and writes them out (output, and
+//      the global tie buffer);
 //   5. spin-barrier; WG 0 resolves the staged ties (handle_tie) into the row's
 //      remaining output slots.
 
@@ -222,18 +223,23 @@ struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
 
       // Clear the group's global state (leader) + the group histogram. Each WG
       // clears the whole histogram's slice by its global thread id across the
-      // group so no bin is missed regardless of ctasPerGroup.
-      if (ctaInGroup == 0 && tid == 0) {
-        *g_outcnt = 0;
-        *g_tiecnt = 0;
+      // group so no bin is missed regardless of ctasPerGroup. A group's first
+      // row skips it: the host zeroes the state (at::zeros) before the
+      // launch. That group barrier mostly waited for the group's last WG to
+      // start: -4.2 us a call.
+      if (iter > 0) {
+        if (ctaInGroup == 0 && tid == 0) {
+          *g_outcnt = 0;
+          *g_tiecnt = 0;
+        }
+        {
+          const uint32_t gtid = ctaInGroup * kBlockSize + tid;
+          const uint32_t gstride = ctas_per_group_ * kBlockSize;
+          for (uint32_t b = gtid; b < kHistSize; b += gstride)
+            GAtomicU(*reinterpret_cast<uint32_t*>(&ghist[b])).store(0u);
+        }
+        gbarrier();
       }
-      {
-        const uint32_t gtid = ctaInGroup * kBlockSize + tid;
-        const uint32_t gstride = ctas_per_group_ * kBlockSize;
-        for (uint32_t b = gtid; b < kHistSize; b += gstride)
-          GAtomicU(*reinterpret_cast<uint32_t*>(&ghist[b])).store(0u);
-      }
-      gbarrier();
 
       // This WG's contiguous chunk of the row.
       const uint32_t chunk = (n + ctas_per_group_ - 1) / ctas_per_group_;
@@ -279,15 +285,44 @@ struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
 
       // Step 3: collect this chunk. above -> global out cursor; ties -> global
       // tie buffer. (FAST: arbitrary tie subset.)
+      // Hits are staged in SLM first (local counters zeroed in step 2: above
+      // raw indices in stage_, ties in smem->tie_values -- the histogram is
+      // dead now), then the WG claims its runs with ONE global atomic per
+      // counter and writes them out. One global atomic per hit on the two
+      // group counters serialized in L2: step 3 took 7.8 us at 1 row and
+      // 43 us at 8 rows of 128K (2-5 us aggregated). Same counter totals,
+      // same selected set; only slot order within the unordered sets differs.
+      int32_t* lstage = &stage_[0];
       for_each_in_chunk(row, lo, hi, tid, [&](float val, uint32_t i) {
         if (val >= v_hi) {
-          const uint32_t pos = (uint32_t)GAtomic(*g_outcnt).fetch_add(1);
-          if (pos < topk) out[pos] = tab ? transform(tab, i) : (int32_t)i;
+          const uint32_t pos = slm_atomic_add(smem->count_gt, 1);
+          if (pos < topk) lstage[pos] = (int32_t)i;
         } else if (val >= v_lo) {
-          const uint32_t slot = (uint32_t)GAtomic(*g_tiecnt).fetch_add(1);
-          if (slot < kMaxNumTie) gties[slot] = {val, (uint32_t)i};
+          const uint32_t slot = slm_atomic_add(smem->count_eq, 1);
+          if (slot < kMaxNumTie) smem->tie_values[slot] = {val, (uint32_t)i};
         }
       });
+      sycl::group_barrier(grp);
+      const uint32_t n_gt = sycl::min(smem->count_gt, topk);
+      const uint32_t n_eq = sycl::min(smem->count_eq, kMaxNumTie);
+      if (tid == 0) {
+        smem->warp_sum[0] =
+            n_gt ? (uint32_t)GAtomic(*g_outcnt).fetch_add((int32_t)n_gt) : 0u;
+        smem->warp_sum[1] =
+            n_eq ? (uint32_t)GAtomic(*g_tiecnt).fetch_add((int32_t)n_eq) : 0u;
+      }
+      sycl::group_barrier(grp);
+      const uint32_t b_gt = smem->warp_sum[0];
+      const uint32_t b_eq = smem->warp_sum[1];
+      for (uint32_t t = tid; t < n_gt; t += kBlockSize) {
+        const uint32_t pos = b_gt + t;
+        const uint32_t i = (uint32_t)lstage[t];
+        if (pos < topk) out[pos] = tab ? transform(tab, i) : (int32_t)i;
+      }
+      for (uint32_t t = tid; t < n_eq; t += kBlockSize) {
+        const uint32_t slot = b_eq + t;
+        if (slot < kMaxNumTie) gties[slot] = smem->tie_values[t];
+      }
       gbarrier();
 
       // Step 4: WG 0 resolves ties into the remaining slots, then pads -1.

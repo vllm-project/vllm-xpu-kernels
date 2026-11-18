@@ -712,7 +712,9 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/ngram_embedding_kernels.cpp"
       "csrc/persistent_topk.cpp"
       "csrc/topk_transform.cpp"
-      "csrc/dsa_topk/dsa_topk.cpp")
+      "csrc/dsa_topk/dsa_topk.cpp"
+      "csrc/dsa_topk/dsa_topk_ragged_wg256.cpp"
+      "csrc/dsa_topk/dsa_topk_ragged_wg512.cpp")
   # mla_norm_rope_cache lives in the Xe3 companion when it is built; otherwise
   # _C carries the portable copy so the op stays resolvable.
   if(NOT TARGET quant_asm_xe_3)

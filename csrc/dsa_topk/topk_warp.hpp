@@ -8,8 +8,15 @@
 
 #include <cstdint>
 
+// Inner namespace is a macro so a translation unit can instantiate these
+// kernels with another work-group size (DSA_TOPK_BLOCK) without ODR
+// clashes (dsa_topk_ragged_wg.inc).
+#ifndef DSA_TOPK_NS
+  #define DSA_TOPK_NS dsa_topk
+#endif
+
 namespace vllm {
-namespace dsa_topk {
+namespace DSA_TOPK_NS {
 
 inline constexpr uint32_t kWarpSize = 32;
 
@@ -123,6 +130,19 @@ inline sycl::uint2 slm_atomic_add_agg2(
       (base & 0xFFFFu) + (rank & 0xFFFFu), (base >> 16) + (rank >> 16));
 }
 
+// Work-group barrier fencing SLM only. sycl::group_barrier also fences global
+// memory: IGC emits fence.ugm before every barrier, which waits for all of the
+// thread's outstanding global accesses (e.g. emitted index stores). The
+// Register / Streaming / tie code shares only SLM between work-items within a
+// barrier interval (global memory is read-only input + write-only output), so
+// the global fence is not needed there.
+inline void slm_barrier(const sycl::nd_item<1>& item) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  item.barrier(sycl::access::fence_space::local_space);
+#pragma clang diagnostic pop
+}
+
 // Order-preserving float -> uint32 key (larger float -> larger key), matching
 // topk_impl.cuh::extract_exact_bin.
 inline uint32_t extract_exact_bin(float x) {
@@ -130,5 +150,5 @@ inline uint32_t extract_exact_bin(float x) {
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-}  // namespace dsa_topk
+}  // namespace DSA_TOPK_NS
 }  // namespace vllm

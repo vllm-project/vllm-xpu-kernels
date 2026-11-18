@@ -13,8 +13,15 @@
 #include "topk_radix_base.hpp"
 #include "topk_warp.hpp"
 
+// Inner namespace is a macro so a translation unit can instantiate these
+// kernels with another work-group size (DSA_TOPK_BLOCK) without ODR
+// clashes (dsa_topk_ragged_wg.inc).
+#ifndef DSA_TOPK_NS
+  #define DSA_TOPK_NS dsa_topk
+#endif
+
 namespace vllm {
-namespace dsa_topk {
+namespace DSA_TOPK_NS {
 
 inline uint32_t div_ceil_u(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
@@ -31,7 +38,6 @@ struct TopKRegister : TopKRadixBase<12> {
       const TopKProblem& problem,
       const InT* in,
       void* _smem) {
-    auto group = item.get_group();
     const uint32_t tx = item.get_local_linear_id();
     Smem* smem = static_cast<Smem*>(_smem);
 
@@ -40,7 +46,7 @@ struct TopKRegister : TopKRadixBase<12> {
       smem->count_eq = 0;
       smem->count_gt = 0;
     }
-    sycl::group_barrier(group);
+    slm_barrier(item);
 
     const uint32_t num_full = div_ceil_u(problem.seq_len, kVecSize);
     const uint32_t tail_start = (problem.seq_len - 1) % kVecSize + 1;
@@ -80,7 +86,7 @@ struct TopKRegister : TopKRadixBase<12> {
           num_padding);
       slm_atomic_add(smem->histogram[0], num_padding);
     }
-    sycl::group_barrier(group);
+    slm_barrier(item);
 
     // Phase 2: find the threshold bin.
     find_threshold(
@@ -105,7 +111,7 @@ struct TopKRegister : TopKRadixBase<12> {
       phase3<0>(item, problem, num_full, local_vecs, smem);
 
     // Phase 4: handle ties. (EXACT refine_ties added in stage 2.)
-    sycl::group_barrier(group);
+    slm_barrier(item);
     handle_staged_ties(item, problem, smem);
   }
 
@@ -245,5 +251,5 @@ struct TopKRegister : TopKRadixBase<12> {
   }
 };
 
-}  // namespace dsa_topk
+}  // namespace DSA_TOPK_NS
 }  // namespace vllm

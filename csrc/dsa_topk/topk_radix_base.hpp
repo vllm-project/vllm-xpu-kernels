@@ -12,8 +12,15 @@
 #include "topk_tie.hpp"
 #include "topk_warp.hpp"
 
+// Inner namespace is a macro so a translation unit can instantiate these
+// kernels with another work-group size (DSA_TOPK_BLOCK) without ODR
+// clashes (dsa_topk_ragged_wg.inc).
+#ifndef DSA_TOPK_NS
+  #define DSA_TOPK_NS dsa_topk
+#endif
+
 namespace vllm {
-namespace dsa_topk {
+namespace DSA_TOPK_NS {
 
 // Minimal AlignedVector<float,4> equivalent (vectorized load of the vi-th vec).
 struct Vec4 {
@@ -146,18 +153,38 @@ struct TopKRadixBase : TieOps {
   // are in flight at once. Alignment is a row property and is resolved once.
   static constexpr uint32_t kBatch = 4;
 
+  //
+  // rot != 0: start at full vector `rot` (< seq_len / kVecSize) and wrap; the
+  // partial tail is unaffected. rot == 0 runs the unmodified row-order code
+  // (the wrap costs an add and a compare a vector).
   template <typename F>
   static void for_each_input(
-      const sycl::nd_item<1>& item, const float* in, uint32_t seq_len, F&& fn) {
-    if (vec_t::is_vec_aligned(in))
-      for_each_input_impl<true>(item, in, seq_len, fn);
-    else
-      for_each_input_impl<false>(item, in, seq_len, fn);
+      const sycl::nd_item<1>& item,
+      const float* in,
+      uint32_t seq_len,
+      F&& fn,
+      uint32_t rot = 0) {
+    const bool aligned = vec_t::is_vec_aligned(in);
+    if (rot == 0) {
+      if (aligned)
+        for_each_input_impl<true, false>(item, in, seq_len, fn, 0);
+      else
+        for_each_input_impl<false, false>(item, in, seq_len, fn, 0);
+    } else {
+      if (aligned)
+        for_each_input_impl<true, true>(item, in, seq_len, fn, rot);
+      else
+        for_each_input_impl<false, true>(item, in, seq_len, fn, rot);
+    }
   }
 
-  template <bool kAligned, typename F>
+  template <bool kAligned, bool kRot, typename F>
   static void for_each_input_impl(
-      const sycl::nd_item<1>& item, const float* in, uint32_t seq_len, F& fn) {
+      const sycl::nd_item<1>& item,
+      const float* in,
+      uint32_t seq_len,
+      F& fn,
+      uint32_t rot) {
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t num_full = seq_len / kVecSize;
     constexpr uint32_t kStride = kBlockSize;
@@ -165,12 +192,19 @@ struct TopKRadixBase : TieOps {
     // Full batches: all kBatch vectors of this lane are in range.
     for (; vi + (kBatch - 1) * kStride < num_full; vi += kBatch * kStride) {
       vec_t cur[kBatch];
-#pragma unroll
-      for (uint32_t u = 0; u < kBatch; ++u)
-        cur[u].template load_t<kAligned>(in, vi + u * kStride);
+      uint32_t at[kBatch];
 #pragma unroll
       for (uint32_t u = 0; u < kBatch; ++u) {
-        const uint32_t base = (vi + u * kStride) * kVecSize;
+        at[u] = vi + u * kStride;
+        if constexpr (kRot) {
+          at[u] += rot;
+          if (at[u] >= num_full) at[u] -= num_full;
+        }
+        cur[u].template load_t<kAligned>(in, at[u]);
+      }
+#pragma unroll
+      for (uint32_t u = 0; u < kBatch; ++u) {
+        const uint32_t base = at[u] * kVecSize;
 #pragma unroll
         for (uint32_t j = 0; j < kVecSize; ++j)
           fn(cur[u][j], base + j);
@@ -178,9 +212,14 @@ struct TopKRadixBase : TieOps {
     }
     // Remainder: fewer than kBatch full vectors left for this lane.
     for (; vi < num_full; vi += kStride) {
+      uint32_t at = vi;
+      if constexpr (kRot) {
+        at += rot;
+        if (at >= num_full) at -= num_full;
+      }
       vec_t cur;
-      cur.template load_t<kAligned>(in, vi);
-      const uint32_t base = vi * kVecSize;
+      cur.template load_t<kAligned>(in, at);
+      const uint32_t base = at * kVecSize;
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j)
         fn(cur[j], base + j);
@@ -235,7 +274,6 @@ struct TopKRadixBase : TieOps {
       const uint32_t seq_len,
       Smem* smem,
       Fn fn) {
-    auto group = item.get_group();
     auto sg = item.get_sub_group();
     const uint32_t tx = item.get_local_linear_id();
     constexpr uint32_t kItems = kHistSize / kBlockSize;
@@ -253,9 +291,12 @@ struct TopKRadixBase : TieOps {
     const uint32_t warp_exc_sum = warp_inc_sum - local_sum;
     if (lane_id == kWarpSize - 1) smem->warp_sum[warp_id] = warp_inc_sum;
 
-    sycl::group_barrier(group);
+    slm_barrier(item);
 
-    const uint32_t lane_warp_sum = smem->warp_sum[lane_id];
+    const uint32_t lane_warp_sum =
+        (kNumWarps == kWarpSize || lane_id < kNumWarps)
+            ? smem->warp_sum[lane_id]
+            : 0u;
     const uint32_t warp_prefix_sum =
         warp_reduce_sum(sg, lane_id < warp_id ? lane_warp_sum : 0u);
     const int32_t exc_sum =
@@ -271,9 +312,9 @@ struct TopKRadixBase : TieOps {
       }
       fn(target);
     }
-    sycl::group_barrier(group);
+    slm_barrier(item);
   }
 };
 
-}  // namespace dsa_topk
+}  // namespace DSA_TOPK_NS
 }  // namespace vllm

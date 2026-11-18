@@ -11,8 +11,15 @@
 
 #include "topk_warp.hpp"
 
+// Inner namespace is a macro so a translation unit can instantiate these
+// kernels with another work-group size (DSA_TOPK_BLOCK) without ODR
+// clashes (dsa_topk_ragged_wg.inc).
+#ifndef DSA_TOPK_NS
+  #define DSA_TOPK_NS dsa_topk
+#endif
+
 namespace vllm {
-namespace dsa_topk {
+namespace DSA_TOPK_NS {
 
 // ---------------------------------------------------------------------------
 // Exactness contract (SGL_TOPK_MODE): FAST=0, EXACT=1, DETERMINISTIC=2.
@@ -130,6 +137,10 @@ struct TopKProblem {
   uint32_t seq_len;
   int32_t bias = 0;
   uint32_t input_start = 0;  // ragged mode
+  // Streaming read order: both passes start at full vector `rot`
+  // (< seq_len / 4) and wrap; 0 = from the row start. Same elements, same
+  // selection. Decode staggers its rows with it (see PagedKernel).
+  uint32_t rot = 0;
 
   inline void emit(uint32_t pos, uint32_t raw_idx) const {
     out[pos] = static_cast<int32_t>(raw_idx) + bias;
@@ -139,11 +150,17 @@ struct TopKProblem {
 // ---------------------------------------------------------------------------
 // TopKConfig: block/warp/tie sizing. kBlockSize=1024 so
 // kNumWarps==kWarpSize==32 (PVC max work-group = 1024, sub_group = 32), keeping
-// handle_tie's static assumption intact.
+// handle_tie's original fast paths. DSA_TOPK_BLOCK (256 / 512) is set by
+// dsa_topk_ragged_wg{256,512}.cpp, which instantiate the ragged kernels with
+// smaller work-groups; their kNumWarps < kWarpSize code paths are behind
+// if constexpr and not compiled into the 1024-item kernels.
 // ---------------------------------------------------------------------------
+#ifndef DSA_TOPK_BLOCK
+  #define DSA_TOPK_BLOCK 1024
+#endif
 struct TopKConfig {
   static constexpr uint32_t kMaxTopK = 2048;
-  static constexpr uint32_t kBlockSize = 1024;
+  static constexpr uint32_t kBlockSize = DSA_TOPK_BLOCK;
   static constexpr uint32_t kNumWarps = kBlockSize / kWarpSize;  // 32
   static constexpr uint32_t kMaxNumTie = 2048;
   static constexpr uint32_t kRadixSize = 1 << 8;
@@ -157,7 +174,9 @@ struct TopKConfig {
       kMaxNumTie >= kMaxTopK && kMaxNumTie % kBlockSize == 0 &&
       kBlockSize % kNumWarps == 0);
   static_assert(
-      kNumWarps == kWarpSize, "handle_tie assumes kNumWarps==kWarpSize");
+      kNumWarps <= kWarpSize && kBlockSize >= kRadixSize,
+      "warp_sum scans assume kNumWarps <= kWarpSize; radix scans need "
+      ">= kRadixSize threads");
 
   struct TieHandleSmem {
     struct MatchBin {
@@ -173,5 +192,5 @@ struct TopKConfig {
   };
 };
 
-}  // namespace dsa_topk
+}  // namespace DSA_TOPK_NS
 }  // namespace vllm
