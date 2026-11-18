@@ -148,8 +148,7 @@ trivial_fill(const sycl::nd_item<1>& item, int n, int topk, Emit&& emit) {
 //   columns ahead of an unaligned window base are masked to padding first (they
 //   belong to a preceding request and would otherwise win selection).
 // ===========================================================================
-struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<int32_t, 1> slm_;
+struct RaggedKernel : vllm::xpu::SyclKernelScratchConvention {
   float* scores_;
   const int32_t* seq_lens_;
   const int32_t* row_starts_;  // may be null
@@ -158,9 +157,7 @@ struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
   int64_t score_stride_;
   int topk_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    slm_ = sycl::local_accessor<int32_t, 1>(sycl::range<1>(kSlmInts), cgh);
-  }
+  size_t sycl_ker_scratch_bytes() const { return kSlmBytes; }
 
   void operator()(sycl::nd_item<1> item) const {
     const int b = static_cast<int>(item.get_group(0));
@@ -182,7 +179,7 @@ struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
 
     auto read_key = [&](int i) { return rs::order_key(row[i]); };
 
-    int32_t* slm = &slm_[0];
+    int32_t* slm = vllm::xpu::scratch_ptr<int32_t>();
     select_and_collect(item, slm, n, topk_, read_key, emit);
   }
 };
@@ -194,8 +191,7 @@ struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
 //     page_table given, raw == null  -> page-table index
 //     both                           -> page index into out_, raw into raw_
 // ===========================================================================
-struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<int32_t, 1> slm_;
+struct PagedKernel : vllm::xpu::SyclKernelScratchConvention {
   const float* scores_;
   const int32_t* seq_lens_;
   const int32_t* page_table_;  // may be null
@@ -206,9 +202,7 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
   int topk_;
   int page_bits_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    slm_ = sycl::local_accessor<int32_t, 1>(sycl::range<1>(kSlmInts), cgh);
-  }
+  size_t sycl_ker_scratch_bytes() const { return kSlmBytes; }
 
   void operator()(sycl::nd_item<1> item) const {
     const int b = static_cast<int>(item.get_group(0));
@@ -240,7 +234,7 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
     }
 
     auto read_key = [&](int i) { return rs::order_key(row[i]); };
-    int32_t* slm = &slm_[0];
+    int32_t* slm = vllm::xpu::scratch_ptr<int32_t>();
     select_and_collect(item, slm, n, topk_, read_key, emit);
   }
 };
@@ -250,8 +244,7 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
 //   row b selects top-k of bf16 logits[b][:valid_len]; emits
 //   blocks[b, j>>3]<<3 | (j & 7). page_size (block size) is 8.
 // ===========================================================================
-struct SparseKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<int32_t, 1> slm_;
+struct SparseKernel : vllm::xpu::SyclKernelScratchConvention {
   const uint16_t* logits_;  // bf16 raw bits
   const int32_t* valid_lens_;
   const int32_t* blocks_;
@@ -261,9 +254,7 @@ struct SparseKernel : vllm::xpu::SyclKernelConfigConvention {
   int topk_;
   int block_bits_;  // log2(block size); 3 for size 8
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    slm_ = sycl::local_accessor<int32_t, 1>(sycl::range<1>(kSlmInts), cgh);
-  }
+  size_t sycl_ker_scratch_bytes() const { return kSlmBytes; }
 
   void operator()(sycl::nd_item<1> item) const {
     const int b = static_cast<int>(item.get_group(0));
@@ -289,7 +280,7 @@ struct SparseKernel : vllm::xpu::SyclKernelConfigConvention {
     }
 
     auto read_key = [&](int i) { return order_key_bf16(row[i]); };
-    int32_t* slm = &slm_[0];
+    int32_t* slm = vllm::xpu::scratch_ptr<int32_t>();
     select_and_collect(item, slm, n, topk_, read_key, emit);
   }
 };

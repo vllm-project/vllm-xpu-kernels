@@ -28,8 +28,7 @@ static_assert(TopKConfig::kBlockSize == DSA_TOPK_BLOCK);
 // Same body as dsa_topk.cpp RaggedKernel, Algo = TopKRegister<8> or
 // TopKStreaming at this work-group size.
 template <typename Algo>
-struct RaggedWgKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;
+struct RaggedWgKernel : vllm::xpu::SyclKernelScratchConvention {
   float* scores_;
   const int32_t* seq_lens_;
   const int32_t* row_starts_;  // may be null
@@ -38,13 +37,14 @@ struct RaggedWgKernel : vllm::xpu::SyclKernelConfigConvention {
   int64_t score_stride_;
   uint32_t topk_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(
-        sycl::range<1>(sizeof(typename Algo::Smem)), cgh);
+  size_t sycl_ker_scratch_bytes() const { return sizeof(typename Algo::Smem); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  void operator()(sycl::nd_item<1> item) const {
     const uint32_t bx = item.get_group(0);
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t topk = topk_;
@@ -62,7 +62,7 @@ struct RaggedWgKernel : vllm::xpu::SyclKernelConfigConvention {
     }
 
     TopKProblem problem{in, out, topk, seq_len, offset, 0};
-    Algo::forward(item, problem, &smem_[0]);
+    Algo::forward(item, problem, vllm::xpu::scratch_ptr<char>());
   }
 };
 

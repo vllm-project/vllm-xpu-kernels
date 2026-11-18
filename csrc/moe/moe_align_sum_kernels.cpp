@@ -29,7 +29,8 @@ namespace batched_moe_align_block_size {
 static constexpr int32_t num_threads = 1024;
 static constexpr int32_t num_blocks = 1;
 
-class batched_moe_align_block_size_kernel {
+class batched_moe_align_block_size_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  private:
   const int32_t num_batches;
   const int32_t max_tokens_per_batch;
@@ -38,7 +39,6 @@ class batched_moe_align_block_size_kernel {
   int32_t* __restrict__ sorted_ids;
   int32_t* __restrict__ block_ids;
   int32_t* __restrict__ num_tokens_post_pad;
-  sycl::local_accessor<int32_t, 1> slm;
 
  public:
   batched_moe_align_block_size_kernel(
@@ -48,24 +48,25 @@ class batched_moe_align_block_size_kernel {
       const int32_t* batch_num_tokens,
       int32_t* sorted_ids,
       int32_t* block_ids,
-      int32_t* num_tokens_post_pad,
-      sycl::local_accessor<int32_t, 1> slm)
+      int32_t* num_tokens_post_pad)
       : num_batches(num_batches),
         max_tokens_per_batch(max_tokens_per_batch),
         block_size(block_size),
         batch_num_tokens(batch_num_tokens),
         sorted_ids(sorted_ids),
         block_ids(block_ids),
-        num_tokens_post_pad(num_tokens_post_pad),
-        slm(slm) {}
+        num_tokens_post_pad(num_tokens_post_pad) {}
+
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(EXCLUSIVE_SIZE) * sizeof(int32_t);
+  }
 
   void operator()(sycl::nd_item<1> item) const {
     auto local_id_x = item.get_local_id(0);
     auto local_range_x = item.get_local_range(0);
     auto group_range_x = item.get_group_range(0);
 
-    int32_t* temp_storage = static_cast<int32_t*>(
-        slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+    int32_t* temp_storage = vllm::xpu::scratch_ptr<int32_t>();
 
     // TODO: This is a naive implementation. Could be optimized.
 
@@ -153,13 +154,12 @@ void _moe_align_block_size(
     int32_t topk_num,
     int32_t* token_mask,
     bool has_expert_map,
-    sycl::local_accessor<int32_t, 1> slm,
+    int32_t* slm,
     sycl::nd_item<1> item) {
   auto local_id_x = item.get_local_id(0);
   auto group_x = item.get_group(0);
   auto local_range_x = item.get_local_range(0);
-  int32_t* temp_storage = static_cast<int32_t*>(
-      slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+  int32_t* temp_storage = slm;
 
   int32_t* shared_counts = temp_storage + local_range_x;
 
@@ -290,7 +290,7 @@ void _moe_align_block_size_small_batch_expert(
     int32_t topk_num,
     int32_t* __restrict__ token_mask,
     bool has_expert_map,
-    sycl::local_accessor<int32_t, 1> slm,
+    int32_t* slm,
     sycl::nd_item<1> item,
     int32_t* __restrict__ scatter_idx = nullptr) {
   auto local_id_x = item.get_local_id(0);
@@ -316,9 +316,7 @@ void _moe_align_block_size_small_batch_expert(
   const size_t tid = local_id_x - fill_threads;
   const size_t stride = local_range_x - fill_threads;
 
-  void* slm_ptr = static_cast<void*>(
-      slm.template get_multi_ptr<sycl::access::decorated::no>().get());
-  int32_t* cumsum = reinterpret_cast<int32_t*>(slm_ptr);
+  int32_t* cumsum = slm;
   int32_t* tokens_cnts = cumsum + num_experts + 1;
 
   if (local_id_x >= fill_threads) {
@@ -478,7 +476,8 @@ void _count_and_sort_expert_tokens(
 }
 
 template <typename scalar_t>
-class moe_align_block_size_kernel {
+class moe_align_block_size_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  private:
   const scalar_t* __restrict__ topk_ids;
   int32_t* __restrict__ sorted_token_ids;
@@ -494,7 +493,7 @@ class moe_align_block_size_kernel {
   int32_t max_num_tokens_padded;
   int32_t topk_num;
   bool has_expert_map;
-  sycl::local_accessor<int32_t, 1> slm;
+  int32_t num_threads;
 
  public:
   moe_align_block_size_kernel(
@@ -512,7 +511,7 @@ class moe_align_block_size_kernel {
       int32_t max_num_tokens_padded,
       int32_t topk_num,
       bool has_expert_map,
-      sycl::local_accessor<int32_t, 1> slm)
+      int32_t num_threads)
       : topk_ids(topk_ids),
         sorted_token_ids(sorted_token_ids),
         expert_ids(expert_ids),
@@ -527,7 +526,13 @@ class moe_align_block_size_kernel {
         max_num_tokens_padded(max_num_tokens_padded),
         topk_num(topk_num),
         has_expert_map(has_expert_map),
-        slm(slm) {}
+        num_threads(num_threads) {}
+
+  size_t sycl_ker_scratch_bytes() const {
+    const size_t num_warps = CEILDIV(padded_num_experts, experts_per_warp);
+    return (static_cast<size_t>(num_threads) + num_warps * experts_per_warp) *
+           sizeof(int32_t);
+  }
 
   void operator()(sycl::nd_item<1> item) const {
     _moe_align_block_size<scalar_t>(
@@ -549,7 +554,7 @@ class moe_align_block_size_kernel {
         topk_num,
         nullptr,
         has_expert_map,
-        slm,
+        vllm::xpu::scratch_ptr<int32_t>(),
         item);
   }
 };
@@ -691,7 +696,8 @@ class moe_sum_kernel {
 };
 
 template <typename scalar_t, int32_t fill_threads>
-class moe_align_block_size_small_batch_expert_kernel {
+class moe_align_block_size_small_batch_expert_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  private:
   const scalar_t* __restrict__ topk_ids;
   int32_t* __restrict__ sorted_token_ids;
@@ -704,8 +710,8 @@ class moe_align_block_size_small_batch_expert_kernel {
   int32_t max_num_tokens_padded;
   int32_t topk_num;
   bool has_expert_map;
-  sycl::local_accessor<int32_t, 1> slm;
   int32_t* scatter_idx;
+  int32_t count_threads;
 
  public:
   moe_align_block_size_small_batch_expert_kernel(
@@ -720,8 +726,8 @@ class moe_align_block_size_small_batch_expert_kernel {
       int32_t max_num_tokens_padded,
       int32_t topk_num,
       bool has_expert_map,
-      sycl::local_accessor<int32_t, 1> slm,
-      int32_t* scatter_idx)
+      int32_t* scatter_idx,
+      int32_t count_threads)
       : topk_ids(topk_ids),
         sorted_token_ids(sorted_token_ids),
         expert_ids(expert_ids),
@@ -733,8 +739,14 @@ class moe_align_block_size_small_batch_expert_kernel {
         max_num_tokens_padded(max_num_tokens_padded),
         topk_num(topk_num),
         has_expert_map(has_expert_map),
-        slm(slm),
-        scatter_idx(scatter_idx) {}
+        scatter_idx(scatter_idx),
+        count_threads(count_threads) {}
+
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(
+               (count_threads + 1) * num_experts + (num_experts + 1)) *
+           sizeof(int32_t);
+  }
 
   void operator()(sycl::nd_item<1> item) const {
     _moe_align_block_size_small_batch_expert<scalar_t, fill_threads>(
@@ -753,14 +765,15 @@ class moe_align_block_size_small_batch_expert_kernel {
         topk_num,
         nullptr,
         has_expert_map,
-        slm,
+        vllm::xpu::scratch_ptr<int32_t>(),
         item,
         scatter_idx);
   }
 };
 
 template <typename scalar_t>
-class moe_lora_align_block_size_kernel {
+class moe_lora_align_block_size_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  private:
   const scalar_t* __restrict__ topk_ids;
   int32_t* __restrict__ token_lora_mapping;
@@ -782,7 +795,7 @@ class moe_lora_align_block_size_kernel {
   int32_t* lora_ids;
   int32_t* __restrict__ token_mask;
   bool has_expert_map;
-  sycl::local_accessor<int32_t, 1> slm;
+  int32_t num_threads;
 
  public:
   moe_lora_align_block_size_kernel(
@@ -806,7 +819,7 @@ class moe_lora_align_block_size_kernel {
       int32_t* lora_ids,
       int32_t* token_mask,
       bool has_expert_map,
-      sycl::local_accessor<int32_t, 1> slm)
+      int32_t num_threads)
       : topk_ids(topk_ids),
         token_lora_mapping(token_lora_mapping),
         block_size(block_size),
@@ -827,7 +840,13 @@ class moe_lora_align_block_size_kernel {
         lora_ids(lora_ids),
         token_mask(token_mask),
         has_expert_map(has_expert_map),
-        slm(slm) {}
+        num_threads(num_threads) {}
+
+  size_t sycl_ker_scratch_bytes() const {
+    const size_t num_warps = CEILDIV(padded_num_experts, experts_per_warp);
+    return (static_cast<size_t>(num_threads) + num_warps * experts_per_warp) *
+           sizeof(int32_t);
+  }
 
   void operator()(sycl::nd_item<1> item) const {
     auto group_x = item.get_group(0);
@@ -872,7 +891,7 @@ class moe_lora_align_block_size_kernel {
         topk_num,
         &token_mask[(lora_id * num_tokens)],
         has_expert_map,
-        slm,
+        vllm::xpu::scratch_ptr<int32_t>(),
         item);
   }
 };
@@ -954,7 +973,8 @@ class lora_count_and_sort_expert_tokens_kernel {
 };
 
 template <typename scalar_t, int32_t fill_threads>
-class moe_lora_align_block_size_small_batch_expert_kernel {
+class moe_lora_align_block_size_small_batch_expert_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  private:
   const scalar_t* __restrict__ topk_ids;
   int32_t* __restrict__ token_lora_mapping;
@@ -973,7 +993,7 @@ class moe_lora_align_block_size_small_batch_expert_kernel {
   const int32_t* lora_ids;
   int32_t* token_mask;
   bool has_expert_map;
-  sycl::local_accessor<int32_t, 1> slm;
+  int32_t count_threads;
 
  public:
   moe_lora_align_block_size_small_batch_expert_kernel(
@@ -994,7 +1014,7 @@ class moe_lora_align_block_size_small_batch_expert_kernel {
       const int32_t* lora_ids,
       int32_t* token_mask,
       bool has_expert_map,
-      sycl::local_accessor<int32_t, 1> slm)
+      int32_t count_threads)
       : topk_ids(topk_ids),
         token_lora_mapping(token_lora_mapping),
         block_size(block_size),
@@ -1012,7 +1032,13 @@ class moe_lora_align_block_size_small_batch_expert_kernel {
         lora_ids(lora_ids),
         token_mask(token_mask),
         has_expert_map(has_expert_map),
-        slm(slm) {}
+        count_threads(count_threads) {}
+
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(
+               (count_threads + 1) * num_experts + (num_experts + 1)) *
+           sizeof(int32_t);
+  }
 
   void operator()(sycl::nd_item<1> item) const {
     int lora_idx = item.get_group(0);
@@ -1052,7 +1078,7 @@ class moe_lora_align_block_size_small_batch_expert_kernel {
         topk_num,
         &token_mask[(lora_id * num_tokens)],
         has_expert_map,
-        slm,
+        vllm::xpu::scratch_ptr<int32_t>(),
         item);
   }
 };
@@ -1136,27 +1162,24 @@ void moe_align_block_size(
           sycl::range<1> local_range(total_threads);
           sycl::range<1> global_range(total_threads);
 
-          queue.submit([&](sycl::handler& h) {
-            sycl::local_accessor<int32_t, 1> shared_mem(
-                sycl::range<1>(shared_mem_size / sizeof(int32_t)), h);
-            vllm::moe::moe_align_block_size_small_batch_expert_kernel<
-                scalar_t,
-                fill_threads>
-                kfn(topk_ids.data_ptr<scalar_t>(),
-                    sorted_token_ids.data_ptr<int32_t>(),
-                    experts_ids.data_ptr<int32_t>(),
-                    num_tokens_post_pad.data_ptr<int32_t>(),
-                    expert_map.data_ptr<int32_t>(),
-                    num_experts,
-                    block_size,
-                    topk_ids.numel(),
-                    sorted_token_ids.size(0),
-                    topk_ids.size(1),
-                    has_expert_map,
-                    shared_mem,
-                    scatter_ptr);
-            h.parallel_for(sycl::nd_range<1>(global_range, local_range), kfn);
-          });
+          vllm::moe::moe_align_block_size_small_batch_expert_kernel<
+              scalar_t,
+              fill_threads>
+              kfn(topk_ids.data_ptr<scalar_t>(),
+                  sorted_token_ids.data_ptr<int32_t>(),
+                  experts_ids.data_ptr<int32_t>(),
+                  num_tokens_post_pad.data_ptr<int32_t>(),
+                  expert_map.data_ptr<int32_t>(),
+                  num_experts,
+                  block_size,
+                  topk_ids.numel(),
+                  sorted_token_ids.size(0),
+                  topk_ids.size(1),
+                  has_expert_map,
+                  scatter_ptr,
+                  threads);
+          vllm::xpu::sycl_kernel_submit(
+              queue, sycl::nd_range<1>(global_range, local_range), kfn);
         } else {
           const int num_work_groups = 2;
           const int global_size = num_work_groups * threads;
@@ -1166,35 +1189,27 @@ void moe_align_block_size(
           torch::Tensor cumsum_buffer =
               torch::empty({num_experts + 1}, options_int);
 
-          size_t num_warps = CEILDIV(padded_num_experts, experts_per_warp);
-          size_t shared_mem_size =
-              (threads + num_warps * experts_per_warp) * sizeof(int32_t);
-
           // launch two threadblocks
           // blockIdx.x == 0: counting experts and aligning
           // blockIdx.x == 1: filling sorted_token_ids
-          queue.submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<int32_t, 1> slm(
-                sycl::range<1>(shared_mem_size / sizeof(int32_t)), cgh);
-            vllm::moe::moe_align_block_size_kernel<scalar_t> kfn(
-                topk_ids.data_ptr<scalar_t>(),
-                sorted_token_ids.data_ptr<int32_t>(),
-                experts_ids.data_ptr<int32_t>(),
-                num_tokens_post_pad.data_ptr<int32_t>(),
-                expert_map.data_ptr<int32_t>(),
-                num_experts,
-                padded_num_experts,
-                experts_per_warp,
-                block_size,
-                topk_ids.numel(),
-                cumsum_buffer.data_ptr<int32_t>(),
-                sorted_token_ids.size(0),
-                topk_ids.size(1),
-                has_expert_map,
-                slm);
-            cgh.parallel_for(
-                sycl::nd_range<1>(global_range1, local_range1), kfn);
-          });
+          vllm::moe::moe_align_block_size_kernel<scalar_t> align_kfn(
+              topk_ids.data_ptr<scalar_t>(),
+              sorted_token_ids.data_ptr<int32_t>(),
+              experts_ids.data_ptr<int32_t>(),
+              num_tokens_post_pad.data_ptr<int32_t>(),
+              expert_map.data_ptr<int32_t>(),
+              num_experts,
+              padded_num_experts,
+              experts_per_warp,
+              block_size,
+              topk_ids.numel(),
+              cumsum_buffer.data_ptr<int32_t>(),
+              sorted_token_ids.size(0),
+              topk_ids.size(1),
+              has_expert_map,
+              threads);
+          vllm::xpu::sycl_kernel_submit(
+              queue, sycl::nd_range<1>(global_range1, local_range1), align_kfn);
 
           const int block_threads = std::min(256, (int)threads);
           const int num_blocks =
@@ -1250,20 +1265,16 @@ void batched_moe_align_block_size(
       batched_kernel::num_blocks * batched_kernel::num_threads);
   sycl::range<1> local_range(batched_kernel::num_threads);
 
-  queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<int32_t, 1> slm(
-        sycl::range<1>(vllm::moe::EXCLUSIVE_SIZE), cgh);
-    batched_kernel::batched_moe_align_block_size_kernel kfn(
-        B,
-        max_tokens_per_batch,
-        block_size,
-        batch_num_tokens.data_ptr<int32_t>(),
-        sorted_ids.data_ptr<int32_t>(),
-        batch_ids.data_ptr<int32_t>(),
-        num_tokens_post_pad.data_ptr<int32_t>(),
-        slm);
-    cgh.parallel_for(sycl::nd_range<1>(global_range, local_range), kfn);
-  });
+  batched_kernel::batched_moe_align_block_size_kernel kfn(
+      B,
+      max_tokens_per_batch,
+      block_size,
+      batch_num_tokens.data_ptr<int32_t>(),
+      sorted_ids.data_ptr<int32_t>(),
+      batch_ids.data_ptr<int32_t>(),
+      num_tokens_post_pad.data_ptr<int32_t>());
+  vllm::xpu::sycl_kernel_submit(
+      queue, sycl::nd_range<1>(global_range, local_range), kfn);
 }
 
 void moe_sum(
@@ -1482,42 +1493,35 @@ void moe_lora_align_block_size(
           // real slots. Mirrors the fix in vllm-project/vllm#40131.
           const int32_t global_size = (max_loras + 1) * total_threads;
 
-          queue.submit([&](sycl::handler& h) {
-            auto slm = sycl::local_accessor<int32_t, 1>(
-                shared_mem / sizeof(int32_t), h);
-            vllm::moe::moe_lora_align_block_size_small_batch_expert_kernel<
-                scalar_t,
-                fill_threads>
-                kfn(topk_ids.data_ptr<scalar_t>(),
-                    token_lora_mapping.data_ptr<int32_t>(),
-                    block_size,
-                    expert_map.data_ptr<int32_t>(),
-                    num_experts,
-                    max_loras,
-                    topk_ids.numel(),
-                    max_num_tokens_padded,
-                    max_num_m_blocks,
-                    sorted_token_ids.data_ptr<int32_t>(),
-                    expert_ids.data_ptr<int32_t>(),
-                    topk_num,
-                    num_tokens_post_pad.data_ptr<int32_t>(),
-                    adapter_enabled.data_ptr<int32_t>(),
-                    lora_ids.data_ptr<int32_t>(),
-                    token_mask.data_ptr<int32_t>(),
-                    has_expert_map,
-                    slm);
-            h.parallel_for(
-                sycl::nd_range<1>(
-                    sycl::range<1>(global_size), sycl::range<1>(total_threads)),
-                kfn);
-          });
+          vllm::moe::moe_lora_align_block_size_small_batch_expert_kernel<
+              scalar_t,
+              fill_threads>
+              kfn(topk_ids.data_ptr<scalar_t>(),
+                  token_lora_mapping.data_ptr<int32_t>(),
+                  block_size,
+                  expert_map.data_ptr<int32_t>(),
+                  num_experts,
+                  max_loras,
+                  topk_ids.numel(),
+                  max_num_tokens_padded,
+                  max_num_m_blocks,
+                  sorted_token_ids.data_ptr<int32_t>(),
+                  expert_ids.data_ptr<int32_t>(),
+                  topk_num,
+                  num_tokens_post_pad.data_ptr<int32_t>(),
+                  adapter_enabled.data_ptr<int32_t>(),
+                  lora_ids.data_ptr<int32_t>(),
+                  token_mask.data_ptr<int32_t>(),
+                  has_expert_map,
+                  num_thread);
+          vllm::xpu::sycl_kernel_submit(
+              queue,
+              sycl::nd_range<1>(
+                  sycl::range<1>(global_size), sycl::range<1>(total_threads)),
+              kfn);
 
         } else {
           int num_thread = 1024;
-          size_t num_warps = CEILDIV(padded_num_experts, vllm::moe::WARP_SIZE);
-          size_t shared_mem_size =
-              (num_thread + num_warps * vllm::moe::WARP_SIZE) * sizeof(int32_t);
-
           // cumsum buffer
           torch::Tensor cumsum =
               torch::zeros({max_loras * (num_experts + 1)}, options_int);
@@ -1525,36 +1529,33 @@ void moe_lora_align_block_size(
           // Grid: (max_loras + 1) * 2 work-groups — same rationale as above.
           const int total_work_groups = (max_loras + 1) * work_groups_per_lora;
           const int global_size = total_work_groups * num_thread;
-          queue.submit([&](sycl::handler& h) {
-            auto slm = sycl::local_accessor<int32_t, 1>(
-                shared_mem_size / sizeof(int32_t), h);
-            vllm::moe::moe_lora_align_block_size_kernel<scalar_t> kfn(
-                topk_ids.data_ptr<scalar_t>(),
-                token_lora_mapping.data_ptr<int32_t>(),
-                block_size,
-                has_expert_map ? expert_map.data_ptr<int32_t>() : nullptr,
-                num_experts,
-                max_loras,
-                topk_ids.numel(),
-                max_num_tokens_padded,
-                max_num_m_blocks,
-                sorted_token_ids.data_ptr<int32_t>(),
-                expert_ids.data_ptr<int32_t>(),
-                topk_num,
-                num_tokens_post_pad.data_ptr<int32_t>(),
-                adapter_enabled.data_ptr<int32_t>(),
-                cumsum.data_ptr<int32_t>(),
-                vllm::moe::WARP_SIZE,
-                padded_num_experts,
-                lora_ids.data_ptr<int32_t>(),
-                token_mask.data_ptr<int32_t>(),
-                has_expert_map,
-                slm);
-            h.parallel_for(
-                sycl::nd_range<1>(
-                    sycl::range<1>(global_size), sycl::range<1>(num_thread)),
-                kfn);
-          });
+          vllm::moe::moe_lora_align_block_size_kernel<scalar_t> align_kfn(
+              topk_ids.data_ptr<scalar_t>(),
+              token_lora_mapping.data_ptr<int32_t>(),
+              block_size,
+              has_expert_map ? expert_map.data_ptr<int32_t>() : nullptr,
+              num_experts,
+              max_loras,
+              topk_ids.numel(),
+              max_num_tokens_padded,
+              max_num_m_blocks,
+              sorted_token_ids.data_ptr<int32_t>(),
+              expert_ids.data_ptr<int32_t>(),
+              topk_num,
+              num_tokens_post_pad.data_ptr<int32_t>(),
+              adapter_enabled.data_ptr<int32_t>(),
+              cumsum.data_ptr<int32_t>(),
+              vllm::moe::WARP_SIZE,
+              padded_num_experts,
+              lora_ids.data_ptr<int32_t>(),
+              token_mask.data_ptr<int32_t>(),
+              has_expert_map,
+              num_thread);
+          vllm::xpu::sycl_kernel_submit(
+              queue,
+              sycl::nd_range<1>(
+                  sycl::range<1>(global_size), sycl::range<1>(num_thread)),
+              align_kfn);
 
           const int block_threads = std::min(256, num_thread);
           const int num_blocks = static_cast<int>(

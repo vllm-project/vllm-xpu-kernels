@@ -114,29 +114,27 @@ void launch_mxfp4_half_quant(
 
   VLLM_DISPATCH_HALF_TYPES(
       input.scalar_type(), "per_token_group_quant_mxfp4_tile_kernel", [&] {
-        queue.submit([&](sycl::handler& cgh) {
-          sycl::local_accessor<float, 1> tile(sycl::range<1>(tile_groups), cgh);
-          auto kernel =
-              vllm::mxfp4::per_token_group_quant_mxfp4_tile_kernel<scalar_t>(
-                  output_q.data_ptr<uint8_t>(),
-                  output_s.data_ptr(),
-                  input.data_ptr<scalar_t>(),
-                  tile,
-                  groups_per_row,
-                  groups_per_wg,
-                  static_cast<float>(eps),
-                  static_cast<int>(num_rows),
-                  rows_per_wg,
-                  scale_stride_token,
-                  scale_stride_group,
-                  is_column_major,
-                  scale_is_e8m0);
-          cgh.parallel_for(
-              sycl::nd_range<2>(
-                  sycl::range<2>(row_wgs, k_wgs * wg_size),
-                  sycl::range<2>(1, wg_size)),
-              kernel);
-        });
+        auto kernel =
+            vllm::mxfp4::per_token_group_quant_mxfp4_tile_kernel<scalar_t>(
+                output_q.data_ptr<uint8_t>(),
+                output_s.data_ptr(),
+                input.data_ptr<scalar_t>(),
+                tile_groups,
+                groups_per_row,
+                groups_per_wg,
+                static_cast<float>(eps),
+                static_cast<int>(num_rows),
+                rows_per_wg,
+                scale_stride_token,
+                scale_stride_group,
+                is_column_major,
+                scale_is_e8m0);
+        vllm::xpu::sycl_kernel_submit(
+            queue,
+            sycl::nd_range<2>(
+                sycl::range<2>(row_wgs, k_wgs * wg_size),
+                sycl::range<2>(1, wg_size)),
+            kernel);
       });
 }
 
@@ -360,24 +358,24 @@ void per_token_group_quant_mxfp4(
                   // Tail lanes are masked off inside the kernel.
                   const int64_t slm_wg = (tile_threads + 31) / 32 * 32;
                   const int64_t slm_wgs = (num_rows + slm_rows - 1) / slm_rows;
-                  queue.submit([&](sycl::handler& cgh) {
-                    sycl::local_accessor<uint8_t, 1> tile(
-                        sycl::range<1>(tile_threads), cgh);
+                  {
                     auto kernel =
                         vllm::mxfp4::per_token_group_quant_mxfp4_moe_slm_kernel<
                             scalar_t,
                             CPT>(
                             output_q.data_ptr<uint8_t>(),
                             input.data_ptr<scalar_t>(),
-                            tile,
+                            tile_threads,
                             hidden,
                             static_cast<float>(eps),
                             static_cast<int>(num_rows),
                             slm_rows,
                             moe_layout);
-                    cgh.parallel_for(
-                        sycl::nd_range<1>(slm_wgs * slm_wg, slm_wg), kernel);
-                  });
+                    vllm::xpu::sycl_kernel_submit(
+                        queue,
+                        sycl::nd_range<1>(slm_wgs * slm_wg, slm_wg),
+                        kernel);
+                  }
                   return;
                 }
               }

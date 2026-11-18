@@ -70,9 +70,7 @@ struct CoopBase : TopKRadixBase<12> {
 // Cooperative kernel. grid = numGroups * ctasPerGroup work-groups; group g owns
 // rows {g, g+numGroups, ...}; the ctasPerGroup WGs of a group split each row's
 // columns into contiguous chunks. `kPaged`: page-table transform on emit.
-struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;      // Smem (histogram + tie_handle)
-  sycl::local_accessor<int32_t, 1> stage_;  // tie scratch (disjoint from Smem)
+struct CoopKernel : CoopBase, vllm::xpu::SyclKernelScratchConvention {
   const float* scores_;
   const int32_t* seq_lens_;
   const int32_t* page_table_;  // null => raw indices
@@ -86,11 +84,20 @@ struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
   int32_t num_groups_;
   int32_t ctas_per_group_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(sycl::range<1>(sizeof(Smem)), cgh);
-    stage_ = sycl::local_accessor<int32_t, 1>(
-        sycl::range<1>(TopKConfig::kMaxTopK), cgh);
+  // Smem (histogram + tie_handle) at offset 0, then the int32 tie scratch,
+  // disjoint from Smem.
+  struct ScratchLayout {
+    size_t stage_off;
+    size_t total;
+  };
+  static constexpr ScratchLayout scratch_layout() {
+    vllm::xpu::ScratchPlan plan;
+    plan.add<Smem>(1);
+    const size_t stage_off = plan.add<int32_t>(TopKConfig::kMaxTopK);
+    return {stage_off, plan.bytes()};
   }
+
+  size_t sycl_ker_scratch_bytes() const { return scratch_layout().total; }
 
   inline int32_t transform(const int32_t* tab, uint32_t i) const {
     const uint32_t mask = (1u << page_bits_) - 1u;
@@ -169,8 +176,12 @@ struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
     }
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     auto grp = item.get_group();
     const uint32_t tid = item.get_local_linear_id();
     const uint32_t wg = item.get_group(0);
@@ -184,7 +195,7 @@ struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
     int32_t* g_tiecnt = gstate + 2;
     int32_t* ghist = g_hist(gstate);
     TieValue* gties = g_ties(gstate);
-    Smem* smem = reinterpret_cast<Smem*>(&smem_[0]);
+    Smem* smem = vllm::xpu::scratch_ptr<Smem>();
 
     // Device-wide spin-barrier over the group's ctasPerGroup WGs.
     int phase = 0;
@@ -286,13 +297,14 @@ struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
       // Step 3: collect this chunk. above -> global out cursor; ties -> global
       // tie buffer. (FAST: arbitrary tie subset.)
       // Hits are staged in SLM first (local counters zeroed in step 2: above
-      // raw indices in stage_, ties in smem->tie_values -- the histogram is
+      // raw indices in the stage, ties in smem->tie_values -- the histogram is
       // dead now), then the WG claims its runs with ONE global atomic per
       // counter and writes them out. One global atomic per hit on the two
       // group counters serialized in L2: step 3 took 7.8 us at 1 row and
       // 43 us at 8 rows of 128K (2-5 us aggregated). Same counter totals,
       // same selected set; only slot order within the unordered sets differs.
-      int32_t* lstage = &stage_[0];
+      int32_t* lstage =
+          vllm::xpu::scratch_ptr<int32_t>(scratch_layout().stage_off);
       for_each_in_chunk(row, lo, hi, tid, [&](float val, uint32_t i) {
         if (val >= v_hi) {
           const uint32_t pos = slm_atomic_add(smem->count_gt, 1);
@@ -334,7 +346,8 @@ struct CoopKernel : CoopBase, vllm::xpu::SyclKernelConfigConvention {
         const uint32_t tie_fill = sycl::min(tcount, remain);
         for (uint32_t t = tid; t < tcount; t += kBlockSize)
           smem->tie_values[t] = gties[t];
-        int32_t* scratch = &stage_[0];
+        int32_t* scratch =
+            vllm::xpu::scratch_ptr<int32_t>(scratch_layout().stage_off);
         sycl::group_barrier(grp);
         // handle_tie emits RAW indices for the `remain` slots into
         // scratch[0..), selecting the largest ties; copy/transform into

@@ -187,7 +187,8 @@ template <
     bool has_residual,
     int CPT,
     typename scale_t = float>
-class rms_norm_per_block_quant_kernel {
+class rms_norm_per_block_quant_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   rms_norm_per_block_quant_kernel(
       out_t* __restrict__ out_,
@@ -202,8 +203,7 @@ class rms_norm_per_block_quant_kernel {
       const int64_t scale_stride_token_,
       const int64_t scale_stride_group_,
       const int64_t input_stride_,
-      const bool scale_ue8m0_,
-      sycl::local_accessor<scalar_t, 1> row_smem_)
+      const bool scale_ue8m0_)
       : out(out_),
         residual(residual_),
         input(input_),
@@ -216,11 +216,18 @@ class rms_norm_per_block_quant_kernel {
         scale_stride_token(scale_stride_token_),
         scale_stride_group(scale_stride_group_),
         input_stride(input_stride_),
-        scale_ue8m0(scale_ue8m0_),
-        row_smem(row_smem_) {}
+        scale_ue8m0(scale_ue8m0_) {}
 
-  void operator()
-      [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<1> item) const {
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(hidden_size) * sizeof(scalar_t);
+  }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     const int tid = item.get_local_id(0);
     const int local_range = item.get_local_range(0);
     const int64_t token_idx = item.get_group(0);
@@ -236,8 +243,7 @@ class rms_norm_per_block_quant_kernel {
       token_residual = residual + token_idx * hidden_size;
     }
 
-    scalar_t* srow =
-        row_smem.template get_multi_ptr<sycl::access::decorated::no>().get();
+    scalar_t* srow = vllm::xpu::scratch_ptr<scalar_t>();
 
     // Pass 1: optional residual add + compute full-row variance.
     constexpr int VEC = 16 / sizeof(scalar_t);
@@ -379,11 +385,11 @@ class rms_norm_per_block_quant_kernel {
   const int64_t scale_stride_group;
   const int64_t input_stride;
   const bool scale_ue8m0;
-  sycl::local_accessor<scalar_t, 1> row_smem;
 };
 
 template <typename scalar_t, bool has_residual>
-class rms_norm_mxfp4_quant_kernel {
+class rms_norm_mxfp4_quant_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   rms_norm_mxfp4_quant_kernel(
       uint8_t* __restrict__ out_,
@@ -395,8 +401,7 @@ class rms_norm_mxfp4_quant_kernel {
       const int hidden_size_,
       const int group_size_,
       const int64_t scale_stride_token_,
-      const int64_t scale_stride_group_,
-      sycl::local_accessor<scalar_t, 1> row_smem_)
+      const int64_t scale_stride_group_)
       : out(out_),
         residual(residual_),
         input(input_),
@@ -406,11 +411,18 @@ class rms_norm_mxfp4_quant_kernel {
         hidden_size(hidden_size_),
         group_size(group_size_),
         scale_stride_token(scale_stride_token_),
-        scale_stride_group(scale_stride_group_),
-        row_smem(row_smem_) {}
+        scale_stride_group(scale_stride_group_) {}
 
-  void operator()
-      [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<1> item) const {
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(hidden_size) * sizeof(scalar_t);
+  }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     const int tid = item.get_local_id(0);
     const int local_range = item.get_local_range(0);
     const int64_t token_idx = item.get_group(0);
@@ -426,8 +438,7 @@ class rms_norm_mxfp4_quant_kernel {
       token_residual = residual + token_idx * hidden_size;
     }
 
-    scalar_t* srow =
-        row_smem.template get_multi_ptr<sycl::access::decorated::no>().get();
+    scalar_t* srow = vllm::xpu::scratch_ptr<scalar_t>();
 
     constexpr int VEC = 16 / sizeof(scalar_t);
     const int num_vec = hidden_size / VEC;
@@ -546,7 +557,6 @@ class rms_norm_mxfp4_quant_kernel {
   const int group_size;
   const int64_t scale_stride_token;
   const int64_t scale_stride_group;
-  sycl::local_accessor<scalar_t, 1> row_smem;
 };
 
 // RMSNorm + MX quant to FP8, or packed FP4 when out_t is uint8_t.
@@ -1360,32 +1370,28 @@ void call_rms_norm_per_block_quant_kernel(
     // reduces within a sub-group, so it uses the barrier-free sizing rule.
     const int64_t block_size = fused_norm_quant_block_size(
         num_tokens, eu_count, num_chunks / CPT, 1, false);
-    queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<sycl_t, 1> row_smem(
-          sycl::range<1>(hidden_size), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<1>(num_tokens * block_size, block_size),
-          rms_norm_per_block_quant_kernel<
-              sycl_t,
-              out_t,
-              decltype(res_tag)::value,
-              CPT,
-              scale_t>(
-              out_ptr,
-              residual_ptr,
-              (const sycl_t*)input_ptr,
-              (const sycl_t*)weight_ptr,
-              scales_ptr,
-              epsilon,
-              hidden_size,
-              group_size,
-              static_cast<int>(num_tokens),
-              scale_stride_token,
-              scale_stride_group,
-              input_stride,
-              scale_ue8m0,
-              row_smem));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<1>(num_tokens * block_size, block_size),
+        rms_norm_per_block_quant_kernel<
+            sycl_t,
+            out_t,
+            decltype(res_tag)::value,
+            CPT,
+            scale_t>(
+            out_ptr,
+            residual_ptr,
+            (const sycl_t*)input_ptr,
+            (const sycl_t*)weight_ptr,
+            scales_ptr,
+            epsilon,
+            hidden_size,
+            group_size,
+            static_cast<int>(num_tokens),
+            scale_stride_token,
+            scale_stride_group,
+            input_stride,
+            scale_ue8m0));
   };
   auto with_scales = [&](auto cpt_tag, auto* scales_ptr) {
     if (residual_ptr != nullptr) {
@@ -1582,24 +1588,20 @@ void call_rms_norm_mxfp4_quant_kernel(
     if constexpr (has_residual) {
       residual_ptr = (sycl_t*)residual->data_ptr<scalar_t>();
     }
-    queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<sycl_t, 1> row_smem(
-          sycl::range<1>(hidden_size), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<1>(num_tokens * block_size, block_size),
-          rms_norm_mxfp4_quant_kernel<sycl_t, has_residual>(
-              out_ptr,
-              residual_ptr,
-              (const sycl_t*)input_ptr,
-              (const sycl_t*)weight_ptr,
-              scales_ptr,
-              epsilon,
-              hidden_size,
-              group_size,
-              scale_stride_token,
-              scale_stride_group,
-              row_smem));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<1>(num_tokens * block_size, block_size),
+        rms_norm_mxfp4_quant_kernel<sycl_t, has_residual>(
+            out_ptr,
+            residual_ptr,
+            (const sycl_t*)input_ptr,
+            (const sycl_t*)weight_ptr,
+            scales_ptr,
+            epsilon,
+            hidden_size,
+            group_size,
+            scale_stride_token,
+            scale_stride_group));
   };
 
   if (residual.has_value()) {

@@ -28,24 +28,24 @@ static inline float sigmoid_typed(T x) {
 // the output in the softmax kernel when we extend this module to support
 // expert-choice routing.
 template <int TPB, typename InputdType>
-class MoeSoftmax {
+class MoeSoftmax : public vllm::xpu::SyclKernelScratchConvention {
  public:
   MoeSoftmax(
-      sycl::local_accessor<float, 1>& slm,
       const InputdType* input,
       const bool* finished,
       float* output,
       const int num_cols)
-      : slm(slm),
-        input(input),
-        finished(finished),
-        output(output),
-        num_cols(num_cols) {}
+      : input(input), finished(finished), output(output), num_cols(num_cols) {}
 
-  void operator()
-      [[sycl::reqd_sub_group_size(WARP_SIZE)]] (sycl::nd_item<1> item) const {
-    void* slm_ptr = static_cast<void*>(
-        slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+  size_t sycl_ker_scratch_bytes() const { return 2 * sizeof(float); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(WARP_SIZE)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    void* slm_ptr = static_cast<void*>(vllm::xpu::scratch_ptr<float>());
 
     float* normalizing_factor = reinterpret_cast<float*>(slm_ptr);
     float* float_max = normalizing_factor + 1;
@@ -99,7 +99,6 @@ class MoeSoftmax {
   }
 
  private:
-  sycl::local_accessor<float, 1> slm;
   const InputdType* input;
   const bool* finished;
   float* output;
@@ -292,6 +291,17 @@ class MoeTopK {
 
 struct EmptyTopkScratch {};
 
+// Only the FAST_PATH specialization stages candidates through SLM, so only it
+// opts into the work-group scratch launch convention. The size lives here
+// too, so that the non-fast-path kernel neither asks for scratch nor claims to
+// need any.
+template <bool FAST_PATH, size_t Bytes>
+struct TopkScratchBase : vllm::xpu::SyclKernelScratchConvention {
+  size_t sycl_ker_scratch_bytes() const { return Bytes; }
+};
+template <size_t Bytes>
+struct TopkScratchBase<false, Bytes> {};
+
 template <
     int VPT,
     int NUM_EXPERTS,
@@ -302,15 +312,12 @@ template <
     typename IndType,
     ScoringFunc ScoringFuncParam,
     bool FAST_PATH>
-class TopKGating {
-  using Scratch = std::conditional_t<
-      FAST_PATH,
-      sycl::local_accessor<uint64_t, 1>,
-      EmptyTopkScratch>;
-
+class TopKGating : public TopkScratchBase<
+                       FAST_PATH,
+                       static_cast<size_t>(WARPS_PER_CTA) * WARP_SIZE_PARAM *
+                           sizeof(uint64_t)> {
  public:
   TopKGating(
-      Scratch candidate_scratch,
       const InputdType* input,
       const bool* finished,
       float* output,
@@ -324,8 +331,7 @@ class TopKGating {
       const float* bias,
       const double routed_scaling_factor,
       const bool* is_padding)
-      : candidate_scratch(candidate_scratch),
-        input(input),
+      : input(input),
         finished(finished),
         output(output),
         num_rows(num_rows),
@@ -339,8 +345,12 @@ class TopKGating {
         routed_scaling_factor(routed_scaling_factor),
         is_padding(is_padding) {}
 
-  void operator() [[sycl::reqd_sub_group_size(WARP_SIZE_PARAM)]] (
-      sycl::nd_item<2> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(WARP_SIZE_PARAM)};
+  }
+
+  void operator()(sycl::nd_item<2> item) const {
     auto sg = item.get_sub_group();
     auto local_id_x = item.get_local_id(1);
     auto local_id_y = item.get_local_id(0);
@@ -679,6 +689,7 @@ class TopKGating {
       int row,
       bool row_is_active,
       bool is_pad_row) const {
+    uint64_t* candidate_scratch = vllm::xpu::scratch_ptr<uint64_t>();
     float maximum = values[0];
 #pragma unroll
     for (int position = 1; position < VPT; ++position) {
@@ -821,7 +832,6 @@ class TopKGating {
     source_rows[offset] = rank * num_rows + row;
   }
 
-  Scratch candidate_scratch;
   const InputdType* input;
   const bool* finished;
   float* output;
@@ -894,42 +904,32 @@ void topk_gating_launcher_helper(
   sycl::range<2> grid(1, num_blocks);
   sycl::range<2> block(WARPS_PER_TB, WARP_SIZE_PARAM);
   auto submit = [&]<bool FAST_PATH>() {
-    queue.submit([&](sycl::handler& cgh) {
-      auto candidate_scratch = [&]() {
-        if constexpr (FAST_PATH) {
-          return sycl::local_accessor<uint64_t, 1>(
-              sycl::range<1>(WARPS_PER_TB * WARP_SIZE_PARAM), cgh);
-        } else {
-          return EmptyTopkScratch{};
-        }
-      }();
-      cgh.parallel_for(
-          sycl::nd_range<2>(grid * block, block),
-          TopKGating<
-              VPT,
-              EXPERTS,
-              WARPS_PER_TB,
-              BYTES_PER_LDG,
-              WARP_SIZE_PARAM,
-              InputdType,
-              IndType,
-              ScoringFuncParam,
-              FAST_PATH>(
-              candidate_scratch,
-              input,
-              finished,
-              output,
-              num_rows,
-              indices,
-              source_row,
-              k,
-              start_expert,
-              end_expert,
-              renormalize,
-              bias,
-              routed_scaling_factor,
-              is_padding));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<2>(grid * block, block),
+        TopKGating<
+            VPT,
+            EXPERTS,
+            WARPS_PER_TB,
+            BYTES_PER_LDG,
+            WARP_SIZE_PARAM,
+            InputdType,
+            IndType,
+            ScoringFuncParam,
+            FAST_PATH>(
+            input,
+            finished,
+            output,
+            num_rows,
+            indices,
+            source_row,
+            k,
+            start_expert,
+            end_expert,
+            renormalize,
+            bias,
+            routed_scaling_factor,
+            is_padding));
   };
   // The fast path covers logits [40, 512] and [32768, 512] with top-10.
   if constexpr (
@@ -1074,13 +1074,11 @@ void topk_gating_kernel_launcher(
       sycl::range<1> grid1(num_tokens);
       sycl::range<1> block1(TPB);
       if constexpr (ScoringFuncParam == ScoringFunc::SOFTMAX) {
-        queue.submit([&](sycl::handler& cgh) {
-          sycl::local_accessor<float, 1> slm(sycl::range<1>(2), cgh);
-          cgh.parallel_for(
-              sycl::nd_range<1>(grid1 * block1, block1),
-              MoeSoftmax<TPB, InputdType>(
-                  slm, gating_output, nullptr, scoring_workspace, num_experts));
-        });
+        vllm::xpu::sycl_kernel_submit(
+            queue,
+            sycl::nd_range<1>(grid1 * block1, block1),
+            MoeSoftmax<TPB, InputdType>(
+                gating_output, nullptr, scoring_workspace, num_experts));
       } else {
         vllm::xpu::sycl_kernel_submit(
             queue,

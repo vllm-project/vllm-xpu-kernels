@@ -839,7 +839,8 @@ class indexer_k_quant_and_cache_kernel {
 // Kernel to gather K data and its FP8 block-scales back from the paged KV-cache
 // into flat contiguous destination tensors, used during attention prefill.
 template <int BLOCK_Y_SIZE>
-class cp_gather_indexer_k_quant_cache_kernel {
+class cp_gather_indexer_k_quant_cache_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   cp_gather_indexer_k_quant_cache_kernel(
       const char* __restrict__ kv_cache,
@@ -847,7 +848,6 @@ class cp_gather_indexer_k_quant_cache_kernel {
       char* __restrict__ dst_scale,
       const int32_t* __restrict__ block_table,
       const int32_t* __restrict__ cu_seq_lens,
-      sycl::local_accessor<int, 1> batch_idx_acc,
       const int batch_size,
       const int64_t token_stride,
       const int64_t head_dim,
@@ -861,7 +861,6 @@ class cp_gather_indexer_k_quant_cache_kernel {
         dst_scale_(dst_scale),
         block_table_(block_table),
         cu_seq_lens_(cu_seq_lens),
-        batch_idx_acc_(batch_idx_acc),
         batch_size_(batch_size),
         token_stride_(token_stride),
         head_dim_(head_dim),
@@ -871,7 +870,11 @@ class cp_gather_indexer_k_quant_cache_kernel {
         num_tokens_(num_tokens),
         quant_block_size_(quant_block_size) {}
 
+  size_t sycl_ker_scratch_bytes() const { return BLOCK_Y_SIZE * sizeof(int); }
+
   void operator()(sycl::nd_item<2> item) const {
+    int* batch_idx_acc_ = vllm::xpu::scratch_ptr<int>();
+
     // VEC_SIZE = sizeof(sycl::float4) / sizeof(char) = 16
     // This matches CUDA's float4 vectorised load/store of fp8 bytes.
     constexpr int VEC_SIZE = 16;
@@ -965,7 +968,6 @@ class cp_gather_indexer_k_quant_cache_kernel {
   char* dst_scale_;
   const int32_t* block_table_;
   const int32_t* cu_seq_lens_;
-  sycl::local_accessor<int, 1> batch_idx_acc_;
   int batch_size_;
   int64_t token_stride_;
   int64_t head_dim_;
@@ -2645,33 +2647,29 @@ void indexer_k_quant_and_cache(
 
   // Dispatch macro: submit a single SYCL kernel with the given BLOCK_Y_SIZE.
   // The local work-group is (BLOCK_Y_SIZE, 8)
-  #define CALL_CP_GATHER_INDEXER_K_QUANT_CACHE(BLOCK_Y_SIZE)              \
-    do {                                                                  \
-      sycl::range<2> global(                                              \
-          ((num_tokens + (BLOCK_Y_SIZE) - 1) / (BLOCK_Y_SIZE)),           \
-          ((head_dim + 8 * vec_size - 1) / (8 * vec_size)));              \
-      sycl::range<2> local((BLOCK_Y_SIZE), 8);                            \
-      queue.submit([&](sycl::handler& cgh) {                              \
-        sycl::local_accessor<int, 1> batch_idx(                           \
-            sycl::range<1>((BLOCK_Y_SIZE)), cgh);                         \
-        cgh.parallel_for(                                                 \
-            sycl::nd_range<2>(global * local, local),                     \
-            vllm::cp_gather_indexer_k_quant_cache_kernel<(BLOCK_Y_SIZE)>( \
-                reinterpret_cast<const char*>(kv_cache.data_ptr()),       \
-                reinterpret_cast<char*>(dst_k.data_ptr()),                \
-                reinterpret_cast<char*>(dst_scale.data_ptr()),            \
-                block_table.data_ptr<int32_t>(),                          \
-                cu_seq_lens.data_ptr<int32_t>(),                          \
-                batch_idx,                                                \
-                batch_size,                                               \
-                dst_k.stride(0),                                          \
-                head_dim,                                                 \
-                kv_cache.stride(0),                                       \
-                kv_cache.size(1),                                         \
-                static_cast<int>(block_table.size(1)),                    \
-                num_tokens,                                               \
-                quant_block_size));                                       \
-      });                                                                 \
+  #define CALL_CP_GATHER_INDEXER_K_QUANT_CACHE(BLOCK_Y_SIZE)            \
+    do {                                                                \
+      sycl::range<2> global(                                            \
+          ((num_tokens + (BLOCK_Y_SIZE) - 1) / (BLOCK_Y_SIZE)),         \
+          ((head_dim + 8 * vec_size - 1) / (8 * vec_size)));            \
+      sycl::range<2> local((BLOCK_Y_SIZE), 8);                          \
+      vllm::xpu::sycl_kernel_submit(                                    \
+          queue,                                                        \
+          sycl::nd_range<2>(global * local, local),                     \
+          vllm::cp_gather_indexer_k_quant_cache_kernel<(BLOCK_Y_SIZE)>( \
+              reinterpret_cast<const char*>(kv_cache.data_ptr()),       \
+              reinterpret_cast<char*>(dst_k.data_ptr()),                \
+              reinterpret_cast<char*>(dst_scale.data_ptr()),            \
+              block_table.data_ptr<int32_t>(),                          \
+              cu_seq_lens.data_ptr<int32_t>(),                          \
+              batch_size,                                               \
+              dst_k.stride(0),                                          \
+              head_dim,                                                 \
+              kv_cache.stride(0),                                       \
+              kv_cache.size(1),                                         \
+              static_cast<int>(block_table.size(1)),                    \
+              num_tokens,                                               \
+              quant_block_size));                                       \
     } while (0)
 
 void cp_gather_indexer_k_quant_cache(

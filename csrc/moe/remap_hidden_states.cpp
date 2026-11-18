@@ -64,7 +64,7 @@ inline void expert_prefix_scan(
   sycl::group_barrier(item.get_group());
 }
 
-class RowsPerExpertCount {
+class RowsPerExpertCount : public vllm::xpu::SyclKernelScratchConvention {
  public:
   RowsPerExpertCount(
       int* expert_map,
@@ -74,8 +74,7 @@ class RowsPerExpertCount {
       int* unpermuted_row_to_permuted_row,
       const int num_rows,
       const int TopK,
-      const int local_experts_num,
-      sycl::local_accessor<int32_t, 1> local_counts)
+      const int local_experts_num)
       : expert_map(expert_map),
         rows_per_expert(rows_per_expert),
         topk_ids(topk_ids),
@@ -83,8 +82,11 @@ class RowsPerExpertCount {
         unpermuted_row_to_permuted_row(unpermuted_row_to_permuted_row),
         num_rows(num_rows),
         TopK(TopK),
-        local_experts_num(local_experts_num),
-        local_counts(local_counts) {}
+        local_experts_num(local_experts_num) {}
+
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(local_experts_num) * sizeof(int32_t);
+  }
 
   static constexpr int GroupWorkItem = 256;
   static constexpr int WARP_SIZE = 32;
@@ -97,11 +99,17 @@ class RowsPerExpertCount {
     return sycl::nd_range<1>(local * group, local);
   }
 
-  void operator()
-      [[sycl::reqd_sub_group_size(WARP_SIZE)]] (sycl::nd_item<1> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(WARP_SIZE)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     auto global_id = item.get_global_linear_id();
     auto local_id = item.get_local_id(0);
     auto local_range = item.get_local_range(0);
+
+    int32_t* local_counts = vllm::xpu::scratch_ptr<int32_t>();
 
     // ===== Phase 1: init SLM =====
     for (int i = local_id; i < local_experts_num; i += local_range) {
@@ -173,22 +181,23 @@ class RowsPerExpertCount {
   const int num_rows;
   const int TopK;
   const int local_experts_num;
-  sycl::local_accessor<int32_t, 1> local_counts;
 };
 
-class ExpertCumsum {
+class ExpertCumsum : public vllm::xpu::SyclKernelScratchConvention {
  public:
   ExpertCumsum(
-      sycl::local_accessor<int32_t, 1>& slm,
       int* rows_per_expert,
       int* expert_cumsum,
       const int local_experts_num,
       int* expert_scale_desc)
-      : slm(slm),
-        rows_per_expert(rows_per_expert),
+      : rows_per_expert(rows_per_expert),
         expert_cumsum(expert_cumsum),
         local_experts_num(local_experts_num),
         expert_scale_desc(expert_scale_desc) {}
+
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(2 * (local_experts_num + 1)) * sizeof(int32_t);
+  }
 
   static constexpr int GroupWorkItem = 256;
   static constexpr int WARP_SIZE = 16;
@@ -204,13 +213,16 @@ class ExpertCumsum {
     return sycl::nd_range<1>(local * group, local);
   }
 
-  void operator()
-      [[sycl::reqd_sub_group_size(WARP_SIZE)]] (sycl::nd_item<1> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(WARP_SIZE)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     auto local_id = item.get_local_id(0);
     auto local_range = item.get_local_range(0);
 
-    int32_t* expert_cumsum_ptr = static_cast<int32_t*>(
-        slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+    int32_t* expert_cumsum_ptr = vllm::xpu::scratch_ptr<int32_t>();
 
     // Second SLM region: exclusive prefix sum of round_up_4(rows_per_expert),
     // i.e. the per-expert base row of the padded MN-major scale surface. Only
@@ -239,7 +251,6 @@ class ExpertCumsum {
   }
 
  private:
-  sycl::local_accessor<int32_t, 1> slm;
   int* rows_per_expert;
   int* expert_cumsum;
   const int local_experts_num;
@@ -469,10 +480,9 @@ class RemapHiddenStates {
 // experts, top-10: 6.6 us against 1.9 + 5.6 us at 10 pairs; about even at
 // 480 pairs).
 template <typename TA, typename TS, int TopK, bool LocalCount = false>
-class RemapHiddenStatesFused {
+class RemapHiddenStatesFused : public vllm::xpu::SyclKernelScratchConvention {
  public:
   RemapHiddenStatesFused(
-      sycl::local_accessor<int32_t, 1>& slm,
       TA* hidden_states,
       TS* hidden_states_scales,
       TA* remapped_hidden_states,
@@ -488,8 +498,7 @@ class RemapHiddenStatesFused {
       const int total_experts_num,
       const int local_experts_num,
       int* expert_scale_desc)
-      : slm(slm),
-        hidden_states(hidden_states),
+      : hidden_states(hidden_states),
         hidden_states_scales(hidden_states_scales),
         remapped_hidden_states(remapped_hidden_states),
         remapped_hidden_states_scales(remapped_hidden_states_scales),
@@ -528,14 +537,22 @@ class RemapHiddenStatesFused {
            (LocalCount ? num_rows * TopK + TopK : 0);
   }
 
-  void operator()
-      [[sycl::reqd_sub_group_size(WARP_SIZE)]] (sycl::nd_item<1> item) const {
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(slm_size(num_rows, local_experts_num)) *
+           sizeof(int32_t);
+  }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(WARP_SIZE)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     auto local_id = item.get_local_id(0);
     auto local_range = item.get_local_range(0);
     auto group_id = item.get_group(0);
 
-    int32_t* expert_cumsum_ptr = static_cast<int32_t*>(
-        slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+    int32_t* expert_cumsum_ptr = vllm::xpu::scratch_ptr<int32_t>();
 
     // Second SLM region: exclusive prefix sum of round_up_4(rows_per_expert),
     // i.e. the per-expert base row of the padded MN-major scale surface. Only
@@ -817,7 +834,6 @@ class RemapHiddenStatesFused {
   }
 
  private:
-  sycl::local_accessor<int32_t, 1> slm;
   TA* hidden_states;
   TS* hidden_states_scales;
   TA* remapped_hidden_states;
@@ -1034,94 +1050,76 @@ void RemapHiddenStatesLauncher(
 
   using LocalCountKernel = RemapHiddenStatesFused<TA, TS, TopK, true>;
   if (!use_split && num_rows * TopK <= LocalCountKernel::LocalCountMaxPairs) {
-    queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<int32_t, 1> slm(
-          sycl::range<1>(
-              LocalCountKernel::slm_size(num_rows, local_experts_num)),
-          cgh);
-      cgh.parallel_for(
-          LocalCountKernel::get_nd_range(num_rows, hidden_size),
-          LocalCountKernel{
-              slm,
-              hidden_states,
-              hidden_states_scales,
-              remapped_hidden_states,
-              remapped_hidden_states_scales,
-              expert_map,
-              unpermuted_row_to_permuted_row,
-              rows_per_expert,
-              topk_ids,
-              is_topk_ids_int32,
-              num_rows,
-              hidden_size,
-              block_k,
-              total_experts_num,
-              local_experts_num,
-              expert_scale_desc});
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        LocalCountKernel::get_nd_range(num_rows, hidden_size),
+        LocalCountKernel{
+            hidden_states,
+            hidden_states_scales,
+            remapped_hidden_states,
+            remapped_hidden_states_scales,
+            expert_map,
+            unpermuted_row_to_permuted_row,
+            rows_per_expert,
+            topk_ids,
+            is_topk_ids_int32,
+            num_rows,
+            hidden_size,
+            block_k,
+            total_experts_num,
+            local_experts_num,
+            expert_scale_desc});
     return;
   }
 
   queue.memset(rows_per_expert, 0, local_experts_num * sizeof(int));
-  queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<int32_t, 1> local_counts(
-        sycl::range<1>(local_experts_num), cgh);
-    cgh.parallel_for(
-        RowsPerExpertCount::get_nd_range(num_rows, TopK),
-        RowsPerExpertCount{
-            expert_map,
-            rows_per_expert,
-            topk_ids,
-            is_topk_ids_int32,
-            unpermuted_row_to_permuted_row,
-            num_rows,
-            TopK,
-            local_experts_num,
-            local_counts});
-  });
+  vllm::xpu::sycl_kernel_submit(
+      queue,
+      RowsPerExpertCount::get_nd_range(num_rows, TopK),
+      RowsPerExpertCount{
+          expert_map,
+          rows_per_expert,
+          topk_ids,
+          is_topk_ids_int32,
+          unpermuted_row_to_permuted_row,
+          num_rows,
+          TopK,
+          local_experts_num});
 
   if (!use_split) {
     // Fused 2-kernel path: compute the cumsum in SLM and scatter scales inline,
     // avoiding the split path's prefix, mapping, and scale-remap launches.
-    queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<int32_t, 1> slm(
-          sycl::range<1>(2 * (local_experts_num + 1)), cgh);
-      cgh.parallel_for(
-          RemapHiddenStatesFused<TA, TS, TopK>::get_nd_range(
-              num_rows, hidden_size),
-          RemapHiddenStatesFused<TA, TS, TopK>{
-              slm,
-              hidden_states,
-              hidden_states_scales,
-              remapped_hidden_states,
-              remapped_hidden_states_scales,
-              expert_map,
-              unpermuted_row_to_permuted_row,
-              rows_per_expert,
-              topk_ids,
-              is_topk_ids_int32,
-              num_rows,
-              hidden_size,
-              block_k,
-              total_experts_num,
-              local_experts_num,
-              expert_scale_desc});
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        RemapHiddenStatesFused<TA, TS, TopK>::get_nd_range(
+            num_rows, hidden_size),
+        RemapHiddenStatesFused<TA, TS, TopK>{
+            hidden_states,
+            hidden_states_scales,
+            remapped_hidden_states,
+            remapped_hidden_states_scales,
+            expert_map,
+            unpermuted_row_to_permuted_row,
+            rows_per_expert,
+            topk_ids,
+            is_topk_ids_int32,
+            num_rows,
+            hidden_size,
+            block_k,
+            total_experts_num,
+            local_experts_num,
+            expert_scale_desc});
     return;
   }
 
-  queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<int32_t, 1> slm(
-        sycl::range<1>(2 * (local_experts_num + 1)), cgh);
-    cgh.parallel_for(
-        ExpertCumsum::get_nd_range(local_experts_num),
-        ExpertCumsum{
-            slm,
-            rows_per_expert,
-            expert_cumsum,
-            local_experts_num,
-            expert_scale_desc});
-  });
+  vllm::xpu::sycl_kernel_submit(
+      queue,
+      ExpertCumsum::get_nd_range(local_experts_num),
+      ExpertCumsum{
+          rows_per_expert,
+          expert_cumsum,
+          local_experts_num,
+          expert_scale_desc});
 
   vllm::xpu::sycl_kernel_submit(
       queue,

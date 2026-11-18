@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "radix_select.hpp"
+#include "sycl_launch.h"
 
 namespace TopkToppSamplerImpl {
 namespace radix_pivot {
@@ -16,19 +17,45 @@ using vllm::radix_select::order_key;
 
 constexpr int kCapacity = 4096;
 
+// Work-group scratch used by find_pivot. A kernel reports Slm::bytes() from
+// sycl_ker_scratch_bytes() and builds the view with Slm::from_scratch() inside
+// operator(); both go through layout(), so they cannot disagree.
 struct Slm {
-  sycl::local_accessor<int, 1> hist;
-  sycl::local_accessor<uint32_t, 1> keys;
-  sycl::local_accessor<int, 1> misc;
-  sycl::local_accessor<uint32_t, 1> small;
+  int* hist;
+  uint32_t* keys;
+  int* misc;
+  uint32_t* small;
 
-  void init(sycl::handler& cgh) {
-    hist = sycl::local_accessor<int, 1>(
-        sycl::range<1>(vllm::radix_select::kBins), cgh);
-    keys = sycl::local_accessor<uint32_t, 1>(sycl::range<1>(kCapacity), cgh);
-    misc = sycl::local_accessor<int, 1>(sycl::range<1>(8), cgh);
-    small = sycl::local_accessor<uint32_t, 1>(
-        sycl::range<1>(vllm::radix_select::kSmall), cgh);
+  struct Layout {
+    size_t hist_off;
+    size_t keys_off;
+    size_t misc_off;
+    size_t small_off;
+    size_t total;
+  };
+
+  static constexpr Layout layout() {
+    vllm::xpu::ScratchPlan plan;
+    Layout l{};
+    l.hist_off = plan.add<int>(vllm::radix_select::kBins);
+    l.keys_off = plan.add<uint32_t>(kCapacity);
+    l.misc_off = plan.add<int>(8);
+    l.small_off = plan.add<uint32_t>(vllm::radix_select::kSmall);
+    l.total = plan.bytes();
+    return l;
+  }
+
+  static constexpr size_t bytes() { return layout().total; }
+
+  // Only callable from inside a kernel launched with
+  // vllm::xpu::SyclKernelScratchConvention.
+  static Slm from_scratch() {
+    constexpr Layout l = layout();
+    return Slm{
+        vllm::xpu::scratch_ptr<int>(l.hist_off),
+        vllm::xpu::scratch_ptr<uint32_t>(l.keys_off),
+        vllm::xpu::scratch_ptr<int>(l.misc_off),
+        vllm::xpu::scratch_ptr<uint32_t>(l.small_off)};
   }
 };
 

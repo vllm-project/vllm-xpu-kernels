@@ -81,10 +81,11 @@ inline void run_forward(
 // Paged decode kernel. kPaged: page-table transform vs raw indices.
 // ===========================================================================
 template <int kLevel, bool kPaged>
-struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
+struct PagedKernel : vllm::xpu::SyclKernelScratchConvention {
   static_assert(kLevel != 2, "paged long rows use level 3 (decode streaming)");
-  sycl::local_accessor<char, 1> smem_;
-  sycl::local_accessor<int32_t, 1> stage_;
+  using Smem =
+      std::conditional_t<kLevel == 3, TopKStreamingDecode::SmemT, AllSmem>;
+  static_assert(sizeof(Smem) == smem_bytes<kLevel>());
   const float* scores_;
   const int32_t* seq_lens_;
   const int32_t* page_table_;
@@ -94,15 +95,27 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
   uint32_t topk_;
   uint32_t page_bits_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(
-        sycl::range<1>(smem_bytes<kLevel>()), cgh);
-    stage_ = sycl::local_accessor<int32_t, 1>(
-        sycl::range<1>(kPaged ? TopKConfig::kMaxTopK : 1), cgh);
+  // The level's Smem at offset 0, the int32 stage right after it.
+  struct ScratchLayout {
+    size_t stage_off;
+    size_t total;
+  };
+  static constexpr ScratchLayout scratch_layout() {
+    vllm::xpu::ScratchPlan plan;
+    plan.add<Smem>(1);
+    const size_t stage_off =
+        plan.add<int32_t>(kPaged ? TopKConfig::kMaxTopK : 1);
+    return {stage_off, plan.bytes()};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  size_t sycl_ker_scratch_bytes() const { return scratch_layout().total; }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     const uint32_t bx = item.get_group(0);
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t topk = topk_;
@@ -128,7 +141,9 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
 
     TopKProblem problem{
         scores_ + static_cast<int64_t>(bx) * score_stride_, out, topk, seq_len};
-    int32_t* stage = kPaged ? &stage_[0] : out;
+    int32_t* stage =
+        kPaged ? vllm::xpu::scratch_ptr<int32_t>(scratch_layout().stage_off)
+               : out;
     if constexpr (kPaged) problem.out = stage;
     // Decode streaming: row bx starts both passes (bx % 16) / 16 into the
     // row. Rows are 512 KB apart at 128K; reading the same offsets in
@@ -136,7 +151,7 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
     // cold: 45.6 -> 35.6 us).
     if constexpr (kLevel == 3) problem.rot = (bx % 16) * (seq_len / 4 / 16);
 
-    run_forward<kLevel>(item, problem, &smem_[0]);
+    run_forward<kLevel>(item, problem, vllm::xpu::scratch_ptr<char>());
 
     if constexpr (kPaged) {
       sycl::group_barrier(item.get_group());
@@ -156,8 +171,7 @@ struct PagedKernel : vllm::xpu::SyclKernelConfigConvention {
 //  scalar from row_start, so columns before the window are never read.)
 // ===========================================================================
 template <int kLevel>
-struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;
+struct RaggedKernel : vllm::xpu::SyclKernelScratchConvention {
   float* scores_;
   const int32_t* seq_lens_;
   const int32_t* row_starts_;  // may be null
@@ -166,12 +180,14 @@ struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
   int64_t score_stride_;
   uint32_t topk_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(sycl::range<1>(sizeof(AllSmem)), cgh);
+  size_t sycl_ker_scratch_bytes() const { return sizeof(AllSmem); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  void operator()(sycl::nd_item<1> item) const {
     const uint32_t bx = item.get_group(0);
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t topk = topk_;
@@ -189,7 +205,7 @@ struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
     }
 
     TopKProblem problem{in, out, topk, seq_len, offset, 0};
-    run_forward<kLevel>(item, problem, &smem_[0]);
+    run_forward<kLevel>(item, problem, vllm::xpu::scratch_ptr<char>());
   }
 };
 
@@ -200,8 +216,7 @@ struct RaggedKernel : vllm::xpu::SyclKernelConfigConvention {
 // address) is appended to a fail list ws[1 + i] (count in ws[0]) and redone
 // exactly by RaggedFallbackKernel. Output contract identical to RaggedKernel.
 // ===========================================================================
-struct RaggedCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;
+struct RaggedCaptureKernel : vllm::xpu::SyclKernelScratchConvention {
   const float* scores_;
   const int32_t* seq_lens_;
   const int32_t* row_starts_;  // may be null
@@ -211,13 +226,14 @@ struct RaggedCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
   int64_t score_stride_;
   uint32_t topk_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(
-        sycl::range<1>(sizeof(cap::CaptureSmem)), cgh);
+  size_t sycl_ker_scratch_bytes() const { return sizeof(cap::CaptureSmem); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  void operator()(sycl::nd_item<1> item) const {
     const uint32_t bx = item.get_group(0);
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t topk = topk_;
@@ -237,7 +253,8 @@ struct RaggedCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
     bool done = false;
     if (seq_len >= static_cast<uint32_t>(cap::kCapMinRow) &&
         seq_len <= static_cast<uint32_t>(cap::kMaxRow)) {
-      auto& f = *reinterpret_cast<cap::CaptureSmem*>(&smem_[0]);
+      auto& f =
+          *reinterpret_cast<cap::CaptureSmem*>(vllm::xpu::scratch_ptr<char>());
       done = cap::captureRow(
           item,
           f,
@@ -258,8 +275,7 @@ struct RaggedCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
 // path. Fixed grid; each work-group walks the list with a grid stride, so an
 // empty list costs one read a group. Every listed row has seq_len > topk.
 template <int kLevel>
-struct RaggedFallbackKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;
+struct RaggedFallbackKernel : vllm::xpu::SyclKernelScratchConvention {
   float* scores_;
   const int32_t* seq_lens_;
   const int32_t* row_starts_;  // may be null
@@ -270,12 +286,14 @@ struct RaggedFallbackKernel : vllm::xpu::SyclKernelConfigConvention {
   int64_t score_stride_;
   uint32_t topk_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(sycl::range<1>(sizeof(AllSmem)), cgh);
+  size_t sycl_ker_scratch_bytes() const { return sizeof(AllSmem); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  void operator()(sycl::nd_item<1> item) const {
     const int32_t n = fail_count_[0];
     const int32_t grid = static_cast<int32_t>(item.get_group_range(0));
     for (int32_t i = static_cast<int32_t>(item.get_group(0)); i < n;
@@ -287,7 +305,7 @@ struct RaggedFallbackKernel : vllm::xpu::SyclKernelConfigConvention {
           scores_ + static_cast<int64_t>(bx) * score_stride_ + row_start;
       int32_t* out = out_ + static_cast<int64_t>(bx) * topk_;
       TopKProblem problem{in, out, topk_, seq_len, out_offsets_[bx], 0};
-      run_forward<kLevel>(item, problem, &smem_[0]);
+      run_forward<kLevel>(item, problem, vllm::xpu::scratch_ptr<char>());
       sycl::group_barrier(item.get_group());  // SLM reused by the next row
     }
   }
@@ -315,17 +333,17 @@ struct RaggedLongArgs {
   }
 };
 
-struct RaggedLongPlanKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;
+struct RaggedLongPlanKernel : vllm::xpu::SyclKernelScratchConvention {
   RaggedLongArgs a_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(
-        sycl::range<1>(sizeof(cap::LongPlanSmem)), cgh);
+  size_t sycl_ker_scratch_bytes() const { return sizeof(cap::LongPlanSmem); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  void operator()(sycl::nd_item<1> item) const {
     const uint32_t bx = item.get_group(0);
     const uint32_t tx = item.get_local_linear_id();
     const int length = a_.seq_lens[bx];
@@ -340,7 +358,8 @@ struct RaggedLongPlanKernel : vllm::xpu::SyclKernelConfigConvention {
       }
       return;
     }
-    auto& s = *reinterpret_cast<cap::LongPlanSmem*>(&smem_[0]);
+    auto& s =
+        *reinterpret_cast<cap::LongPlanSmem*>(vllm::xpu::scratch_ptr<char>());
     cap::longPlan(
         item,
         s,
@@ -352,18 +371,18 @@ struct RaggedLongPlanKernel : vllm::xpu::SyclKernelConfigConvention {
   }
 };
 
-struct RaggedLongCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;
+struct RaggedLongCaptureKernel : vllm::xpu::SyclKernelScratchConvention {
   RaggedLongArgs a_;
   int nseg_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(
-        sycl::range<1>(sizeof(cap::LongCaptureSmem)), cgh);
+  size_t sycl_ker_scratch_bytes() const { return sizeof(cap::LongCaptureSmem); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  void operator()(sycl::nd_item<1> item) const {
     const int g = item.get_group(0);
     const uint32_t bx = static_cast<uint32_t>(g / nseg_);
     const int segStart = (g % nseg_) * cap::kLongSeg;
@@ -371,7 +390,8 @@ struct RaggedLongCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
     const int cutKey = a_.ws.cutKey[bx];
     if (length <= static_cast<int>(a_.topk) || cutKey < 0 || segStart >= length)
       return;
-    auto& s = *reinterpret_cast<cap::LongCaptureSmem*>(&smem_[0]);
+    auto& s = *reinterpret_cast<cap::LongCaptureSmem*>(
+        vllm::xpu::scratch_ptr<char>());
     cap::longCapture(
         item,
         s,
@@ -384,17 +404,17 @@ struct RaggedLongCaptureKernel : vllm::xpu::SyclKernelConfigConvention {
   }
 };
 
-struct RaggedLongSelectKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;
+struct RaggedLongSelectKernel : vllm::xpu::SyclKernelScratchConvention {
   RaggedLongArgs a_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(
-        sycl::range<1>(sizeof(cap::LongSelectSmem)), cgh);
+  size_t sycl_ker_scratch_bytes() const { return sizeof(cap::LongSelectSmem); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  void operator()(sycl::nd_item<1> item) const {
     const uint32_t bx = item.get_group(0);
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t topk = a_.topk;
@@ -406,7 +426,8 @@ struct RaggedLongSelectKernel : vllm::xpu::SyclKernelConfigConvention {
         out[t] = t < length ? static_cast<int32_t>(t) + offset : -1;
       return;
     }
-    auto& s = *reinterpret_cast<cap::LongSelectSmem*>(&smem_[0]);
+    auto& s =
+        *reinterpret_cast<cap::LongSelectSmem*>(vllm::xpu::scratch_ptr<char>());
     const bool done = cap::longSelect(
         item,
         s,
@@ -429,9 +450,7 @@ struct RaggedLongSelectKernel : vllm::xpu::SyclKernelConfigConvention {
 // register-resident pipeline by widening bf16 -> fp32 on load.
 // ===========================================================================
 template <int kLevel>
-struct SparseKernel : vllm::xpu::SyclKernelConfigConvention {
-  sycl::local_accessor<char, 1> smem_;
-  sycl::local_accessor<int32_t, 1> stage_;
+struct SparseKernel : vllm::xpu::SyclKernelScratchConvention {
   const sycl::ext::oneapi::bfloat16* logits_;
   const int32_t* valid_lens_;
   const int32_t* blocks_;
@@ -441,14 +460,26 @@ struct SparseKernel : vllm::xpu::SyclKernelConfigConvention {
   uint32_t topk_;
   uint32_t block_bits_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ = sycl::local_accessor<char, 1>(sycl::range<1>(sizeof(AllSmem)), cgh);
-    stage_ = sycl::local_accessor<int32_t, 1>(
-        sycl::range<1>(TopKConfig::kMaxTopK), cgh);
+  // AllSmem at offset 0, the int32 stage right after it.
+  struct ScratchLayout {
+    size_t stage_off;
+    size_t total;
+  };
+  static constexpr ScratchLayout scratch_layout() {
+    vllm::xpu::ScratchPlan plan;
+    plan.add<AllSmem>(1);
+    const size_t stage_off = plan.add<int32_t>(TopKConfig::kMaxTopK);
+    return {stage_off, plan.bytes()};
   }
 
-  [[sycl::reqd_sub_group_size(32)]] void
-  operator()(sycl::nd_item<1> item) const {
+  size_t sycl_ker_scratch_bytes() const { return scratch_layout().total; }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     const uint32_t bx = item.get_group(0);
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t topk = topk_;
@@ -467,15 +498,16 @@ struct SparseKernel : vllm::xpu::SyclKernelConfigConvention {
       return;
     }
 
-    int32_t* stage = &stage_[0];
+    int32_t* stage =
+        vllm::xpu::scratch_ptr<int32_t>(scratch_layout().stage_off);
     TopKProblem problem{nullptr, stage, topk, n};
     const sycl::ext::oneapi::bfloat16* in =
         logits_ + static_cast<int64_t>(bx) * logit_stride_;
 
     if constexpr (kLevel == 0)
-      Register2::forward_in(item, problem, in, &smem_[0]);
+      Register2::forward_in(item, problem, in, vllm::xpu::scratch_ptr<char>());
     else
-      Register4::forward_in(item, problem, in, &smem_[0]);
+      Register4::forward_in(item, problem, in, vllm::xpu::scratch_ptr<char>());
 
     sycl::group_barrier(item.get_group());
     for (uint32_t t = tx; t < topk; t += TopKConfig::kBlockSize) {
@@ -492,9 +524,8 @@ struct SparseKernel : vllm::xpu::SyclKernelConfigConvention {
 // Requires 16 B aligned rows; otherwise (or DSA_TOPK_SPARSE_LEGACY=1) the
 // fp32 register path SparseKernel is used.
 // ===========================================================================
-struct SparseBF16Kernel : vllm::xpu::SyclKernelConfigConvention {
+struct SparseBF16Kernel : vllm::xpu::SyclKernelScratchConvention {
   using C = bf16s::Config;
-  sycl::local_accessor<uint32_t, 1> smem_;
   const uint16_t* logits_;
   const int32_t* valid_lens_;
   const int32_t* blocks_;
@@ -504,13 +535,16 @@ struct SparseBF16Kernel : vllm::xpu::SyclKernelConfigConvention {
   uint32_t topk_;
   uint32_t block_bits_;
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    smem_ =
-        sycl::local_accessor<uint32_t, 1>(sycl::range<1>(C::kSmemWords), cgh);
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(C::kSmemWords) * sizeof(uint32_t);
   }
 
-  [[sycl::reqd_sub_group_size(bf16s::Config::kSG)]] void
-  operator()(sycl::nd_item<1> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(C::kSG)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     const uint32_t bx = item.get_group(0);
     const uint32_t tx = item.get_local_linear_id();
     const uint32_t topk = topk_;
@@ -529,7 +563,7 @@ struct SparseBF16Kernel : vllm::xpu::SyclKernelConfigConvention {
       return;
     }
 
-    uint32_t* smem = &smem_[0];
+    uint32_t* smem = vllm::xpu::scratch_ptr<uint32_t>();
     const uint16_t* row = logits_ + static_cast<int64_t>(bx) * logit_stride_;
     const uint32_t num_staged =
         bf16s::select_row<C::kSG>(item, row, n, topk, smem);

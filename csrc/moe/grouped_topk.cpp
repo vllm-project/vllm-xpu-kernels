@@ -539,10 +539,11 @@ template <typename T, typename BiasT, ScoringFunc SF>
 //   [internal+align .. end]             : s_group_scores[n_group] (float)
 // -------------------------------------------------------------------------
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF>
-class grouped_topk_fused_kernel_impl {
+class grouped_topk_fused_kernel_impl
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   grouped_topk_fused_kernel_impl(
-      sycl::local_accessor<char, 1>& slm,
+      size_t slm_bytes,
       T* scores,
       float* topk_values,
       IdxT* topk_indices,
@@ -554,7 +555,7 @@ class grouped_topk_fused_kernel_impl {
       int64_t const topk,
       bool renormalize,
       double routed_scaling_factor)
-      : slm(slm),
+      : slm_bytes(slm_bytes),
         scores(scores),
         topk_values(topk_values),
         topk_indices(topk_indices),
@@ -567,8 +568,12 @@ class grouped_topk_fused_kernel_impl {
         renormalize(renormalize),
         routed_scaling_factor(routed_scaling_factor) {}
 
-  void operator()
-      [[sycl::reqd_sub_group_size(WARP_SIZE)]] (sycl::nd_item<1> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(WARP_SIZE)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     int32_t const token_id = static_cast<int32_t>(item.get_group(0));
     if (token_id >= static_cast<int32_t>(num_tokens)) {
       return;
@@ -596,8 +601,7 @@ class grouped_topk_fused_kernel_impl {
     auto sg = item.get_sub_group();
 
     // --- Shared memory layout ---
-    char* smem_buf =
-        slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+    char* smem_buf = vllm::xpu::scratch_ptr<char>();
 
     // WarpSelect internal staging occupies the first `internal_bytes`.
     // Group scores, expert candidates and the WarpSelect comparisons are all
@@ -752,8 +756,11 @@ class grouped_topk_fused_kernel_impl {
     }
   }
 
+ public:
+  size_t sycl_ker_scratch_bytes() const { return slm_bytes; }
+
  private:
-  sycl::local_accessor<char, 1> slm;
+  size_t slm_bytes;
   T* scores;
   float* topk_values;
   IdxT* topk_indices;
@@ -806,24 +813,22 @@ void launchGroupedTopkWarpSelect(
   sycl::range<1> grid(static_cast<size_t>(num_tokens));
   sycl::range<1> block(static_cast<size_t>(block_size));
 
-  queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<char, 1> slm(sycl::range<1>(smem_bytes), cgh);
-    cgh.parallel_for(
-        sycl::nd_range<1>(grid * block, block),
-        grouped_topk_fused_kernel_impl<T, BiasT, IdxT, SF>(
-            slm,
-            scores,
-            topk_values,
-            topk_indices,
-            bias,
-            num_tokens,
-            num_experts,
-            n_group,
-            topk_group,
-            topk,
-            renormalize,
-            routed_scaling_factor));
-  });
+  vllm::xpu::sycl_kernel_submit(
+      queue,
+      sycl::nd_range<1>(grid * block, block),
+      grouped_topk_fused_kernel_impl<T, BiasT, IdxT, SF>(
+          smem_bytes,
+          scores,
+          topk_values,
+          topk_indices,
+          bias,
+          num_tokens,
+          num_experts,
+          n_group,
+          topk_group,
+          topk,
+          renormalize,
+          routed_scaling_factor));
 }
 
 // =========================================================================
