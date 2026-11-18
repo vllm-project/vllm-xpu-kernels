@@ -48,7 +48,7 @@ static constexpr int kPersistentTopKSubgroupSize = 32;
 //      tie at the threshold.
 // ===========================================================================
 template <int kThreads>
-struct PersistentTopKKernel {
+struct PersistentTopKKernel : vllm::xpu::SyclKernelScratchConvention {
   static constexpr int kRadix = 256;
   // Padded width per histogram buffer (two ping-pong buffers for the scan).
   static constexpr int kHistW = kRadix + 128;
@@ -60,7 +60,7 @@ struct PersistentTopKKernel {
   // and forcing extra work (slow). 16384 ints * 2 buffers = 128 KB SLM.
   static constexpr int kMaxBuffered = 16384;
 
-  sycl::local_accessor<int, 1> slm_;
+  size_t slm_ints_;  // SLM footprint in ints, sized by the launcher
   const float* logits_;
   const int32_t* seqLens_;
   int32_t* outIndices_;
@@ -194,8 +194,7 @@ struct PersistentTopKKernel {
     auto grp = item.get_group();
     const int tid = item.get_local_id(0);
 
-    int* smem =
-        slm_.template get_multi_ptr<sycl::access::decorated::no>().get();
+    int* smem = vllm::xpu::scratch_ptr<int>();
     // histo occupies [0, kDecodeBins); the two refine buffers reuse [0] and
     // [kHistW] (kHistW = 384 > kRadix+1, so refine[1] does not clobber the
     // scalars). Scalars and candidate buffers sit above the histogram.
@@ -412,8 +411,7 @@ struct PersistentTopKKernel {
     const int tid = item.get_local_id(0);
     const int lane = tid % kPersistentTopKSubgroupSize;
 
-    int* smem =
-        slm_.template get_multi_ptr<sycl::access::decorated::no>().get();
+    int* smem = vllm::xpu::scratch_ptr<int>();
     // 0..4 scalars, then histogram. Tie buffer overlays the histogram region:
     // each Tie takes two ints (index, score bits). kFilteredBins (4096) ints of
     // histogram hold up to 2048 ties, which bounds topK here.
@@ -540,8 +538,7 @@ struct PersistentTopKKernel {
     auto grp = item.get_group();
     const int tid = item.get_local_id(0);
 
-    int* smem =
-        slm_.template get_multi_ptr<sycl::access::decorated::no>().get();
+    int* smem = vllm::xpu::scratch_ptr<int>();
     // Dedicated scratch for the tie resolver, placed well past the tie buffer
     // (which lives in [8, 8 + kFilteredBins)). Layout:
     //   h0[0..256) h1[0..256) : two ping-pong suffix-sum buffers
@@ -630,14 +627,19 @@ struct PersistentTopKKernel {
     }
   }
 
-  void operator() [[sycl::reqd_sub_group_size(kPersistentTopKSubgroupSize)]] (
-      const sycl::nd_item<3>& item) const {
+  size_t sycl_ker_scratch_bytes() const { return slm_ints_ * sizeof(int); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(kPersistentTopKSubgroupSize)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item) const {
     const int tid = item.get_local_id(0);
     const int rowIdx = item.get_group(0);
     auto grp = item.get_group();
 
-    int* smem =
-        slm_.template get_multi_ptr<sycl::access::decorated::no>().get();
+    int* smem = vllm::xpu::scratch_ptr<int>();
     // SLM layout:
     //   h[0], h[1]  : two ping-pong histogram buffers (kHistW ints each)
     //   sc[0..4]    : outCount, thrBin, bufCnt0, bufCnt1, finalK
@@ -886,7 +888,7 @@ struct PersistentTopKKernel {
 // alone via a single-work-group 256-bin radix, matching NV's per-row dispatch.
 // ===========================================================================
 template <int kThreads>
-struct PersistentTopKCoopKernel {
+struct PersistentTopKCoopKernel : vllm::xpu::SyclKernelScratchConvention {
   static constexpr int kRadix = 256;
   static constexpr int kSub = 32;
   // Rows at or below this width are handled by the group leader alone (short
@@ -900,8 +902,8 @@ struct PersistentTopKCoopKernel {
   //   [2 .. 2+3*256) three 256-bin histograms (ping-pong by round%3)
   static constexpr int kStateInts = 2 + 3 * kRadix;
 
-  sycl::local_accessor<int, 1> slm_;  // ordered chunk + hist + suffix + scalars
-  int* state_;                        // numGroups * kStateInts
+  size_t slm_ints_;  // ordered chunk + hist + suffix + scalars, in ints
+  int* state_;       // numGroups * kStateInts
   const float* logits_;
   const int32_t* seqLens_;
   int32_t* outIndices_;
@@ -973,8 +975,14 @@ struct PersistentTopKCoopKernel {
     r.store(v);
   }
 
-  [[sycl::reqd_sub_group_size(kSub)]] void
-  operator()(sycl::nd_item<1> item) const {
+  size_t sycl_ker_scratch_bytes() const { return slm_ints_ * sizeof(int); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(kSub)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     const int tid = item.get_local_id(0);
     const int wg = item.get_group(0);
     auto grp = item.get_group();
@@ -987,7 +995,7 @@ struct PersistentTopKCoopKernel {
     int* g_hist = gstate + 2;  // [3][256]
 
     // SLM layout: ordered chunk [chunkSize] | hist[256] | suffix[256] | sc[8]
-    int* slm = &slm_[0];
+    int* slm = vllm::xpu::scratch_ptr<int>();
     uint32_t* sh_ord = reinterpret_cast<uint32_t*>(slm);
     uint32_t* sh_hist = reinterpret_cast<uint32_t*>(slm + chunkSize_);
     uint32_t* sh_suf = sh_hist + kRadix;
@@ -1391,25 +1399,24 @@ void persistent_topk(
 
     sycl::range<1> grid(static_cast<size_t>(totalWgs) * kCoopThreads);
     sycl::range<1> block(kCoopThreads);
-    queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<int, 1> slm(sycl::range<1>(coop_slm_ints), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<1>(grid, block),
-          Coop{
-              slm,
-              workspace.data_ptr<int>(),
-              logits.data_ptr<float>(),
-              lengths.data_ptr<int>(),
-              output.data_ptr<int>(),
-              stride0,
-              stride1,
-              topK,
-              maxSeqLen,
-              static_cast<int>(numRows),
-              numGroups,
-              ctasPerGroup,
-              chunkSize});
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<1>(grid, block),
+        Coop{
+            {},
+            coop_slm_ints,
+            workspace.data_ptr<int>(),
+            logits.data_ptr<float>(),
+            lengths.data_ptr<int>(),
+            output.data_ptr<int>(),
+            stride0,
+            stride1,
+            topK,
+            maxSeqLen,
+            static_cast<int>(numRows),
+            numGroups,
+            ctasPerGroup,
+            chunkSize});
     return;
   }
 
@@ -1430,19 +1437,18 @@ void persistent_topk(
 
   sycl::range<3> grid(numRows, 1, 1);
   sycl::range<3> block(kNumThreadsPerBlock, 1, 1);
-  queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<int, 1> slm(sycl::range<1>(slm_ints), cgh);
-    cgh.parallel_for(
-        sycl::nd_range<3>(grid * block, block),
-        vllm::PersistentTopKKernel<kNumThreadsPerBlock>{
-            slm,
-            logits.data_ptr<float>(),
-            lengths.data_ptr<int>(),
-            output.data_ptr<int>(),
-            stride0,
-            stride1,
-            topK,
-            maxSeqLen});
-  });
+  vllm::xpu::sycl_kernel_submit(
+      queue,
+      sycl::nd_range<3>(grid * block, block),
+      vllm::PersistentTopKKernel<kNumThreadsPerBlock>{
+          {},
+          slm_ints,
+          logits.data_ptr<float>(),
+          lengths.data_ptr<int>(),
+          output.data_ptr<int>(),
+          stride0,
+          stride1,
+          topK,
+          maxSeqLen});
   return;
 }

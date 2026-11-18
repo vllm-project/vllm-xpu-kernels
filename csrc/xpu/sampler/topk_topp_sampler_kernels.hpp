@@ -280,9 +280,11 @@ struct random_sampler_only_kernel {
 };
 
 template <LogprobsMode logprobs_mode>
-struct top_k_only_kernel : public vllm::xpu::SyclKernelConfigConvention {
+struct top_k_only_kernel : public vllm::xpu::SyclKernelScratchConvention {
  public:
-  void sycl_ker_config_convention(sycl::handler& cgh) { slm.init(cgh); }
+  size_t sycl_ker_scratch_bytes() const {
+    return use_radix ? radix_pivot::Slm::bytes() : 0;
+  }
 
   static constexpr int sub_group_size = 16;
   static constexpr int group_size = 512;
@@ -329,8 +331,12 @@ struct top_k_only_kernel : public vllm::xpu::SyclKernelConfigConvention {
     return sycl::nd_range<1>(global * local, local);
   }
 
-  [[sycl::reqd_sub_group_size(sub_group_size)]] void
-  operator()(sycl::nd_item<1> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(sub_group_size)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     const int batch_id = item.get_group(0);
     const int local_id = item.get_local_linear_id();
     const int local_range = item.get_local_range(0);
@@ -463,7 +469,7 @@ struct top_k_only_kernel : public vllm::xpu::SyclKernelConfigConvention {
         (sycl::isfinite(low) && sycl::isfinite(high))) {
       found = radix_pivot::find_pivot(
           item,
-          slm,
+          radix_pivot::Slm::from_scratch(),
           logits_ptr,
           handle_size,
           top_k_value,
@@ -770,7 +776,6 @@ struct top_k_only_kernel : public vllm::xpu::SyclKernelConfigConvention {
   // Radix pivot only on CRI; elsewhere it is slower than bisection for
   // large batches (BMG: up to ~28% at 2048 x 131072).
   const bool use_radix;
-  radix_pivot::Slm slm;
 };
 
 template <LogprobsMode logprobs_mode>
@@ -1140,9 +1145,11 @@ struct top_p_only_kernel {
 };
 
 template <LogprobsMode logprobs_mode>
-struct top_k_top_p_kernel : public vllm::xpu::SyclKernelConfigConvention {
+struct top_k_top_p_kernel : public vllm::xpu::SyclKernelScratchConvention {
  public:
-  void sycl_ker_config_convention(sycl::handler& cgh) { slm.init(cgh); }
+  size_t sycl_ker_scratch_bytes() const {
+    return use_radix ? radix_pivot::Slm::bytes() : 0;
+  }
 
   static constexpr int sub_group_size = 16;
   static constexpr int group_size = 512;
@@ -1191,8 +1198,12 @@ struct top_k_top_p_kernel : public vllm::xpu::SyclKernelConfigConvention {
     return sycl::nd_range<1>(global * local, local);
   }
 
-  [[sycl::reqd_sub_group_size(sub_group_size)]] void
-  operator()(sycl::nd_item<1> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(sub_group_size)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
     const int batch_id = item.get_group(0);
     const int local_id = item.get_local_linear_id();
     const int local_range = item.get_local_range(0);
@@ -1326,7 +1337,7 @@ struct top_k_top_p_kernel : public vllm::xpu::SyclKernelConfigConvention {
         (sycl::isfinite(low_k) && sycl::isfinite(high_k))) {
       found = radix_pivot::find_pivot(
           item,
-          slm,
+          radix_pivot::Slm::from_scratch(),
           logits_ptr,
           handle_size,
           top_k_value,
@@ -1726,7 +1737,6 @@ struct top_k_top_p_kernel : public vllm::xpu::SyclKernelConfigConvention {
   // Radix pivot only on CRI; elsewhere it is slower than bisection for
   // large batches (BMG: up to ~28% at 2048 x 131072).
   const bool use_radix;
-  radix_pivot::Slm slm;
 };
 
 template <LogprobsMode logprobs_mode>

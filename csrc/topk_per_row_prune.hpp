@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "radix_select.hpp"
+#include "sycl_launch.h"
 
 namespace vllm {
 namespace topk_prune {
@@ -20,20 +21,40 @@ constexpr int kSgSize = 16;
 constexpr int kCapacity = 4096;
 
 template <int T>
-struct TopKPerRowPruneKernel {
+struct TopKPerRowPruneKernel : vllm::xpu::SyclKernelScratchConvention {
   static_assert(T >= 1 && kThreads * T <= kCapacity);
 
-  sycl::local_accessor<int, 1> hist;
-  sycl::local_accessor<uint32_t, 1> cand_key;
-  sycl::local_accessor<int, 1> cand_idx;
-  sycl::local_accessor<int, 1> misc;
-  sycl::local_accessor<uint32_t, 1> small;
   const float* logits;
   const int* seq_lens;
   int* indices;
   int64_t stride0;
   int top_k;
   int next_n;
+
+  // hist[kBins], cand_key[kCapacity], cand_idx[kCapacity], misc[8],
+  // small[kSmall], in one work-group scratch block.
+  struct ScratchLayout {
+    size_t hist_off;
+    size_t cand_key_off;
+    size_t cand_idx_off;
+    size_t misc_off;
+    size_t small_off;
+    size_t total;
+  };
+
+  static constexpr ScratchLayout scratch_layout() {
+    vllm::xpu::ScratchPlan plan;
+    ScratchLayout l{};
+    l.hist_off = plan.add<int>(radix_select::kBins);
+    l.cand_key_off = plan.add<uint32_t>(kCapacity);
+    l.cand_idx_off = plan.add<int>(kCapacity);
+    l.misc_off = plan.add<int>(8);
+    l.small_off = plan.add<uint32_t>(radix_select::kSmall);
+    l.total = plan.bytes();
+    return l;
+  }
+
+  size_t sycl_ker_scratch_bytes() const { return scratch_layout().total; }
 
   // f(key, index) over this work-item's elements.
   template <typename F>
@@ -54,12 +75,27 @@ struct TopKPerRowPruneKernel {
 
   template <bool kLower, typename ForKeys>
   uint32_t select(sycl::nd_item<1> item, int need, ForKeys&& for_keys) const {
+    constexpr ScratchLayout l = scratch_layout();
     return radix_select::select<kLower, kThreads>(
-        item, hist, misc, small, need, for_keys);
+        item,
+        vllm::xpu::scratch_ptr<int>(l.hist_off),
+        vllm::xpu::scratch_ptr<int>(l.misc_off),
+        vllm::xpu::scratch_ptr<uint32_t>(l.small_off),
+        need,
+        for_keys);
   }
 
-  [[sycl::reqd_sub_group_size(kSgSize)]] void
-  operator()(sycl::nd_item<1> item) const {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(kSgSize)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    constexpr ScratchLayout l = scratch_layout();
+    uint32_t* cand_key = vllm::xpu::scratch_ptr<uint32_t>(l.cand_key_off);
+    int* cand_idx = vllm::xpu::scratch_ptr<int>(l.cand_idx_off);
+    int* misc = vllm::xpu::scratch_ptr<int>(l.misc_off);
+
     auto group = item.get_group();
     const int row_id = static_cast<int>(item.get_group(0));
     const int lid = static_cast<int>(item.get_local_linear_id());
@@ -164,27 +200,11 @@ inline void launch_decode(
     int next_n) {
   auto submit = [&](auto t_c) {
     constexpr int T = decltype(t_c)::value;
-    q.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<int, 1> hist(radix_select::kBins, cgh);
-      sycl::local_accessor<uint32_t, 1> cand_key(kCapacity, cgh);
-      sycl::local_accessor<int, 1> cand_idx(kCapacity, cgh);
-      sycl::local_accessor<int, 1> misc(8, cgh);
-      sycl::local_accessor<uint32_t, 1> small(radix_select::kSmall, cgh);
-      cgh.parallel_for(
-          sycl::nd_range<1>(num_rows * kThreads, kThreads),
-          TopKPerRowPruneKernel<T>{
-              hist,
-              cand_key,
-              cand_idx,
-              misc,
-              small,
-              logits,
-              seq_lens,
-              indices,
-              stride0,
-              top_k,
-              next_n});
-    });
+    vllm::xpu::sycl_kernel_submit(
+        q,
+        sycl::nd_range<1>(num_rows * kThreads, kThreads),
+        TopKPerRowPruneKernel<T>{
+            {}, logits, seq_lens, indices, stride0, top_k, next_n});
   };
   if (top_k == 512) {
     submit(std::integral_constant<int, 2>{});
