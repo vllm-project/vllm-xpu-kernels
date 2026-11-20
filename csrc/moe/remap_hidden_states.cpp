@@ -276,10 +276,15 @@ class FinalizeRowMapping {
         ids_int32 ? static_cast<const int32_t*>(topk_ids)[route]
                   : static_cast<const int64_t*>(topk_ids)[route];
     const int expert = to_local_expert_id(global_expert, expert_map);
-    const int offset = expert < 0
-                           ? -1
-                           : row_mapping[route] +
-                                 (expert == 0 ? 0 : expert_cumsum[expert - 1]);
+    int offset = -1;
+    if (expert >= 0) {
+      const int base = expert == 0 ? 0 : expert_cumsum[expert - 1];
+      const int count = expert_cumsum[expert] - base;
+      // Rotate ranks by expert: equal counts would align copies on DRAM banks.
+      int rank = row_mapping[route] + expert % count;
+      if (rank >= count) rank -= count;
+      offset = base + rank;
+    }
     row_mapping[route] = offset;
     if (inverse_mapping && offset >= 0) inverse_mapping[offset] = route / topk;
   }
@@ -596,6 +601,22 @@ class RemapHiddenStatesFused : public vllm::xpu::SyclKernelScratchConvention {
 #pragma unroll
     for (int i = 0; i < TopK; ++i) {
       local_expert_id[i] = to_local_expert_id(global_expert_id[i], expert_map);
+    }
+
+    // A row with no local expert (expert parallelism) skips the scan and copy.
+    bool any_local = false;
+#pragma unroll
+    for (int i = 0; i < TopK; ++i) {
+      any_local |= local_expert_id[i] != -1;
+    }
+    if (!any_local && group_id != 0) {
+      if (local_id == 0) {
+#pragma unroll
+        for (int i = 0; i < TopK; ++i) {
+          unpermuted_row_to_permuted_row[row * TopK + i] = -1;
+        }
+      }
+      return;
     }
 
     using load_type = sycl::vec<TA, ElemsPerItem>;
