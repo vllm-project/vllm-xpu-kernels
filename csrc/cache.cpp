@@ -579,6 +579,7 @@ class gather_cache_kernel {
 // 64 raw BF16 RoPE values, for 448 + 64 * 2 = 576 data bytes + 8 scale bytes
 // = 584 bytes per token.
 struct DeepseekV4KCacheLayout {
+  static constexpr bool kInterleaved = false;
   static constexpr int kFp8Dim = 448;
   static constexpr int kQuantBlockSize = 64;
   static constexpr int kTokenDataBytes = 576;
@@ -587,8 +588,10 @@ struct DeepseekV4KCacheLayout {
 
 // DeepseekV4.1 K-cache token layout: all 512 dims (RoPE included) stored as
 // FP8 e4m3 quantized in blocks of 32 (16 UE8M0 scale bytes), no BF16 tail,
-// for 512 data bytes + 16 scale bytes = 528 bytes per token.
+// for 512 data bytes + 16 scale bytes = 528 bytes per token. Each token's
+// scales immediately follow its own data, unlike V4's separate scale region.
 struct DeepseekV41KCacheLayout {
+  static constexpr bool kInterleaved = true;
   static constexpr int kFp8Dim = 512;
   static constexpr int kQuantBlockSize = 32;
   static constexpr int kTokenDataBytes = 512;
@@ -604,6 +607,8 @@ class dequantize_and_gather_k_cache_kernel_impl {
   static constexpr int kQuantBlockSize = Layout::kQuantBlockSize;
   static constexpr int kTokenDataBytes = Layout::kTokenDataBytes;
   static constexpr int kTokenScaleBytes = Layout::kTokenScaleBytes;
+  static constexpr int kTokenStrideBytes =
+      kTokenDataBytes + (Layout::kInterleaved ? kTokenScaleBytes : 0);
   // Trailing raw BF16 values and the resulting dequantized head dim.
   static constexpr int kTailDim =
       (kTokenDataBytes - kFp8Dim) / sizeof(at::BFloat16);
@@ -668,11 +673,17 @@ class dequantize_and_gather_k_cache_kernel_impl {
     const uint8_t* cache_block_ptr =
         k_cache_ + physical_block_idx * cache_block_stride_;
     const uint8_t* token_data_ptr =
-        cache_block_ptr + static_cast<int64_t>(pos_in_block) * kTokenDataBytes;
-    const uint8_t* token_scale_ptr =
         cache_block_ptr +
-        static_cast<int64_t>(cache_block_size_) * kTokenDataBytes +
-        static_cast<int64_t>(pos_in_block) * kTokenScaleBytes;
+        static_cast<int64_t>(pos_in_block) * kTokenStrideBytes;
+    const uint8_t* token_scale_ptr;
+    if constexpr (Layout::kInterleaved) {
+      token_scale_ptr = token_data_ptr + kTokenDataBytes;
+    } else {
+      token_scale_ptr =
+          cache_block_ptr +
+          static_cast<int64_t>(cache_block_size_) * kTokenDataBytes +
+          static_cast<int64_t>(pos_in_block) * kTokenScaleBytes;
+    }
 
     at::BFloat16* out_row_ptr =
         out_ + static_cast<int64_t>(batch_idx) * out_stride0_ +

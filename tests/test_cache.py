@@ -602,20 +602,25 @@ def _reference_dequantize_and_gather_k_cache(
             pos_in_block = pos % block_size
             physical_block_idx = int(block_table_cpu[batch_idx, block_in_seq])
 
-            row_base = physical_block_idx * k_cache.size(1)
-            token_base = row_base + pos_in_block * token_data_bytes
-            scale_base = (row_base + token_region_bytes +
-                          pos_in_block * scale_dim)
-
-            token_bytes = k_cache_cpu.view(-1)[token_base:token_base +
-                                               token_data_bytes]
+            if bf16_dim == 0:
+                token_record = k_cache_cpu[physical_block_idx].view(
+                    block_size, -1)[pos_in_block]
+                token_bytes = token_record[:token_data_bytes]
+                scale_bytes = token_record[token_data_bytes:]
+            else:
+                row_base = physical_block_idx * k_cache.size(1)
+                token_base = row_base + pos_in_block * token_data_bytes
+                scale_base = (row_base + token_region_bytes +
+                              pos_in_block * scale_dim)
+                token_bytes = k_cache_cpu.view(-1)[token_base:token_base +
+                                                   token_data_bytes]
+                scale_bytes = k_cache_cpu.view(-1)[scale_base:scale_base +
+                                                   scale_dim]
             fp8_vals = token_bytes[:fp8_dim].view(torch.float8_e4m3fn).to(
                 torch.float32)
             tail_vals = token_bytes[fp8_dim:].view(torch.uint16).view(
                 torch.bfloat16)
 
-            scale_bytes = k_cache_cpu.view(-1)[scale_base:scale_base +
-                                               scale_dim]
             scale_exponents = (
                 scale_bytes[:num_quant_blocks].to(torch.int32) - 127)
             scales = torch.pow(2.0, scale_exponents.to(torch.float32))
@@ -663,6 +668,9 @@ def _make_k_cache(num_blocks: int, block_size: int, fp8_bytes: torch.Tensor,
                               dim=-1)
     token_storage = torch.cat([fp8_bytes, tail_bits.view(torch.uint8)],
                               dim=-1)
+    if tail_bits.size(-1) == 0:
+        return torch.cat([token_storage, scale_storage], dim=-1).reshape(
+            num_blocks, -1)
     token_data_bytes = token_storage.size(-1)
     k_cache = torch.empty(
         (num_blocks, block_size * (token_data_bytes + scale_dim)),
@@ -695,7 +703,6 @@ def test_dequantize_and_gather_k_cache(block_size, max_seq_len, batch_size,
     num_quant_blocks = fp8_dim // quant_block
     token_data_bytes = fp8_dim + bf16_dim * 2
     bytes_per_token = token_data_bytes + scale_dim
-    block_bytes = block_size * bytes_per_token
 
     max_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
     num_blocks = max(64, batch_size * max_blocks_per_seq * 2)
@@ -717,25 +724,8 @@ def test_dequantize_and_gather_k_cache(block_size, max_seq_len, batch_size,
                                     dtype=torch.int32,
                                     device=device)
     scale_bytes = (scale_exponents + 127).to(torch.uint8)
-    pad_scale = torch.zeros((num_blocks, block_size, scale_dim -
-                             num_quant_blocks),
-                            dtype=torch.uint8,
-                            device=device)
-    scale_storage = torch.cat([scale_bytes, pad_scale], dim=-1)
-
-    token_storage = torch.cat([
-        fp8_vals.view(torch.uint8),
-        tail_vals.view(torch.uint16).view(torch.uint8),
-    ],
-                              dim=-1)
-
-    k_cache = torch.empty((num_blocks, block_bytes),
-                          dtype=torch.uint8,
-                          device=device)
-    k_cache[:, :block_size * token_data_bytes] = token_storage.reshape(
-        num_blocks, block_size * token_data_bytes)
-    k_cache[:, block_size * token_data_bytes:] = scale_storage.reshape(
-        num_blocks, block_size * scale_dim)
+    k_cache = _make_k_cache(num_blocks, block_size, fp8_vals.view(torch.uint8),
+                            tail_vals, scale_bytes, scale_dim, device)
 
     seq_lens = torch.randint(1,
                              max_seq_len + 1, (batch_size, ),
