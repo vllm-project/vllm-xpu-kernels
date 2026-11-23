@@ -145,6 +145,15 @@ void silu_and_mul_mxfp4_quant(
     double eps,
     std::optional<double> swiglu_limit);
 
+void sigmoid_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor const& gate,
+    torch::Tensor& scales,
+    int64_t group_size,
+    bool is_scale_transposed,
+    bool scale_ue8m0);
+
 void mul_and_silu(torch::Tensor& out, torch::Tensor& input);
 
 void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
