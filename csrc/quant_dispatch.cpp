@@ -121,6 +121,15 @@ void silu_and_mul_per_token_group_quant_mxfp4(
     const c10::optional<torch::Tensor>& expert_scale_desc,
     std::optional<double> swiglu_limit);
 
+void sigmoid_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor const& gate,
+    torch::Tensor& scales,
+    int64_t group_size,
+    bool is_scale_transposed,
+    bool scale_ue8m0);
+
 void fused_gelu_mxfp8_quant(
     torch::Tensor& out,
     const torch::Tensor& input,
@@ -232,6 +241,15 @@ void silu_and_mul_per_token_group_quant_mxfp4(
     double eps,
     const c10::optional<torch::Tensor>& expert_scale_desc,
     std::optional<double> swiglu_limit);
+
+void sigmoid_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor const& gate,
+    torch::Tensor& scales,
+    int64_t group_size,
+    bool is_scale_transposed,
+    bool scale_ue8m0);
 
 void fused_gelu_mxfp8_quant(
     torch::Tensor& out,
@@ -514,6 +532,26 @@ void silu_and_mul_per_token_group_quant_mxfp4(
       eps,
       expert_scale_desc,
       swiglu_limit);
+}
+
+void sigmoid_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor const& gate,
+    torch::Tensor& scales,
+    int64_t group_size,
+    bool is_scale_transposed,
+    bool scale_ue8m0) {
+  VLLM_QUANT_ROUTE(
+      sigmoid_and_mul_per_block_quant,
+      input,
+      out,
+      input,
+      gate,
+      scales,
+      group_size,
+      is_scale_transposed,
+      scale_ue8m0);
 }
 
 void fused_gelu_mxfp8_quant(

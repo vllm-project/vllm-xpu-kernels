@@ -174,6 +174,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "int group_size, float eps=1e-10, float? swiglu_limit=None) -> ()");
   ops.impl("silu_and_mul_mxfp4_quant", torch::kXPU, &silu_and_mul_mxfp4_quant);
 
+  ops.def(
+      "sigmoid_and_mul_per_block_quant("
+      "Tensor! out, Tensor input, Tensor gate, Tensor! scales, "
+      "int group_size=32, bool is_scale_transposed=False, "
+      "bool scale_ue8m0=True) -> ()");
+  ops.impl(
+      "sigmoid_and_mul_per_block_quant",
+      torch::kXPU,
+      &sigmoid_and_mul_per_block_quant);
+
   ops.def("mul_and_silu(Tensor! out, Tensor input) -> ()");
   ops.impl("mul_and_silu", torch::kXPU, &mul_and_silu);
 
