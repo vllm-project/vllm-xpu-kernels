@@ -768,6 +768,8 @@ def flash_attn_varlen_func(
     num_decode_tokens: Optional[int] = None,
     num_sink_tokens: int = 0,
     uniform_q_len: Optional[bool] = None,
+    # Prod trellis _xpu_ops still forwards this name; alias to dynamic_causal.
+    per_seq_causal: Optional[torch.Tensor] = None,
 ):
     """
     FlashAttention interface for variable-length sequences, with optional
@@ -830,7 +832,13 @@ def flash_attn_varlen_func(
             device ``cu_seqlens_q`` without host sync either way, so ragged or
             graph-padded verify batches never depend on ``q.shape[0] //
             batch``.
+        per_seq_causal: Alias for ``dynamic_causal`` (prod _xpu_ops name).
     """
+    if per_seq_causal is not None:
+        if dynamic_causal is not None:
+            raise ValueError(
+                "dynamic_causal and per_seq_causal cannot both be set")
+        dynamic_causal = per_seq_causal
     if host_kv_lens is not None:
         if seqused_k is not None:
             raise ValueError("Provide only one of host_kv_lens and seqused_k")
