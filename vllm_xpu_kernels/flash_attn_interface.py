@@ -475,6 +475,8 @@ def flash_attn_varlen_func(
     dynamic_causal: Optional[torch.Tensor] = None,
     bidir_range: Optional[torch.Tensor] = None,
     bidir_clamp: bool = False,
+    # Prod trellis _xpu_ops still forwards this name; alias to dynamic_causal.
+    per_seq_causal: Optional[torch.Tensor] = None,
 ):
     """
     FlashAttention interface for variable-length sequences, with optional
@@ -506,7 +508,13 @@ def flash_attn_varlen_func(
             token i, or ``(-1, -1)``. Queries in a range attend to every
             key in that range.
         bidir_clamp: Keep ranges inside the sliding window.
+        per_seq_causal: Alias for ``dynamic_causal`` (prod _xpu_ops name).
     """
+    if per_seq_causal is not None:
+        if dynamic_causal is not None:
+            raise ValueError(
+                "dynamic_causal and per_seq_causal cannot both be set")
+        dynamic_causal = per_seq_causal
     if host_kv_lens is not None:
         if seqused_k is not None:
             raise ValueError("Provide only one of host_kv_lens and seqused_k")
