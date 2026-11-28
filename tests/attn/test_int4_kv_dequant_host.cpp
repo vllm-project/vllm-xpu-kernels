@@ -49,6 +49,16 @@ int main() {
   assert(std::fabs(out[0] - even) < 1e-5f);
   assert(std::fabs(out[1] - odd) < 1e-5f);
 
+  // R3 vector row helpers
+  std::vector<uint8_t> loaded(64, 0);
+  load_packed_u8_row(head.data(), loaded.data(), 64);
+  assert(loaded[0] == packed);
+  std::vector<float> row_out(128, 0.f);
+  dequant_row_to(loaded.data(), 64, sz, row_out.data());
+  assert(std::fabs(row_out[0] - even) < 1e-5f);
+  assert(std::fabs(row_out[1] - odd) < 1e-5f);
+  prefetch_packed_u8_row(loaded.data(), 64);
+
   std::cout << "test_int4_kv_dequant_host: OK\n";
   return 0;
 }
