@@ -72,4 +72,46 @@ inline void dequant_head(const uint8_t* packed, int packed_hs_len, float packed_
   }
 }
 
+/// Vector load ``n`` packed bytes (n multiple of 4) via uint32 words.
+/// Prefer 4-byte-aligned ``src`` (packed KV rows are contiguous u8).
+inline void load_packed_u8_row(uint8_t const* src, uint8_t* dst, int n) {
+  for (int i = 0; i < n; i += 4) {
+    uint32_t w;
+    std::memcpy(&w, src + i, sizeof(w));
+    std::memcpy(dst + i, &w, sizeof(w));
+  }
+}
+
+/// Dequant one packed row → ``2 * packed_hs_len`` ElementOut values (logical D).
+template <typename ElementOut>
+inline void dequant_row_to(uint8_t const* packed, int packed_hs_len, ScaleZp sz,
+                           ElementOut* out /* head_size */) {
+  for (int i = 0; i < packed_hs_len; ++i) {
+    float even, odd;
+    dequant_byte(packed[i], sz.scale, sz.zp, even, odd);
+    out[2 * i] = static_cast<ElementOut>(even);
+    out[2 * i + 1] = static_cast<ElementOut>(odd);
+  }
+}
+
+/// Soft-prefetch a packed u8 row (pull cachelines without Cute 2D D=logical).
+inline void prefetch_packed_u8_row(uint8_t const* row, int n) {
+  uint32_t sink = 0u;
+  for (int i = 0; i < n; i += 16) {
+    uint32_t w;
+    std::memcpy(&w, row + i, sizeof(w));
+    sink += w;
+  }
+  (void)sink;
+}
+
+/// Cooperative prefetch of ``n_rows`` packed rows starting at physical ``k0``.
+inline void prefetch_packed_u8_rows(uint8_t const* base, int row_stride, int k0,
+                                    int n_rows, int packed_hs_len, int thr_id,
+                                    int thr_count) {
+  for (int r = thr_id; r < n_rows; r += thr_count) {
+    prefetch_packed_u8_row(base + (k0 + r) * row_stride, packed_hs_len);
+  }
+}
+
 }  // namespace vllm::xpu::int4_kv

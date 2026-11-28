@@ -967,6 +967,40 @@ struct DecodeFwdMainloop<
     return vllm::xpu::int4_kv::unpack_scale_zp(packed);
   }
 
+  /// R3 Rank1: hoist one scale per KV row + vector packed-u8 load → ElementQ.
+  /// ``tCoord(i)`` yields (k_pos, d_pos) for K or (v_pos, k_pos) for V.
+  template <bool IsK, class FragOut, class FragCoord>
+  CUTLASS_DEVICE static void fill_int4_mma_fragment(
+      FragOut& tOut,
+      FragCoord const& tCoord,
+      uint8_t const* base,
+      int row_stride,
+      void const* scale_ptr,
+      int kv_head,
+      Arguments const& params) {
+    constexpr int kPackedHs = 64;  // hd=128 Cute int4 path only
+    alignas(16) uint8_t packed_row[kPackedHs];
+    alignas(16) ElementQ dequant_row[kPackedHs * 2];
+    int cached_k = -1;
+
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < tOut.size(); ++i) {
+      int const k_pos = IsK ? static_cast<int>(get<0>(tCoord(i)))
+                            : static_cast<int>(get<1>(tCoord(i)));
+      int const d_pos = IsK ? static_cast<int>(get<1>(tCoord(i)))
+                            : static_cast<int>(get<0>(tCoord(i)));
+      if (k_pos != cached_k) {
+        cached_k = k_pos;
+        auto const sz = load_int4_scale(scale_ptr, k_pos, kv_head, params);
+        uint8_t const* row = base + k_pos * row_stride;
+        vllm::xpu::int4_kv::load_packed_u8_row(row, packed_row, kPackedHs);
+        vllm::xpu::int4_kv::dequant_row_to(
+            packed_row, kPackedHs, sz, dequant_row);
+      }
+      tOut(i) = dequant_row[d_pos];
+    }
+  }
+
   template <bool has_large_surface, typename QVCoord>
   CUTLASS_DEVICE void operator()(
       TensorQ2D const& Q_2D,  // (q,d)
@@ -1269,7 +1303,50 @@ struct DecodeFwdMainloop<
       }
     }
 
-    if constexpr (!Int4KV) {
+    // Int4KV: Cute 2D prefetch uses logical D=128 on packed_hs=64 storage —
+    // fault risk. Prefetch packed-u8 rows instead (R3 Rank1).
+    auto* const k_u8_base =
+        reinterpret_cast<uint8_t const*>(raw_pointer_cast(K_2D.data()));
+    auto* const v_u8_base =
+        reinterpret_cast<uint8_t const*>(raw_pointer_cast(V_2D.data()));
+    int const k_row_stride = static_cast<int>(get<0>(K_2D.stride()));
+    int const v_row_stride = static_cast<int>(get<1>(V_2D.stride()));
+    constexpr int kInt4PackedHs = 64;
+    int const wg_thr = static_cast<int>(SGPerWG::value) * intel::sg_size;
+
+    auto prefetch_int4_k_tile = [&](int phys_tile) {
+      if constexpr (Int4KV) {
+        int const tile_k = get<1>(TileShapeQK{});
+        int const k0 =
+            static_cast<int>(get<0>(gK(0, 0, phys_tile, 0)));
+        vllm::xpu::int4_kv::prefetch_packed_u8_rows(
+            k_u8_base,
+            k_row_stride,
+            k0,
+            tile_k,
+            kInt4PackedHs,
+            thr_id,
+            wg_thr);
+      }
+    };
+    auto prefetch_int4_v_tile = [&](int phys_tile) {
+      if constexpr (Int4KV) {
+        int const tile_k = get<1>(TileShapeQK{});
+        int const k0 = static_cast<int>(get<1>(gV(0, 0, phys_tile)));
+        vllm::xpu::int4_kv::prefetch_packed_u8_rows(
+            v_u8_base,
+            v_row_stride,
+            k0,
+            tile_k,
+            kInt4PackedHs,
+            thr_id,
+            wg_thr);
+      }
+    };
+
+    if constexpr (Int4KV) {
+      prefetch_int4_k_tile(tile_idx);
+    } else {
       for (int D = 0; D < size<4>(pKgK); D++) {
         prefetch(prefetch_k, pKgK(_, _, _, tile_idx, D));
       }
@@ -1310,23 +1387,17 @@ struct DecodeFwdMainloop<
         reorder(tQrQ, tSrQ);
 
         if constexpr (Int4KV) {
-          // Dequant packed uint8 K (logical d via byte d/2) into ElementQ B.
+          // R3: one scale + vector packed-u8 row load per unique k_pos.
           auto tKcK = thr_mma_qk.partition_B(
               PagedKV ? gK(_, _, tile_idx, D) : gK(_, _, K, D));
-          CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < tSrK.size(); ++i) {
-            int const k_pos = static_cast<int>(get<0>(tKcK(i)));
-            int const d_pos = static_cast<int>(get<1>(tKcK(i)));
-            auto const sz =
-                load_int4_scale(params.scale_k, k_pos, kv_head, params);
-            uint8_t const packed_b =
-                static_cast<uint8_t>(K_2D(k_pos, d_pos >> 1));
-            float even, odd;
-            vllm::xpu::int4_kv::dequant_byte(
-                packed_b, sz.scale, sz.zp, even, odd);
-            float const val = (d_pos & 1) ? odd : even;
-            tSrK(i) = static_cast<ElementQ>(val);
-          }
+          fill_int4_mma_fragment</*IsK=*/true>(
+              tSrK,
+              tKcK,
+              k_u8_base,
+              k_row_stride,
+              params.scale_k,
+              kv_head,
+              params);
         } else {
           auto tKgK_cache =
               PagedKV ? tKgK(_, _, _, tile_idx, _) : tKgK(_, _, _, K, _);
@@ -1340,7 +1411,9 @@ struct DecodeFwdMainloop<
       }
 
       /* V prefetch for GEMM 2 */
-      if constexpr (!Int4KV) {
+      if constexpr (Int4KV) {
+        prefetch_int4_v_tile(tile_idx);
+      } else {
         prefetch(prefetch_v, pVgV(_, _, _, tile_idx));
       }
 
@@ -1409,20 +1482,14 @@ struct DecodeFwdMainloop<
           auto tVcV = thr_mma_pv.partition_B(
               PagedKV ? gV_split(_, _, VV, tile_idx)
                       : gV_split(_, _, VV, K));
-          CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < tArV.size(); ++i) {
-            int const v_pos = static_cast<int>(get<0>(tVcV(i)));
-            int const k_pos = static_cast<int>(get<1>(tVcV(i)));
-            auto const sz =
-                load_int4_scale(params.scale_v, k_pos, kv_head, params);
-            uint8_t const packed_b =
-                static_cast<uint8_t>(V_2D(v_pos >> 1, k_pos));
-            float even, odd;
-            vllm::xpu::int4_kv::dequant_byte(
-                packed_b, sz.scale, sz.zp, even, odd);
-            float const val = (v_pos & 1) ? odd : even;
-            tArV(i) = static_cast<ElementQ>(val);
-          }
+          fill_int4_mma_fragment</*IsK=*/false>(
+              tArV,
+              tVcV,
+              v_u8_base,
+              v_row_stride,
+              params.scale_v,
+              kv_head,
+              params);
         } else {
           auto tVgV_cache =
               PagedKV ? tVgV(_, _, _, _, tile_idx) : tVgV(_, _, _, _, K);
@@ -1460,7 +1527,9 @@ struct DecodeFwdMainloop<
       }
 
       /* K prefetch */
-      if constexpr (!Int4KV) {
+      if constexpr (Int4KV) {
+        prefetch_int4_k_tile(tile_idx);
+      } else {
         for (int D = 0; D < size<4>(pKgK); D++) {
           prefetch(prefetch_k, pKgK(_, _, _, tile_idx, D));
         }
