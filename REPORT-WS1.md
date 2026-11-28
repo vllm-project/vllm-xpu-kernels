@@ -12,6 +12,13 @@ Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
 - `num_kv_splits` forced to 1 for int4 (unchanged; design risk mitigation).
 - `FA_INT4.md` updated.
 
+## R3 Rank1 (2026-11-28) — vectorized tile Int4KV FE
+
+- Design: `DESIGN-fa-int4-r3.md` pick A (not M1).
+- FE: hoist `load_int4_scale` once per KV row; `load_packed_u8_row` + `dequant_row_to` into ElementQ; restore packed-u8 row prefetch (not logical-D Cute 2D).
+- Helpers: `csrc/xpu/attn/int4_kv_dequant.hpp`.
+- A/B env unchanged (`VLLM_XPU_FA_INT4_M1_SYCL=1`). Splits remain 1.
+
 ## Scope locks
 
 - hd=128, packed_hs=64, block_size % 64 == 0, decode-only, xe_2
