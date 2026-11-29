@@ -87,6 +87,24 @@ inline void load_packed_u8_row(uint8_t const* src, uint8_t* dst, int n) {
   }
 }
 
+/// R5 Phase A: load one aligned u32 word from a packed row (needed-words only).
+/// word_idx in [0, packed_hs/4). Never pulls a full packed_hs row.
+inline uint32_t load_packed_u32_word(uint8_t const* row_base, int word_idx) {
+  uint32_t w;
+  std::memcpy(&w, row_base + (word_idx << 2), sizeof(w));
+  return w;
+}
+
+inline uint8_t extract_u8_from_u32(uint32_t word, int byte_off /* 0..3 */) {
+  return static_cast<uint8_t>((word >> (byte_off * 8)) & 0xFFu);
+}
+
+/// Needed-byte load: touches only the u32 containing ``byte_idx``.
+inline uint8_t load_packed_byte_needed(uint8_t const* row_base, int byte_idx) {
+  return extract_u8_from_u32(
+      load_packed_u32_word(row_base, byte_idx >> 2), byte_idx & 3);
+}
+
 /// Sparse: one MMA lane from a packed byte (no full-row ElementQ expand).
 template <typename ElementOut>
 inline ElementOut dequant_lane(uint8_t packed_b, int d_pos, ScaleZp sz) {
