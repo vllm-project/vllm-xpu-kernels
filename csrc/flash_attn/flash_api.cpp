@@ -485,8 +485,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
           q.options().dtype(out_dtype).device(q.device()));
     }
 
-    // R4 Phase C: int4 Cute split-K when VLLM_XPU_FA_INT4_SPLITK=1 (default ON).
-    // M1 SYCL (VLLM_XPU_FA_INT4_M1_SYCL=1) still forces splits=1.
+    // R4 Phase C: int4 Cute split-K when VLLM_XPU_FA_INT4_SPLITK=1 (default OFF).
+    // STOP_SPLITK_KEY: fp16 get_num_splits over-splits short KEY (~54→~7 class
+    // with other R4 flags). Keep OFF until int4-calibrated splitter. M1 always 1.
     const bool int4_allow_splitk =
         is_int4_kv && vllm::xpu::fa_int4_splitk() &&
         !vllm::xpu::env_flag("VLLM_XPU_FA_INT4_M1_SYCL", /*default_on=*/false);

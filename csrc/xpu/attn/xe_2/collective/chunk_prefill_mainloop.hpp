@@ -904,7 +904,7 @@ struct DecodeFwdMainloop<
     int scale_stride_seq = 0;
     int scale_stride_heads = 0;
     // R4 gates (host env → device); unused unless Int4KV.
-    // tile_fe: 0=scalar+hoist, 1=alias of 0, 2=packed-u8 row (experimental).
+    // tile_fe: 0=scalar+hoist, 1=alias (default). Level 2 retired (JOB8).
     int int4_tile_fe = 1;
     bool int4_lsc_prefetch = false;
   };
@@ -1199,19 +1199,9 @@ struct DecodeFwdMainloop<
     auto pKgK = prefetch_k.get_slice(thr_id).partition_S(gK);
     auto pVgV = prefetch_v.get_slice(thr_id).partition_S(gV);
 
-    // Int4KV: packed-u8 bases for tile FE. LSC prefetch built only when
-    // int4_lsc_prefetch (default OFF) — avoid always-on Cute prefetch objects.
-    // JOB5 bans: no sink-memcpy soft-prefetch; no logical-D Cute prefetch.
-    [[maybe_unused]] auto* const k_u8_base =
-        reinterpret_cast<uint8_t const*>(raw_pointer_cast(K_2D.data()));
-    [[maybe_unused]] auto* const v_u8_base =
-        reinterpret_cast<uint8_t const*>(raw_pointer_cast(V_2D.data()));
-    [[maybe_unused]] int const k_row_stride =
-        static_cast<int>(get<0>(K_2D.stride()));
-    [[maybe_unused]] int const v_row_stride =
-        static_cast<int>(get<1>(V_2D.stride()));
-
-    // Packed-u8 XE_PREFETCH_2D (%%null) — only when LSC flag on.
+    // Int4KV LSC: packed-u8 XE_PREFETCH_2D (%%null). JOB5 bans: no sink-memcpy
+    // soft-prefetch; no logical-D Cute prefetch. Default OFF (STOP_LSC until
+    // isolated KEY A/B ≥ floor). STOP_TILE_ROW: full-row FE removed (JOB8).
     auto prefetch_int4_k = [&](int phys_tile) {
       if constexpr (Int4KV) {
         if (!params.int4_lsc_prefetch) return;
@@ -1379,44 +1369,26 @@ struct DecodeFwdMainloop<
         reorder(tQrQ, tSrQ);
 
         if constexpr (Int4KV) {
-          // Scale-hoist + per-element dequant_byte (9494265). Never
-          // dequant_row_to / full-row ElementQ (JOB5). TILE_FE=0/1 → scalar
-          // alias; TILE_FE=2 → packed-u8 row (experimental, KEY regress).
+          // Scale-hoist + per-element dequant_byte (9494265 KEEP). Never
+          // dequant_row_to / full-row ElementQ (JOB5). STOP_TILE_ROW: packed
+          // full-row FE retired (JOB8 KEY ~54→~7); all TILE_FE levels use this.
+          (void)params.int4_tile_fe;
           auto tKcK = thr_mma_qk.partition_B(
               PagedKV ? gK(_, _, tile_idx, D) : gK(_, _, K, D));
           int cached_k = -1;
           vllm::xpu::int4_kv::ScaleZp sz{};
-          if (params.int4_tile_fe >= 2) {
-            alignas(16) uint8_t packed_row[vllm::xpu::int4_kv::kPackedHsHd128];
-            CUTLASS_PRAGMA_UNROLL
-            for (int i = 0; i < tSrK.size(); ++i) {
-              int const k_pos = static_cast<int>(get<0>(tKcK(i)));
-              int const d_pos = static_cast<int>(get<1>(tKcK(i)));
-              if (k_pos != cached_k) {
-                cached_k = k_pos;
-                sz = load_int4_scale(params.scale_k, k_pos, kv_head, params);
-                vllm::xpu::int4_kv::load_packed_u8_row(
-                    k_u8_base + k_pos * k_row_stride,
-                    packed_row,
-                    vllm::xpu::int4_kv::kPackedHsHd128);
-              }
-              tSrK(i) = vllm::xpu::int4_kv::dequant_lane_from_row<ElementQ>(
-                  packed_row, d_pos, sz);
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < tSrK.size(); ++i) {
+            int const k_pos = static_cast<int>(get<0>(tKcK(i)));
+            int const d_pos = static_cast<int>(get<1>(tKcK(i)));
+            if (k_pos != cached_k) {
+              cached_k = k_pos;
+              sz = load_int4_scale(params.scale_k, k_pos, kv_head, params);
             }
-          } else {
-            CUTLASS_PRAGMA_UNROLL
-            for (int i = 0; i < tSrK.size(); ++i) {
-              int const k_pos = static_cast<int>(get<0>(tKcK(i)));
-              int const d_pos = static_cast<int>(get<1>(tKcK(i)));
-              if (k_pos != cached_k) {
-                cached_k = k_pos;
-                sz = load_int4_scale(params.scale_k, k_pos, kv_head, params);
-              }
-              uint8_t const packed_b =
-                  static_cast<uint8_t>(K_2D(k_pos, d_pos >> 1));
-              tSrK(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
-                  packed_b, d_pos, sz);
-            }
+            uint8_t const packed_b =
+                static_cast<uint8_t>(K_2D(k_pos, d_pos >> 1));
+            tSrK(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
+                packed_b, d_pos, sz);
           }
         } else {
           auto tKgK_cache =
@@ -1504,37 +1476,18 @@ struct DecodeFwdMainloop<
                       : gV_split(_, _, VV, K));
           int cached_k = -1;
           vllm::xpu::int4_kv::ScaleZp sz{};
-          if (params.int4_tile_fe >= 2) {
-            alignas(16) uint8_t packed_row[vllm::xpu::int4_kv::kPackedHsHd128];
-            CUTLASS_PRAGMA_UNROLL
-            for (int i = 0; i < tArV.size(); ++i) {
-              int const v_pos = static_cast<int>(get<0>(tVcV(i)));
-              int const k_pos = static_cast<int>(get<1>(tVcV(i)));
-              if (k_pos != cached_k) {
-                cached_k = k_pos;
-                sz = load_int4_scale(params.scale_v, k_pos, kv_head, params);
-                vllm::xpu::int4_kv::load_packed_u8_row(
-                    v_u8_base + k_pos * v_row_stride,
-                    packed_row,
-                    vllm::xpu::int4_kv::kPackedHsHd128);
-              }
-              tArV(i) = vllm::xpu::int4_kv::dequant_lane_from_row<ElementQ>(
-                  packed_row, v_pos, sz);
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < tArV.size(); ++i) {
+            int const v_pos = static_cast<int>(get<0>(tVcV(i)));
+            int const k_pos = static_cast<int>(get<1>(tVcV(i)));
+            if (k_pos != cached_k) {
+              cached_k = k_pos;
+              sz = load_int4_scale(params.scale_v, k_pos, kv_head, params);
             }
-          } else {
-            CUTLASS_PRAGMA_UNROLL
-            for (int i = 0; i < tArV.size(); ++i) {
-              int const v_pos = static_cast<int>(get<0>(tVcV(i)));
-              int const k_pos = static_cast<int>(get<1>(tVcV(i)));
-              if (k_pos != cached_k) {
-                cached_k = k_pos;
-                sz = load_int4_scale(params.scale_v, k_pos, kv_head, params);
-              }
-              uint8_t const packed_b =
-                  static_cast<uint8_t>(V_2D(v_pos >> 1, k_pos));
-              tArV(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
-                  packed_b, v_pos, sz);
-            }
+            uint8_t const packed_b =
+                static_cast<uint8_t>(V_2D(v_pos >> 1, k_pos));
+            tArV(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
+                packed_b, v_pos, sz);
           }
         } else {
           auto tVgV_cache =

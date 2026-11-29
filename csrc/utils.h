@@ -191,8 +191,9 @@ static inline bool env_flag(const char* name, bool default_on) {
 }
 
 /// R4 Int4KV feature gates.
-/// TILE_FE level: 0=scalar+hoist, 1=alias of 0 (default ON, KEY-safe),
-/// 2=packed-u8 row load (experimental; was ~2× KEY regress vs 0/1).
+/// TILE_FE level: 0=scalar+hoist, 1=alias of 0 (default ON, KEY-safe).
+/// Level 2 (packed-u8 full-row) is STOP_TILE_ROW — JOB8 KEY ~54→~7; env "2"
+/// is clamped to 1 until a real Cute packed TiledCopy FE lands.
 /// LSC/SPLITK default OFF — tip 9494265 graph-safe baseline.
 static inline int fa_int4_tile_fe_level() {
   auto env_val = getEnv("VLLM_XPU_FA_INT4_TILE_FE");
@@ -201,8 +202,8 @@ static inline int fa_int4_tile_fe_level() {
   if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" ||
       v == "no" || v == "NO")
     return 0;
-  if (v == "2") return 2;
-  return 1;  // "1" / true / on / anything else → alias of scalar
+  // "2" retired (JOB8); treat as KEY-safe alias of 1.
+  return 1;
 }
 /// True when level != 0 (legacy bool callers).
 static inline bool fa_int4_tile_fe() { return fa_int4_tile_fe_level() != 0; }

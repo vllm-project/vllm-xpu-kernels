@@ -348,8 +348,8 @@ void cutlass_paged_decode_impl(
   // total_seqlen_k to cover the full physical extent for the 2D block
   // load surface descriptor. Without this, block loads for blocks at
   // higher physical addresses would return zeros.
-  // Int4KV uses packed-u8 row FE (not logical-D 2D block loads on K/V), but
-  // keep the same physical extent so page-table remapping stays consistent.
+  // Int4KV FE is scalar+hoist (not logical-D 2D block loads on K/V); keep the
+  // same physical extent so page-table remapping stays consistent.
   if (is_paged) {
     int64_t effective_total =
         get_paged_kv_cache_effective_total_seqlen(key_cache);

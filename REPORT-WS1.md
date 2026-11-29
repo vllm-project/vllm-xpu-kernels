@@ -21,10 +21,18 @@ Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
 
 | Phase | What | Flag (defaults) |
 |-------|------|-----------------|
-| **A** | FE: level `0`/`1` = scalar+hoist (default 1=alias); `2` = packed-u8 (exp) | `VLLM_XPU_FA_INT4_TILE_FE` **1** |
+| **A** | FE: level `0`/`1` = scalar+hoist (default 1). Level `2` **retired** | `VLLM_XPU_FA_INT4_TILE_FE` **1** |
 | **B** | Cute `XE_PREFETCH_2D` `%%null` on packed-u8 | `VLLM_XPU_FA_INT4_LSC_PREFETCH` **OFF** |
-| **C** | `num_kv_splits>1` + ReduceSplitK | `VLLM_XPU_FA_INT4_SPLITK` **OFF** (graph-safe) |
+| **C** | `num_kv_splits>1` + ReduceSplitK | `VLLM_XPU_FA_INT4_SPLITK` **OFF** |
 | **D** | Spec-OFF harness | ops only — see `FA_INT4.md` |
+
+### JOB7/8 STOP verdicts (Spec-OFF KEY ~54→~7 with exp flags)
+
+| Tag | Evidence | Action |
+|-----|----------|--------|
+| **STOP_TILE_ROW** | JOB8b: TILE_FE=2 alone ≈ all-flags-ON; full-row `load_packed_u8_row(64)` ≫ sparse MMA-lane gathers | Hot path removed; env `2` clamped to `1` |
+| **STOP_LSC** | Bundled with TILE in JOB7/8; true `%%null` LSC still unproven alone vs KEY floor | Default **OFF**; A/B: `LSC=1 TILE=1 SPLITK=0` only |
+| **STOP_SPLITK_KEY** | fp16 `get_num_splits` over-splits short KEY; needs int4-calibrated splitter | Default **OFF**; deep-ctx only after FE/LSC clear |
 
 **XPU graph fix:** Int4KV uses `local_mem_size` / `local_accessor` instead of `work_group_scratch_memory` so muse boot with `VLLM_XPU_ENABLE_XPU_GRAPH=1` works (oneAPI < 2026.0 cannot capture WG-scratch kernels).
 
