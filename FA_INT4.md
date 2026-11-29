@@ -2,18 +2,20 @@
 
 Pinned upstream clone SHA at clone time: see `PINNED_SHA.txt`.
 
-## Status (WS1 Cute/DPAS)
+## Status (WS1 Cute/DPAS + R4)
 
 | Piece | Status |
 |-------|--------|
-| `csrc/xpu/attn/int4_kv_dequant.hpp` | **Landed** — nibble unpack + zp steganography matching Triton |
-| `DecodeFwdMainloop::Int4KV` | **Landed** — scale-hoist FE (per-element dequant_byte); soft-prefetch + full-row dequant dropped (JOB5/6) |
+| `csrc/xpu/attn/int4_kv_dequant.hpp` | **Landed** — nibble unpack + sparse lane helpers; soft-prefetch deleted (JOB5) |
+| `DecodeFwdMainloop::Int4KV` | **R4** — tile FE (packed-u8 load + MMA-lane dequant) + scale-hoist; LSC prefetch on packed surfaces; never full-row ElementQ |
 | Host dispatch (`paged_decode_xe2.cpp`) | **Cute hot path** for uint8 KV + per-token-head scales (hd=128, block%64) |
-| M1 SYCL `paged_decode_int4.hpp` | **Rollback only** — `VLLM_XPU_FA_INT4_M1_SYCL=1` (A/B unchanged) |
-| `flash_api.cpp` | Byte KV allowed; decode-only; splits=1 for int4 |
+| M1 SYCL `paged_decode_int4.hpp` | **Rollback only** — `VLLM_XPU_FA_INT4_M1_SYCL=1` (A/B unchanged); splits≤1 |
+| `flash_api.cpp` | Byte KV allowed; decode-only; split-K gated by `VLLM_XPU_FA_INT4_SPLITK` |
 | `FA_INT4_AVAILABLE` in `flash_attn_interface.py` | **True** (wheel links int4 decode; still needs env) |
 | M1 target (kept) | decode, hd=128, block=64, xe_2 |
 | Write path | Reuse Triton `reshape_and_cache_int4` (vLLM) |
+
+Baseline KEEP before R4: tip `9494265` (scale-hoist only). JOB5 bans: no `dequant_row_to` hot path; no sink-memcpy soft-prefetch.
 
 ## Build
 
@@ -36,16 +38,31 @@ g++ -std=c++17 -I. -o /tmp/test_int4_dequant tests/attn/test_int4_kv_dequant_hos
 
 ## Runtime
 
-| Env | Effect |
-|-----|--------|
-| `VLLM_XPU_FA_INT4=1` | vLLM routes int4 FA (Python) |
-| `VLLM_XPU_FA_INT4_M1_SYCL=1` | Force M1 scalar SYCL decode (oracle / A/B) |
-| (default kernels) | Cute/DPAS Int4KV dequant FE |
+| Env | Default | Effect |
+|-----|---------|--------|
+| `VLLM_XPU_FA_INT4=1` | (vLLM) | vLLM routes int4 FA (Python) |
+| `VLLM_XPU_FA_INT4_M1_SYCL=1` | OFF | Force M1 scalar SYCL decode (oracle / A/B); splits forced to 1 |
+| `VLLM_XPU_FA_INT4_TILE_FE` | **ON** | Packed-u8 vector row load + lane dequant; `0` = tip `9494265` scalar+hoist |
+| `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **ON** | Cute `XE_PREFETCH_2D` / `%%null` LSC on packed-u8 K/V surfaces |
+| `VLLM_XPU_FA_INT4_SPLITK` | **ON** | Allow `num_kv_splits>1` + ReduceSplitK for Cute int4 (M1 still ≤1) |
+| (default kernels) | | Cute/DPAS Int4KV dequant FE |
 
 `FA_INT4_AVAILABLE = True` when the wheel links int4 decode.
 vLLM still needs `VLLM_XPU_FA_INT4=1`. Oracle A/B on B70 before prod.
 
+### Spec-OFF (Phase D ops — no kernel change)
+
+True e2e FA attribution on muse-glimmer:
+
+```bash
+python3 scripts/serve.py models/muse-glimmer-30b-exl3-3.00bpw \
+  --gpu <B70> \
+  --set vllm.speculative_config=null
+```
+
+Restore ngram k=4: restart without the `--set` override.
+
 ## Test image
 
 `192.168.1.228:5000/hal/trellis-serve:fa2-int4-m1f` — prior M1 image; rebuild wheel for Cute path.
-Notes: `DESIGN-fa2-impl.md`, `DIAGNOSE-WS1.md`.
+Notes: `DESIGN-fa2-impl.md`, `DESIGN-fa-int4-r4.md`, `DIAGNOSE-WS1.md`.
