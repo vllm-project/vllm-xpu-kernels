@@ -42,7 +42,7 @@ g++ -std=c++17 -I. -o /tmp/test_int4_dequant tests/attn/test_int4_kv_dequant_hos
 |-----|---------|--------|
 | `VLLM_XPU_FA_INT4=1` | (vLLM) | vLLM routes int4 FA (Python) |
 | `VLLM_XPU_FA_INT4_M1_SYCL=1` | OFF | Force M1 scalar SYCL decode (oracle / A/B); splits forced to 1 |
-| `VLLM_XPU_FA_INT4_TILE_FE` | **ON** | Packed-u8 vector row load + lane dequant; `0` = tip `9494265` scalar+hoist |
+| `VLLM_XPU_FA_INT4_TILE_FE` | **1** (ON) | `0`/`1` = scalar+hoist (9494265; 1=alias); `2` = packed-u8 row (exp, KEY regress) |
 | `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **OFF** | Cute `XE_PREFETCH_2D` / `%%null` LSC on packed-u8 (opt-in; keep OFF for graph) |
 | `VLLM_XPU_FA_INT4_SPLITK` | **OFF** | Allow `num_kv_splits>1` + ReduceSplitK (opt-in; OFF = graph-safe like `9494265`) |
 | (default kernels) | | Cute/DPAS Int4KV dequant FE |
