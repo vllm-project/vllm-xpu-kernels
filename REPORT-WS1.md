@@ -1,6 +1,6 @@
 # REPORT-WS1 — Cute/DPAS Int4KV paged_decode
 
-Date: 2026-11-26  
+Date: 2026-11-26 (R4 update 2026-11-29)  
 Branch: `fa2-int4-xpu`  
 Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
 
@@ -9,15 +9,24 @@ Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
 - Enabled `DecodeFwdMainloop::Int4KV` (`can_implement` + per-token-head dequant FE into ElementQ DPAS fragments).
 - Host hot path: uint8 KV + per-token-head scales → Cute `decode_int4_dispatch` (q8/q16 × h128 × p64 only).
 - M1 scalar SYCL retired from hot path; restore with `VLLM_XPU_FA_INT4_M1_SYCL=1`.
-- `num_kv_splits` forced to 1 for int4 (unchanged; design risk mitigation).
 - `FA_INT4.md` updated.
 
-## R3 Rank1 (2026-11-28) — vectorized tile Int4KV FE
+## R3 / JOB5–6 (keep tip `9494265`)
 
-- Design: `DESIGN-fa-int4-r3.md` pick A (not M1).
-- FE: hoist `load_int4_scale` once per KV row; `load_packed_u8_row` + `dequant_row_to` into ElementQ; restore packed-u8 row prefetch (not logical-D Cute 2D).
-- Helpers: `csrc/xpu/attn/int4_kv_dequant.hpp`.
-- A/B env unchanged (`VLLM_XPU_FA_INT4_M1_SYCL=1`). Splits remain 1.
+- R3 `f517ffb` full-row `dequant_row_to` + sink soft-prefetch → JOB5 KEY tg ~½.
+- `f189edf` dropped soft-prefetch; `9494265` scale-hoist only → JOB6 PASS KEY ~54–57.
+- **Bans:** never hot-path `dequant_row_to`; never sink-memcpy soft-prefetch.
+
+## R4 (DESIGN-fa-int4-r4) — Phases A/B/C
+
+| Phase | What | Flag (default ON this drop) |
+|-------|------|------------------------------|
+| **A** | Packed-u8 vector row load; dequant only MMA lanes; keep scale-hoist | `VLLM_XPU_FA_INT4_TILE_FE` (`0` → `9494265` FE) |
+| **B** | Cute `make_block_2d_prefetch` / `XE_PREFETCH_2D` `%%null` on packed-u8 surfaces | `VLLM_XPU_FA_INT4_LSC_PREFETCH` |
+| **C** | `num_kv_splits>1` + ReduceSplitK for Cute int4; M1 still ≤1 | `VLLM_XPU_FA_INT4_SPLITK` |
+| **D** | Spec-OFF harness | ops only — see `FA_INT4.md` |
+
+LSC geometry: packed_hs=64 uint8 surfaces (not logical D=128). Int4KV still skips large-surface remapping for FE; typical decode `total_seqlen_kv < 1<<24` is safe. If KEY regresses like JOB5, set `VLLM_XPU_FA_INT4_LSC_PREFETCH=0`.
 
 ## Scope locks
 
@@ -29,14 +38,11 @@ Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
 ```bash
 source /opt/intel/oneapi/setvars.sh
 cd /home/herdr/work/coder/vllm-xpu-kernels
-# match image torch XPU + uv env per AGENTS.md
-uv venv --python 3.12   # if needed
 uv pip install --no-build-isolation -e .
-# or produce wheel into dist/ for trellis-serve overlay
 ```
 
 A/B: default Cute path vs `VLLM_XPU_FA_INT4_M1_SYCL=1`.  
-Oracle A + ctx=8k GB/s vs M1 ~1.5 / fp16 ~445 (exit: ≫ M1, stretch ≥20% fp16).
+Gates: ≥15 GB/s @8k; KEY ≥50; Oracle A; Spec OFF for attribution.
 
 ## Push
 
