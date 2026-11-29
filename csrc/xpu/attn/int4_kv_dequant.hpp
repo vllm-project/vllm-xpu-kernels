@@ -76,8 +76,9 @@ inline void dequant_head(const uint8_t* packed, int packed_hs_len, float packed_
   }
 }
 
-/// Vector load ``n`` packed bytes (n multiple of 4) via uint32 words.
-/// Prefer 4-byte-aligned ``src`` (packed KV rows are contiguous u8).
+/// Host/test helper: vector load ``n`` packed bytes (n multiple of 4).
+/// **Hot-path ban (JOB8 STOP_TILE_ROW):** full-row load in decode FE caused
+/// KEY ~54→~7 vs per-byte scalar gathers. Do not call from mainloop.
 inline void load_packed_u8_row(uint8_t const* src, uint8_t* dst, int n) {
   for (int i = 0; i < n; i += 4) {
     uint32_t w;
