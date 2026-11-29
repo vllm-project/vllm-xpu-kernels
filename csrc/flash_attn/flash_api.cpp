@@ -485,10 +485,13 @@ std::vector<at::Tensor> mha_varlen_fwd(
           q.options().dtype(out_dtype).device(q.device()));
     }
 
-    // Int4 Cute path: keep splits=1 until split-K + dequant FE is proven.
-    // Fp16/fp8 keep the tuner. M1 SYCL rollback also requires splits=1.
+    // R4 Phase C: int4 Cute split-K when VLLM_XPU_FA_INT4_SPLITK=1 (default ON).
+    // M1 SYCL (VLLM_XPU_FA_INT4_M1_SYCL=1) still forces splits=1.
+    const bool int4_allow_splitk =
+        is_int4_kv && fa_int4_splitk() &&
+        !env_flag("VLLM_XPU_FA_INT4_M1_SYCL", /*default_on=*/false);
     int num_kv_splits =
-        is_int4_kv
+        (is_int4_kv && !int4_allow_splitk)
             ? 1
             : num_splits.value_or(get_num_splits(
                   queue,
