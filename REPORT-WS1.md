@@ -19,14 +19,14 @@ Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
 
 ## R4 (DESIGN-fa-int4-r4) — Phases A/B/C
 
-| Phase | What | Flag (default ON this drop) |
-|-------|------|------------------------------|
-| **A** | Packed-u8 vector row load; dequant only MMA lanes; keep scale-hoist | `VLLM_XPU_FA_INT4_TILE_FE` (`0` → `9494265` FE) |
-| **B** | Cute `make_block_2d_prefetch` / `XE_PREFETCH_2D` `%%null` on packed-u8 surfaces | `VLLM_XPU_FA_INT4_LSC_PREFETCH` |
-| **C** | `num_kv_splits>1` + ReduceSplitK for Cute int4; M1 still ≤1 | `VLLM_XPU_FA_INT4_SPLITK` |
+| Phase | What | Flag (defaults) |
+|-------|------|-----------------|
+| **A** | Packed-u8 vector row load; dequant only MMA lanes; keep scale-hoist | `VLLM_XPU_FA_INT4_TILE_FE` **ON** (`0` → `9494265` FE) |
+| **B** | Cute `XE_PREFETCH_2D` `%%null` on packed-u8 | `VLLM_XPU_FA_INT4_LSC_PREFETCH` **OFF** |
+| **C** | `num_kv_splits>1` + ReduceSplitK | `VLLM_XPU_FA_INT4_SPLITK` **OFF** (graph-safe) |
 | **D** | Spec-OFF harness | ops only — see `FA_INT4.md` |
 
-LSC geometry: packed_hs=64 uint8 surfaces (not logical D=128). Int4KV still skips large-surface remapping for FE; typical decode `total_seqlen_kv < 1<<24` is safe. If KEY regresses like JOB5, set `VLLM_XPU_FA_INT4_LSC_PREFETCH=0`.
+**XPU graph fix:** Int4KV uses `local_mem_size` / `local_accessor` instead of `work_group_scratch_memory` so muse boot with `VLLM_XPU_ENABLE_XPU_GRAPH=1` works (oneAPI < 2026.0 cannot capture WG-scratch kernels).
 
 ## Scope locks
 
