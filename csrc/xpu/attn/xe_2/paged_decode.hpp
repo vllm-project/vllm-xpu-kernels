@@ -169,8 +169,8 @@ struct paged_decode_args_t {
   int scale_stride_page = 0;
   int scale_stride_seq = 0;
   int scale_stride_heads = 0;
-  // R4 Int4KV feature gates (host env). TILE level 0/1/2; LSC default OFF.
-  int int4_tile_fe = 1;  // 0=scalar, 1=alias of 0, 2=packed-u8 (exp)
+  // R4 Int4KV feature gates (host env). TILE 0/1=scalar (2 clamped); LSC OFF.
+  int int4_tile_fe = 1;  // 0=scalar, 1=alias; 2 retired (JOB8 STOP_TILE_ROW)
   bool int4_lsc_prefetch = false;
 };
 
