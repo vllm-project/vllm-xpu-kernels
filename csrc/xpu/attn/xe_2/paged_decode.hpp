@@ -167,6 +167,9 @@ struct paged_decode_args_t {
   int scale_stride_page = 0;
   int scale_stride_seq = 0;
   int scale_stride_heads = 0;
+  // R4 Int4KV feature gates (host env; defaults ON for mission drop).
+  bool int4_tile_fe = true;
+  bool int4_lsc_prefetch = true;
 };
 
 template <class FMHAKernel, class ReductionSplitKernel, bool isVarLen>
@@ -358,7 +361,9 @@ struct DecodeKernelLauncher {
          args.page_stride_elements,
          args.scale_stride_page,
          args.scale_stride_seq,
-         args.scale_stride_heads},
+         args.scale_stride_heads,
+         args.int4_tile_fe,
+         args.int4_lsc_prefetch},
         {},
         hw_info,
         args.num_kv_splits};

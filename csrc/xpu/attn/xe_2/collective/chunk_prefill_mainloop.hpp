@@ -903,6 +903,9 @@ struct DecodeFwdMainloop<
     int scale_stride_page = 0;
     int scale_stride_seq = 0;
     int scale_stride_heads = 0;
+    // R4 gates (host env → device); unused unless Int4KV.
+    bool int4_tile_fe = true;
+    bool int4_lsc_prefetch = true;
   };
 
   // Kernel-facing parameters
@@ -936,7 +939,9 @@ struct DecodeFwdMainloop<
         args.page_stride_elements,
         args.scale_stride_page,
         args.scale_stride_seq,
-        args.scale_stride_heads};
+        args.scale_stride_heads,
+        args.int4_tile_fe,
+        args.int4_lsc_prefetch};
   }
 
   CUTLASS_HOST_DEVICE static bool can_implement(Arguments const& args) {
@@ -1193,6 +1198,48 @@ struct DecodeFwdMainloop<
     auto pKgK = prefetch_k.get_slice(thr_id).partition_S(gK);
     auto pVgV = prefetch_v.get_slice(thr_id).partition_S(gV);
 
+    // Int4KV: packed-u8 bases (tile FE) + LSC prefetch on packed_hs=64 surfaces.
+    // Logical-D Cute prefetch is wrong (JOB5); sink-memcpy soft-prefetch banned.
+    // Pack width is 64 when Int4KV else 1 (unused dead objects on fp16 path).
+    constexpr int kPackD = Int4KV ? vllm::xpu::int4_kv::kPackedHsHd128 : 1;
+    [[maybe_unused]] auto* const k_u8_base =
+        reinterpret_cast<uint8_t const*>(raw_pointer_cast(K_2D.data()));
+    [[maybe_unused]] auto* const v_u8_base =
+        reinterpret_cast<uint8_t const*>(raw_pointer_cast(V_2D.data()));
+    [[maybe_unused]] int const k_row_stride =
+        static_cast<int>(get<0>(K_2D.stride()));
+    [[maybe_unused]] int const v_row_stride =
+        static_cast<int>(get<1>(V_2D.stride()));
+
+    auto K_pack = make_tensor(
+        K_2D.data(),
+        make_layout(
+            make_shape(get<0>(K_2D.shape()), Int<kPackD>{}),
+            make_stride(get<0>(K_2D.stride()), _1{})));
+    auto V_pack = make_tensor(
+        V_2D.data(),
+        make_layout(
+            make_shape(Int<kPackD>{}, get<1>(V_2D.shape())),
+            make_stride(_1{}, get<1>(V_2D.stride()))));
+    auto tile_kd_pack = make_shape(get<1>(TileShapeQK{}), Int<kPackD>{});
+    auto tile_v_pack = make_shape(Int<kPackD>{}, get<1>(TileShapeQK{}));
+    auto prefetch_k_pack =
+        make_block_2d_prefetch<SGPerWG::value>(tile_kd_pack, K_pack);
+    auto prefetch_v_pack =
+        make_block_2d_prefetch<SGPerWG::value>(tile_v_pack, V_pack);
+    Tensor cK_pack = make_identity_tensor(
+        make_shape(get<0>(K_2D.shape()), Int<kPackD>{}));
+    Tensor cV_pack = make_identity_tensor(
+        make_shape(Int<kPackD>{}, get<1>(V_2D.shape())));
+    auto TilePackQK = make_shape(
+        get<0>(TileShapeQK{}), get<1>(TileShapeQK{}), Int<kPackD>{});
+    Tensor gK_pack = local_tile(
+        cK_pack, TilePackQK{}, make_coord(_, _, _), Step<X, _1, _1>{});
+    Tensor gV_pack =
+        local_tile(cV_pack, tile_v_pack, make_coord(_0{}, _));
+    auto pKgK_pack = prefetch_k_pack.get_slice(thr_id).partition_S(gK_pack);
+    auto pVgV_pack = prefetch_v_pack.get_slice(thr_id).partition_S(gV_pack);
+
     // ------
     // Kernel
     // ------
@@ -1269,10 +1316,14 @@ struct DecodeFwdMainloop<
       }
     }
 
-    // Soft-prefetch removed: prefetch_packed_u8_row was blocking memcpy into a
-    // sink (not HW prefetch); JOB5 decode tg ~2× regress vs JOB4 (pp512/ctx0).
-    // Int4KV also skips Cute 2D prefetch (logical D≠packed_hs).
-    if constexpr (!Int4KV) {
+    // K prefetch: fp16 Cute schedule, or Int4KV packed-u8 XE_PREFETCH_2D.
+    if constexpr (Int4KV) {
+      if (params.int4_lsc_prefetch) {
+        for (int D = 0; D < size<4>(pKgK_pack); D++) {
+          prefetch(prefetch_k_pack, pKgK_pack(_, _, _, tile_idx, D));
+        }
+      }
+    } else {
       for (int D = 0; D < size<4>(pKgK); D++) {
         prefetch(prefetch_k, pKgK(_, _, _, tile_idx, D));
       }
@@ -1313,12 +1364,13 @@ struct DecodeFwdMainloop<
         reorder(tQrQ, tSrQ);
 
         if constexpr (Int4KV) {
-          // Scale-hoist only: cache ScaleZp per unique k_pos; per-element
-          // packed byte load + dequant_byte (no full-row dequant / reg tax).
+          // R4 Phase A: scale-hoist + optional packed-u8 vector row load;
+          // dequant ONLY MMA lanes (never dequant_row_to / ElementQ expand).
           auto tKcK = thr_mma_qk.partition_B(
               PagedKV ? gK(_, _, tile_idx, D) : gK(_, _, K, D));
           int cached_k = -1;
           vllm::xpu::int4_kv::ScaleZp sz{};
+          alignas(16) uint8_t packed_row[vllm::xpu::int4_kv::kPackedHsHd128];
           CUTLASS_PRAGMA_UNROLL
           for (int i = 0; i < tSrK.size(); ++i) {
             int const k_pos = static_cast<int>(get<0>(tKcK(i)));
@@ -1326,14 +1378,23 @@ struct DecodeFwdMainloop<
             if (k_pos != cached_k) {
               cached_k = k_pos;
               sz = load_int4_scale(params.scale_k, k_pos, kv_head, params);
+              if (params.int4_tile_fe) {
+                vllm::xpu::int4_kv::load_packed_u8_row(
+                    k_u8_base + k_pos * k_row_stride,
+                    packed_row,
+                    vllm::xpu::int4_kv::kPackedHsHd128);
+              }
             }
-            uint8_t const packed_b =
-                static_cast<uint8_t>(K_2D(k_pos, d_pos >> 1));
-            float even, odd;
-            vllm::xpu::int4_kv::dequant_byte(
-                packed_b, sz.scale, sz.zp, even, odd);
-            float const val = (d_pos & 1) ? odd : even;
-            tSrK(i) = static_cast<ElementQ>(val);
+            if (params.int4_tile_fe) {
+              tSrK(i) = vllm::xpu::int4_kv::dequant_lane_from_row<ElementQ>(
+                  packed_row, d_pos, sz);
+            } else {
+              // 9494265 scalar+hoist rollback (VLLM_XPU_FA_INT4_TILE_FE=0).
+              uint8_t const packed_b =
+                  static_cast<uint8_t>(K_2D(k_pos, d_pos >> 1));
+              tSrK(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
+                  packed_b, d_pos, sz);
+            }
           }
         } else {
           auto tKgK_cache =
@@ -1348,7 +1409,11 @@ struct DecodeFwdMainloop<
       }
 
       /* V prefetch for GEMM 2 */
-      if constexpr (!Int4KV) {
+      if constexpr (Int4KV) {
+        if (params.int4_lsc_prefetch) {
+          prefetch(prefetch_v_pack, pVgV_pack(_, _, _, tile_idx));
+        }
+      } else {
         prefetch(prefetch_v, pVgV(_, _, _, tile_idx));
       }
 
@@ -1419,6 +1484,7 @@ struct DecodeFwdMainloop<
                       : gV_split(_, _, VV, K));
           int cached_k = -1;
           vllm::xpu::int4_kv::ScaleZp sz{};
+          alignas(16) uint8_t packed_row[vllm::xpu::int4_kv::kPackedHsHd128];
           CUTLASS_PRAGMA_UNROLL
           for (int i = 0; i < tArV.size(); ++i) {
             int const v_pos = static_cast<int>(get<0>(tVcV(i)));
@@ -1426,14 +1492,22 @@ struct DecodeFwdMainloop<
             if (k_pos != cached_k) {
               cached_k = k_pos;
               sz = load_int4_scale(params.scale_v, k_pos, kv_head, params);
+              if (params.int4_tile_fe) {
+                vllm::xpu::int4_kv::load_packed_u8_row(
+                    v_u8_base + k_pos * v_row_stride,
+                    packed_row,
+                    vllm::xpu::int4_kv::kPackedHsHd128);
+              }
             }
-            uint8_t const packed_b =
-                static_cast<uint8_t>(V_2D(v_pos >> 1, k_pos));
-            float even, odd;
-            vllm::xpu::int4_kv::dequant_byte(
-                packed_b, sz.scale, sz.zp, even, odd);
-            float const val = (v_pos & 1) ? odd : even;
-            tArV(i) = static_cast<ElementQ>(val);
+            if (params.int4_tile_fe) {
+              tArV(i) = vllm::xpu::int4_kv::dequant_lane_from_row<ElementQ>(
+                  packed_row, v_pos, sz);
+            } else {
+              uint8_t const packed_b =
+                  static_cast<uint8_t>(V_2D(v_pos >> 1, k_pos));
+              tArV(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
+                  packed_b, v_pos, sz);
+            }
           }
         } else {
           auto tVgV_cache =
@@ -1471,8 +1545,14 @@ struct DecodeFwdMainloop<
         }
       }
 
-      /* K prefetch */
-      if constexpr (!Int4KV) {
+      /* K prefetch (next tile) */
+      if constexpr (Int4KV) {
+        if (params.int4_lsc_prefetch) {
+          for (int D = 0; D < size<4>(pKgK_pack); D++) {
+            prefetch(prefetch_k_pack, pKgK_pack(_, _, _, tile_idx, D));
+          }
+        }
+      } else {
         for (int D = 0; D < size<4>(pKgK); D++) {
           prefetch(prefetch_k, pKgK(_, _, _, tile_idx, D));
         }

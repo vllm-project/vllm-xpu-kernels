@@ -181,6 +181,26 @@ static inline bool mhc_use_tf32() {
   return true;
 }
 
+/// Env flag: missing → ``default_on``; "0"/"false"/"off"/"no" → false; else true.
+static inline bool env_flag(const char* name, bool default_on) {
+  auto env_val = getEnv(name);
+  if (!env_val.has_value()) return default_on;
+  auto value = env_val.value();
+  return !(value == "0" || value == "false" || value == "FALSE" ||
+           value == "off" || value == "OFF" || value == "no" || value == "NO");
+}
+
+/// R4 Int4KV feature gates (mission drop defaults ON; set =0 to rollback).
+static inline bool fa_int4_tile_fe() {
+  return env_flag("VLLM_XPU_FA_INT4_TILE_FE", /*default_on=*/true);
+}
+static inline bool fa_int4_lsc_prefetch() {
+  return env_flag("VLLM_XPU_FA_INT4_LSC_PREFETCH", /*default_on=*/true);
+}
+static inline bool fa_int4_splitk() {
+  return env_flag("VLLM_XPU_FA_INT4_SPLITK", /*default_on=*/true);
+}
+
 template <typename T>
 struct SyclTypeTrait {
   using Type = T;

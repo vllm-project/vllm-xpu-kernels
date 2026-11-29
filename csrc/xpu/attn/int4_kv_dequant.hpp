@@ -9,6 +9,9 @@
  *   - asymmetric quant; 4-bit zero-point steganographed in low 4 bits of
  *     the float32 scale mantissa (cleared with & ~0xF before use as scale)
  *   - dequant: (q_u4 - zp) * scale
+ *
+ * JOB5 bans (hot path): NEVER dequant_row_to / full-row ElementQ expand;
+ * NEVER sink-memcpy soft-prefetch.
  **************************************************************************************************/
 
 #pragma once
@@ -20,6 +23,7 @@ namespace vllm::xpu::int4_kv {
 
 inline constexpr int kInt4PackingFactor = 2;
 inline constexpr int kScalePadU8 = 4;  // sizeof(float) / sizeof(uint8_t)
+inline constexpr int kPackedHsHd128 = 64;  // hd=128 Cute int4 path
 
 /// Bytes of packed int4 data per head for logical head_size (e.g. 128 → 64).
 inline constexpr int packed_hs(int head_size) { return head_size / kInt4PackingFactor; }
@@ -82,7 +86,22 @@ inline void load_packed_u8_row(uint8_t const* src, uint8_t* dst, int n) {
   }
 }
 
-/// Dequant one packed row → ``2 * packed_hs_len`` ElementOut values (logical D).
+/// Sparse: one MMA lane from a packed byte (no full-row ElementQ expand).
+template <typename ElementOut>
+inline ElementOut dequant_lane(uint8_t packed_b, int d_pos, ScaleZp sz) {
+  float even, odd;
+  dequant_byte(packed_b, sz.scale, sz.zp, even, odd);
+  return static_cast<ElementOut>((d_pos & 1) ? odd : even);
+}
+
+/// Sparse: lane from a packed-u8 row buffer at logical ``d_pos``.
+template <typename ElementOut>
+inline ElementOut dequant_lane_from_row(uint8_t const* packed_row, int d_pos,
+                                        ScaleZp sz) {
+  return dequant_lane<ElementOut>(packed_row[d_pos >> 1], d_pos, sz);
+}
+
+/// Host/oracle only: full-row ElementOut expand. **Hot-path ban (JOB5).**
 template <typename ElementOut>
 inline void dequant_row_to(uint8_t const* packed, int packed_hs_len, ScaleZp sz,
                            ElementOut* out /* head_size */) {
@@ -94,7 +113,8 @@ inline void dequant_row_to(uint8_t const* packed, int packed_hs_len, ScaleZp sz,
   }
 }
 
-// Soft-prefetch helpers removed: blocking memcpy-into-sink doubled KV traffic
-// on decode (JOB5 tg ~2× regress). Int4KV skips Cute 2D prefetch instead.
+// Soft-prefetch helpers removed permanently: blocking memcpy-into-sink doubled
+// KV traffic on decode (JOB5 tg ~2×). Use Cute XE_PREFETCH_2D / %%null LSC on
+// packed-u8 surfaces instead (VLLM_XPU_FA_INT4_LSC_PREFETCH).
 
 }  // namespace vllm::xpu::int4_kv

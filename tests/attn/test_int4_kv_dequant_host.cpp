@@ -49,10 +49,14 @@ int main() {
   assert(std::fabs(out[0] - even) < 1e-5f);
   assert(std::fabs(out[1] - odd) < 1e-5f);
 
-  // R3 vector row helpers
+  // Packed-u8 vector load + sparse lane dequant (R4 Phase A helpers)
   std::vector<uint8_t> loaded(64, 0);
   load_packed_u8_row(head.data(), loaded.data(), 64);
   assert(loaded[0] == packed);
+  assert(std::fabs(dequant_lane<float>(loaded[0], 0, sz) - even) < 1e-5f);
+  assert(std::fabs(dequant_lane_from_row<float>(loaded.data(), 1, sz) - odd) <
+         1e-5f);
+  // Host-only full-row expand (banned on device hot path)
   std::vector<float> row_out(128, 0.f);
   dequant_row_to(loaded.data(), 64, sz, row_out.data());
   assert(std::fabs(row_out[0] - even) < 1e-5f);
