@@ -198,11 +198,15 @@ void cutlass_paged_decode_impl(
         "int4 paged_decode requires paged varlen layout");
     TORCH_CHECK(
         !is_sink, "int4 paged_decode does not support softmax sink");
-    TORCH_CHECK(
-        num_kv_splits <= 1,
-        "int4 paged_decode does not support split-K yet (num_kv_splits=",
-        num_kv_splits,
-        ")");
+    // R4 Phase C: Cute Int4KV allows splits>1 (ReduceSplitK) when
+    // VLLM_XPU_FA_INT4_SPLITK=1. M1 path still rejects splits>1 above.
+    if (!fa_int4_splitk()) {
+      TORCH_CHECK(
+          num_kv_splits <= 1,
+          "int4 paged_decode split-K disabled (VLLM_XPU_FA_INT4_SPLITK=0); "
+          "got num_kv_splits=",
+          num_kv_splits);
+    }
     TORCH_CHECK(
         k_scale.has_value() && v_scale.has_value(),
         "int4 paged_decode requires k_scale and v_scale");
@@ -333,6 +337,8 @@ void cutlass_paged_decode_impl(
     args.scale_stride_page = static_cast<int>(k_scale->stride(0));
     args.scale_stride_seq = static_cast<int>(k_scale->stride(1));
     args.scale_stride_heads = static_cast<int>(k_scale->stride(2));
+    args.int4_tile_fe = fa_int4_tile_fe();
+    args.int4_lsc_prefetch = fa_int4_lsc_prefetch();
     TORCH_CHECK(
         args.scale_stride_page > 0 && args.scale_stride_seq > 0,
         "int4 scale strides must be positive");
