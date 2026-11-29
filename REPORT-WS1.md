@@ -1,8 +1,9 @@
 # REPORT-WS1 — Cute/DPAS Int4KV paged_decode
 
-Date: 2026-11-26 (R4 update 2026-11-29)  
+Date: 2026-11-26 (R5 Phase A 2026-11-29)  
 Branch: `fa2-int4-xpu`  
-Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
+Tree: `/home/herdr/work/coder/vllm-xpu-kernels`  
+KEEP tip before R5A: `4e5c0fa` (JOB9c KEY 58.94)
 
 ## What landed
 
@@ -17,22 +18,23 @@ Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
 - `f189edf` dropped soft-prefetch; `9494265` scale-hoist only → JOB6 PASS KEY ~54–57.
 - **Bans:** never hot-path `dequant_row_to`; never sink-memcpy soft-prefetch.
 
-## R4 (DESIGN-fa-int4-r4) — Phases A/B/C
+## R5 (DESIGN-fa-int4-r5) — Phase A attempt #1
 
 | Phase | What | Flag (defaults) |
 |-------|------|-----------------|
-| **A** | FE: level `0`/`1` = scalar+hoist (default 1). Level `2` **retired** | `VLLM_XPU_FA_INT4_TILE_FE` **1** |
-| **B** | Cute `XE_PREFETCH_2D` `%%null` on packed-u8 | `VLLM_XPU_FA_INT4_LSC_PREFETCH` **OFF** |
-| **C** | `num_kv_splits>1` + ReduceSplitK | `VLLM_XPU_FA_INT4_SPLITK` **OFF** |
-| **D** | Spec-OFF harness | ops only — see `FA_INT4.md` |
+| **A** | Needed-byte u32 FE (not full-row); tip stays scalar | `TILE_FE` **1**; opt-in **`3`** / `PACKED_FE=1` |
+| **B** | LSC — not this job | `LSC_PREFETCH` **OFF** |
+| **C** | Split-K — not this job | `SPLITK` **OFF** |
 
-### JOB7/8 STOP verdicts (Spec-OFF KEY ~54→~7 with exp flags)
+**R5A FE:** per-`k_pos` scale-hoist + `load_packed_u32_word` only for words touched by MMA lanes + `dequant_lane`. Never `load_packed_u8_row(64)` / `dequant_row_to`. Cute `TiledCopy` on packed_hs deferred (D128 vs pack64 hazard) — attempt #2 if captain grants.
+
+### JOB7/8 STOP carry-forward
 
 | Tag | Evidence | Action |
 |-----|----------|--------|
-| **STOP_TILE_ROW** | JOB8b: TILE_FE=2 alone ≈ all-flags-ON; full-row `load_packed_u8_row(64)` ≫ sparse MMA-lane gathers | Hot path removed; env `2` clamped to `1` |
-| **STOP_LSC** | Bundled with TILE in JOB7/8; true `%%null` LSC still unproven alone vs KEY floor | Default **OFF**; A/B: `LSC=1 TILE=1 SPLITK=0` only |
-| **STOP_SPLITK_KEY** | fp16 `get_num_splits` over-splits short KEY; needs int4-calibrated splitter | Default **OFF**; deep-ctx only after FE/LSC clear |
+| **STOP_TILE_ROW** | JOB8: full-row `load_packed_u8_row(64)` → KEY ~54→~7 | Env `2` clamped; hot path gone |
+| **STOP_LSC** | Unproven alone vs KEY≥58 | Default **OFF** |
+| **STOP_SPLITK_KEY** | fp16 splitter over-splits short KEY | Default **OFF** |
 
 **XPU graph fix:** Int4KV uses `local_mem_size` / `local_accessor` instead of `work_group_scratch_memory` so muse boot with `VLLM_XPU_ENABLE_XPU_GRAPH=1` works (oneAPI < 2026.0 cannot capture WG-scratch kernels).
 

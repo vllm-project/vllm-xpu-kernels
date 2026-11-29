@@ -338,6 +338,7 @@ void cutlass_paged_decode_impl(
     args.scale_stride_seq = static_cast<int>(k_scale->stride(1));
     args.scale_stride_heads = static_cast<int>(k_scale->stride(2));
     args.int4_tile_fe = vllm::xpu::fa_int4_tile_fe_level();
+    args.int4_packed_fe = vllm::xpu::fa_int4_packed_fe();
     args.int4_lsc_prefetch = vllm::xpu::fa_int4_lsc_prefetch();
     TORCH_CHECK(
         args.scale_stride_page > 0 && args.scale_stride_seq > 0,
