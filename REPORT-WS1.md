@@ -21,7 +21,7 @@ Tree: `/home/herdr/work/coder/vllm-xpu-kernels`
 
 | Phase | What | Flag (defaults) |
 |-------|------|-----------------|
-| **A** | Packed-u8 vector row load; dequant only MMA lanes; keep scale-hoist | `VLLM_XPU_FA_INT4_TILE_FE` **ON** (`0` → `9494265` FE) |
+| **A** | FE: level `0`/`1` = scalar+hoist (default 1=alias); `2` = packed-u8 (exp) | `VLLM_XPU_FA_INT4_TILE_FE` **1** |
 | **B** | Cute `XE_PREFETCH_2D` `%%null` on packed-u8 | `VLLM_XPU_FA_INT4_LSC_PREFETCH` **OFF** |
 | **C** | `num_kv_splits>1` + ReduceSplitK | `VLLM_XPU_FA_INT4_SPLITK` **OFF** (graph-safe) |
 | **D** | Spec-OFF harness | ops only — see `FA_INT4.md` |

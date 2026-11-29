@@ -191,11 +191,21 @@ static inline bool env_flag(const char* name, bool default_on) {
 }
 
 /// R4 Int4KV feature gates.
-/// TILE_FE default ON. LSC/SPLITK default OFF — both can break XPU-graph
-/// capture (WG scratch / ReduceSplitK); tip 9494265 graph-safe baseline.
-static inline bool fa_int4_tile_fe() {
-  return env_flag("VLLM_XPU_FA_INT4_TILE_FE", /*default_on=*/true);
+/// TILE_FE level: 0=scalar+hoist, 1=alias of 0 (default ON, KEY-safe),
+/// 2=packed-u8 row load (experimental; was ~2× KEY regress vs 0/1).
+/// LSC/SPLITK default OFF — tip 9494265 graph-safe baseline.
+static inline int fa_int4_tile_fe_level() {
+  auto env_val = getEnv("VLLM_XPU_FA_INT4_TILE_FE");
+  if (!env_val.has_value()) return 1;  // default ON = scalar alias
+  auto const& v = env_val.value();
+  if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" ||
+      v == "no" || v == "NO")
+    return 0;
+  if (v == "2") return 2;
+  return 1;  // "1" / true / on / anything else → alias of scalar
 }
+/// True when level != 0 (legacy bool callers).
+static inline bool fa_int4_tile_fe() { return fa_int4_tile_fe_level() != 0; }
 static inline bool fa_int4_lsc_prefetch() {
   return env_flag("VLLM_XPU_FA_INT4_LSC_PREFETCH", /*default_on=*/false);
 }
