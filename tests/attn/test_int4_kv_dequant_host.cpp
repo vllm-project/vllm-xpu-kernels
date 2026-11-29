@@ -62,6 +62,14 @@ int main() {
   assert(std::fabs(row_out[0] - even) < 1e-5f);
   assert(std::fabs(row_out[1] - odd) < 1e-5f);
 
+  // R5 needed-byte u32 load (not full-row)
+  head[5] = static_cast<uint8_t>((7u << 4) | 1u);
+  assert(load_packed_byte_needed(head.data(), 0) == packed);
+  assert(load_packed_byte_needed(head.data(), 5) == head[5]);
+  uint32_t w0 = load_packed_u32_word(head.data(), 0);
+  assert(extract_u8_from_u32(w0, 0) == packed);
+  assert(extract_u8_from_u32(w0, 1) == 0);
+
   std::cout << "test_int4_kv_dequant_host: OK\n";
   return 0;
 }

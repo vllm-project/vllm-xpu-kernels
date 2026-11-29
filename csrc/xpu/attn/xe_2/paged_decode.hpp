@@ -169,8 +169,9 @@ struct paged_decode_args_t {
   int scale_stride_page = 0;
   int scale_stride_seq = 0;
   int scale_stride_heads = 0;
-  // R4 Int4KV feature gates (host env). TILE 0/1=scalar (2 clamped); LSC OFF.
-  int int4_tile_fe = 1;  // 0=scalar, 1=alias; 2 retired (JOB8 STOP_TILE_ROW)
+  // R4/R5 Int4KV gates. TILE 0/1=scalar; 2 clamped; 3=R5 packed FE. LSC OFF.
+  int int4_tile_fe = 1;
+  bool int4_packed_fe = false;
   bool int4_lsc_prefetch = false;
 };
 
@@ -375,6 +376,7 @@ struct DecodeKernelLauncher {
          args.scale_stride_seq,
          args.scale_stride_heads,
          args.int4_tile_fe,
+         args.int4_packed_fe,
          args.int4_lsc_prefetch},
         {},
         hw_info,

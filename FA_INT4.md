@@ -2,12 +2,12 @@
 
 Pinned upstream clone SHA at clone time: see `PINNED_SHA.txt`.
 
-## Status (WS1 Cute/DPAS + R4)
+## Status (WS1 Cute/DPAS + R4/R5)
 
 | Piece | Status |
 |-------|--------|
-| `csrc/xpu/attn/int4_kv_dequant.hpp` | **Landed** — nibble unpack + sparse lane helpers; soft-prefetch deleted (JOB5) |
-| `DecodeFwdMainloop::Int4KV` | **R4** — scale-hoist + per-byte dequant (9494265); STOP_TILE_ROW; LSC/SPLITK gated OFF; never full-row ElementQ |
+| `csrc/xpu/attn/int4_kv_dequant.hpp` | **Landed** — sparse lane + R5 needed-byte u32 helpers; soft-prefetch deleted (JOB5) |
+| `DecodeFwdMainloop::Int4KV` | **R5A** — tip scalar+hoist; opt-in TILE_FE=3 / PACKED_FE needed-byte FE; STOP_TILE_ROW; LSC/SPLITK OFF |
 | Host dispatch (`paged_decode_xe2.cpp`) | **Cute hot path** for uint8 KV + per-token-head scales (hd=128, block%64) |
 | M1 SYCL `paged_decode_int4.hpp` | **Rollback only** — `VLLM_XPU_FA_INT4_M1_SYCL=1` (A/B unchanged); splits≤1 |
 | `flash_api.cpp` | Byte KV allowed; decode-only; split-K gated by `VLLM_XPU_FA_INT4_SPLITK` |
@@ -15,7 +15,7 @@ Pinned upstream clone SHA at clone time: see `PINNED_SHA.txt`.
 | M1 target (kept) | decode, hd=128, block=64, xe_2 |
 | Write path | Reuse Triton `reshape_and_cache_int4` (vLLM) |
 
-Baseline KEEP before R4: tip `9494265` (scale-hoist only). JOB5 bans: no `dequant_row_to` hot path; no sink-memcpy soft-prefetch.
+Baseline KEEP: tip `4e5c0fa` (JOB9c KEY ~58.94; scalar+hoist = `9494265`). JOB5/JOB8 bans: no `dequant_row_to`; no sink-prefetch; no `load_packed_u8_row(64)`.
 
 ## Build
 
@@ -42,9 +42,10 @@ g++ -std=c++17 -I. -o /tmp/test_int4_dequant tests/attn/test_int4_kv_dequant_hos
 |-----|---------|--------|
 | `VLLM_XPU_FA_INT4=1` | (vLLM) | vLLM routes int4 FA (Python) |
 | `VLLM_XPU_FA_INT4_M1_SYCL=1` | OFF | Force M1 scalar SYCL decode (oracle / A/B); splits forced to 1 |
-| `VLLM_XPU_FA_INT4_TILE_FE` | **1** (ON) | `0`/`1` = scalar+hoist (9494265). **`2` clamped→1** — STOP_TILE_ROW (JOB8 KEY ~54→~7) |
-| `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **OFF** | Cute `XE_PREFETCH_2D` / `%%null` on packed-u8. **STOP_LSC** until isolated KEY A/B ≥50 |
-| `VLLM_XPU_FA_INT4_SPLITK` | **OFF** | `num_kv_splits>1` + ReduceSplitK. **STOP_SPLITK_KEY** — fp16 splitter over-splits short KEY |
+| `VLLM_XPU_FA_INT4_TILE_FE` | **1** | `0`/`1` = scalar+hoist (KEEP). **`2` clamped→1**. **`3`** = R5 packed needed-byte FE |
+| `VLLM_XPU_FA_INT4_PACKED_FE` | **OFF** | Alias of TILE_FE=3 (needed-byte u32 loads; not full-row) |
+| `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **OFF** | Cute `XE_PREFETCH_2D` / `%%null`. **STOP_LSC** — leave OFF this job |
+| `VLLM_XPU_FA_INT4_SPLITK` | **OFF** | **STOP_SPLITK_KEY** — leave OFF this job |
 | (default kernels) | | Cute/DPAS Int4KV dequant FE |
 
 **XPU graph:** Int4KV launches use `local_accessor` SLM (`compat::local_mem_size`), not `work_group_scratch_memory`, so `VLLM_XPU_ENABLE_XPU_GRAPH=1` works on oneAPI < 2026.0. Enabling `SPLITK=1` still uses the graph-safe local_mem path.
