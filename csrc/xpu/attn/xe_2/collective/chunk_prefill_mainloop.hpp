@@ -1234,7 +1234,7 @@ struct DecodeFwdMainloop<
     auto TilePackQK = make_shape(
         get<0>(TileShapeQK{}), get<1>(TileShapeQK{}), Int<kPackD>{});
     Tensor gK_pack = local_tile(
-        cK_pack, TilePackQK{}, make_coord(_, _, _), Step<X, _1, _1>{});
+        cK_pack, TilePackQK, make_coord(_, _, _), Step<X, _1, _1>{});
     Tensor gV_pack =
         local_tile(cV_pack, tile_v_pack, make_coord(_0{}, _));
     auto pKgK_pack = prefetch_k_pack.get_slice(thr_id).partition_S(gK_pack);
