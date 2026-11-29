@@ -1303,50 +1303,18 @@ struct DecodeFwdMainloop<
       }
     }
 
-    // Int4KV: Cute 2D prefetch uses logical D=128 on packed_hs=64 storage —
-    // fault risk. Prefetch packed-u8 rows instead (R3 Rank1).
+    // Int4KV packed bases for fill_int4_mma_fragment (scale-hoist + row load).
+    // Soft-prefetch removed: prefetch_packed_u8_row was blocking memcpy into a
+    // sink (not HW prefetch); JOB5 decode tg ~2× regress vs JOB4 (pp512/ctx0).
+    // Int4KV also skips Cute 2D prefetch (logical D≠packed_hs).
     auto* const k_u8_base =
         reinterpret_cast<uint8_t const*>(raw_pointer_cast(K_2D.data()));
     auto* const v_u8_base =
         reinterpret_cast<uint8_t const*>(raw_pointer_cast(V_2D.data()));
     int const k_row_stride = static_cast<int>(get<0>(K_2D.stride()));
     int const v_row_stride = static_cast<int>(get<1>(V_2D.stride()));
-    constexpr int kInt4PackedHs = 64;
-    int const wg_thr = static_cast<int>(SGPerWG::value) * intel::sg_size;
 
-    auto prefetch_int4_k_tile = [&](int phys_tile) {
-      if constexpr (Int4KV) {
-        int const tile_k = get<1>(TileShapeQK{});
-        int const k0 =
-            static_cast<int>(get<0>(gK(0, 0, phys_tile, 0)));
-        vllm::xpu::int4_kv::prefetch_packed_u8_rows(
-            k_u8_base,
-            k_row_stride,
-            k0,
-            tile_k,
-            kInt4PackedHs,
-            thr_id,
-            wg_thr);
-      }
-    };
-    auto prefetch_int4_v_tile = [&](int phys_tile) {
-      if constexpr (Int4KV) {
-        int const tile_k = get<1>(TileShapeQK{});
-        int const k0 = static_cast<int>(get<1>(gV(0, 0, phys_tile)));
-        vllm::xpu::int4_kv::prefetch_packed_u8_rows(
-            v_u8_base,
-            v_row_stride,
-            k0,
-            tile_k,
-            kInt4PackedHs,
-            thr_id,
-            wg_thr);
-      }
-    };
-
-    if constexpr (Int4KV) {
-      prefetch_int4_k_tile(tile_idx);
-    } else {
+    if constexpr (!Int4KV) {
       for (int D = 0; D < size<4>(pKgK); D++) {
         prefetch(prefetch_k, pKgK(_, _, _, tile_idx, D));
       }
@@ -1411,9 +1379,7 @@ struct DecodeFwdMainloop<
       }
 
       /* V prefetch for GEMM 2 */
-      if constexpr (Int4KV) {
-        prefetch_int4_v_tile(tile_idx);
-      } else {
+      if constexpr (!Int4KV) {
         prefetch(prefetch_v, pVgV(_, _, _, tile_idx));
       }
 
@@ -1527,9 +1493,7 @@ struct DecodeFwdMainloop<
       }
 
       /* K prefetch */
-      if constexpr (Int4KV) {
-        prefetch_int4_k_tile(tile_idx);
-      } else {
+      if constexpr (!Int4KV) {
         for (int D = 0; D < size<4>(pKgK); D++) {
           prefetch(prefetch_k, pKgK(_, _, _, tile_idx, D));
         }
