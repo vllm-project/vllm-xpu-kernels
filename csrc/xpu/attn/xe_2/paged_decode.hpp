@@ -14,6 +14,8 @@
 #include "cutlass/util/reference/device/tensor_compare.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include "cute/util/compat/launch_policy.hpp"
+#include "cutlass/device_kernel.h"
 
 #ifndef VLLM_GRF_SIZE
   #define VLLM_GRF_SIZE 256
@@ -167,10 +169,20 @@ struct paged_decode_args_t {
   int scale_stride_page = 0;
   int scale_stride_seq = 0;
   int scale_stride_heads = 0;
-  // R4 Int4KV feature gates (host env; defaults ON for mission drop).
+  // R4 Int4KV feature gates (host env). LSC default OFF (graph-safe).
   bool int4_tile_fe = true;
-  bool int4_lsc_prefetch = true;
+  bool int4_lsc_prefetch = false;
 };
+
+/// Graph-safe Cutlass entry: SLM via local_accessor (compat::local_mem_size),
+/// not sycl_ext_oneapi_work_group_scratch_memory (unsupported in SYCL Graph
+/// on oneAPI < 2026.0). Int4KV muse boot needs VLLM_XPU_ENABLE_XPU_GRAPH=1.
+template <typename Operator>
+void device_kernel_local_smem(
+    typename Operator::Params const& params, char* smem) {
+  Operator op;
+  op(params, smem);
+}
 
 template <class FMHAKernel, class ReductionSplitKernel, bool isVarLen>
 struct DecodeKernelLauncher {
@@ -433,13 +445,10 @@ struct DecodeKernelLauncher {
       bool need_reduce) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
+    using namespace compat::experimental;
 
     dim3 const block = FMHAKernel::get_block_shape();
     dim3 const grid = FMHAKernel::get_grid_shape(params);
-
-    // cute::print("Launching FMHAKernel with grid: "); cute::print("%d x %d x
-    // %d ", grid.x, grid.y, grid.z); cute::print("and block: ");
-    // cute::print("%d x %d x %d\n", block.x, block.y, block.z);
 
     // configure smem size and carveout
     int smem_size = FMHAKernel::SharedStorageSize;
@@ -447,20 +456,29 @@ struct DecodeKernelLauncher {
     const auto sycl_block = compat::dim3(block.x, block.y, block.z);
     const auto sycl_grid = compat::dim3(grid.x, grid.y, grid.z);
 
-    // Launch parameters depend on whether SYCL compiler supports work-group
-    // scratch memory extension
-    compat::experimental::launch_properties launch_props{
-        syclex::work_group_scratch_size(smem_size),
-    };
     compat::experimental::kernel_properties kernel_props{
         syclex::sub_group_size<cute::intel::sg_size>,
         intelex::grf_size<VLLM_GRF_SIZE>};
-    compat::experimental::launch_policy policy{
-        sycl_grid, sycl_block, launch_props, kernel_props};
-    compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(
-        policy, queue, params);
 
-    // event.wait();
+    // Int4KV: avoid work_group_scratch_memory so SYCL Graph capture works
+    // (same muse boot path as tip 9494265 with VLLM_XPU_ENABLE_XPU_GRAPH=1).
+    constexpr bool kInt4GraphSafe =
+        FMHAKernel::CollectiveMainloop::Int4KV;
+
+    if constexpr (kInt4GraphSafe) {
+      launch_policy policy{
+          sycl_grid,
+          sycl_block,
+          local_mem_size{static_cast<std::size_t>(smem_size)},
+          kernel_props};
+      launch<device_kernel_local_smem<FMHAKernel>>(policy, queue, params);
+    } else {
+      launch_properties launch_props{
+          syclex::work_group_scratch_size(smem_size),
+      };
+      launch_policy policy{sycl_grid, sycl_block, launch_props, kernel_props};
+      launch<cutlass::device_kernel<FMHAKernel>>(policy, queue, params);
+    }
 
     if (need_reduce) {
       dim3 const reduce_grid =
@@ -469,19 +487,27 @@ struct DecodeKernelLauncher {
       const auto reduce_sycl_block = compat::dim3(block.x, block.y, block.z);
       const auto reduce_sycl_grid =
           compat::dim3(reduce_grid.x, reduce_grid.y, reduce_grid.z);
-      compat::experimental::launch_properties launch_props_reduce{
-          syclex::work_group_scratch_size(reduce_smem_size),
-      };
-      compat::experimental::launch_policy reduce_policy{
-          reduce_sycl_grid,
-          reduce_sycl_block,
-          launch_props_reduce,
-          kernel_props};
 
-      compat::experimental::launch<
-          cutlass::device_kernel<ReductionSplitKernel>>(
-          reduce_policy, queue, reduce_params);
-      // reduce_event.wait();
+      if constexpr (kInt4GraphSafe) {
+        launch_policy reduce_policy{
+            reduce_sycl_grid,
+            reduce_sycl_block,
+            local_mem_size{static_cast<std::size_t>(reduce_smem_size)},
+            kernel_props};
+        launch<device_kernel_local_smem<ReductionSplitKernel>>(
+            reduce_policy, queue, reduce_params);
+      } else {
+        launch_properties launch_props_reduce{
+            syclex::work_group_scratch_size(reduce_smem_size),
+        };
+        launch_policy reduce_policy{
+            reduce_sycl_grid,
+            reduce_sycl_block,
+            launch_props_reduce,
+            kernel_props};
+        launch<cutlass::device_kernel<ReductionSplitKernel>>(
+            reduce_policy, queue, reduce_params);
+      }
     }
   }
 };

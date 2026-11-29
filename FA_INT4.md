@@ -43,9 +43,11 @@ g++ -std=c++17 -I. -o /tmp/test_int4_dequant tests/attn/test_int4_kv_dequant_hos
 | `VLLM_XPU_FA_INT4=1` | (vLLM) | vLLM routes int4 FA (Python) |
 | `VLLM_XPU_FA_INT4_M1_SYCL=1` | OFF | Force M1 scalar SYCL decode (oracle / A/B); splits forced to 1 |
 | `VLLM_XPU_FA_INT4_TILE_FE` | **ON** | Packed-u8 vector row load + lane dequant; `0` = tip `9494265` scalar+hoist |
-| `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **ON** | Cute `XE_PREFETCH_2D` / `%%null` LSC on packed-u8 K/V surfaces |
-| `VLLM_XPU_FA_INT4_SPLITK` | **ON** | Allow `num_kv_splits>1` + ReduceSplitK for Cute int4 (M1 still ≤1) |
+| `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **OFF** | Cute `XE_PREFETCH_2D` / `%%null` LSC on packed-u8 (opt-in; keep OFF for graph) |
+| `VLLM_XPU_FA_INT4_SPLITK` | **OFF** | Allow `num_kv_splits>1` + ReduceSplitK (opt-in; OFF = graph-safe like `9494265`) |
 | (default kernels) | | Cute/DPAS Int4KV dequant FE |
+
+**XPU graph:** Int4KV launches use `local_accessor` SLM (`compat::local_mem_size`), not `work_group_scratch_memory`, so `VLLM_XPU_ENABLE_XPU_GRAPH=1` works on oneAPI < 2026.0. Enabling `SPLITK=1` still uses the graph-safe local_mem path.
 
 `FA_INT4_AVAILABLE = True` when the wheel links int4 decode.
 vLLM still needs `VLLM_XPU_FA_INT4=1`. Oracle A/B on B70 before prod.

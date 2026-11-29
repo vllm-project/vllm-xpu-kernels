@@ -190,15 +190,17 @@ static inline bool env_flag(const char* name, bool default_on) {
            value == "off" || value == "OFF" || value == "no" || value == "NO");
 }
 
-/// R4 Int4KV feature gates (mission drop defaults ON; set =0 to rollback).
+/// R4 Int4KV feature gates.
+/// TILE_FE default ON. LSC/SPLITK default OFF — both can break XPU-graph
+/// capture (WG scratch / ReduceSplitK); tip 9494265 graph-safe baseline.
 static inline bool fa_int4_tile_fe() {
   return env_flag("VLLM_XPU_FA_INT4_TILE_FE", /*default_on=*/true);
 }
 static inline bool fa_int4_lsc_prefetch() {
-  return env_flag("VLLM_XPU_FA_INT4_LSC_PREFETCH", /*default_on=*/true);
+  return env_flag("VLLM_XPU_FA_INT4_LSC_PREFETCH", /*default_on=*/false);
 }
 static inline bool fa_int4_splitk() {
-  return env_flag("VLLM_XPU_FA_INT4_SPLITK", /*default_on=*/true);
+  return env_flag("VLLM_XPU_FA_INT4_SPLITK", /*default_on=*/false);
 }
 
 template <typename T>
