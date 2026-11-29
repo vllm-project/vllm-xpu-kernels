@@ -57,7 +57,6 @@ int main() {
   dequant_row_to(loaded.data(), 64, sz, row_out.data());
   assert(std::fabs(row_out[0] - even) < 1e-5f);
   assert(std::fabs(row_out[1] - odd) < 1e-5f);
-  prefetch_packed_u8_row(loaded.data(), 64);
 
   std::cout << "test_int4_kv_dequant_host: OK\n";
   return 0;

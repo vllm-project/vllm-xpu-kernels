@@ -94,24 +94,7 @@ inline void dequant_row_to(uint8_t const* packed, int packed_hs_len, ScaleZp sz,
   }
 }
 
-/// Soft-prefetch a packed u8 row (pull cachelines without Cute 2D D=logical).
-inline void prefetch_packed_u8_row(uint8_t const* row, int n) {
-  uint32_t sink = 0u;
-  for (int i = 0; i < n; i += 16) {
-    uint32_t w;
-    std::memcpy(&w, row + i, sizeof(w));
-    sink += w;
-  }
-  (void)sink;
-}
-
-/// Cooperative prefetch of ``n_rows`` packed rows starting at physical ``k0``.
-inline void prefetch_packed_u8_rows(uint8_t const* base, int row_stride, int k0,
-                                    int n_rows, int packed_hs_len, int thr_id,
-                                    int thr_count) {
-  for (int r = thr_id; r < n_rows; r += thr_count) {
-    prefetch_packed_u8_row(base + (k0 + r) * row_stride, packed_hs_len);
-  }
-}
+// Soft-prefetch helpers removed: blocking memcpy-into-sink doubled KV traffic
+// on decode (JOB5 tg ~2× regress). Int4KV skips Cute 2D prefetch instead.
 
 }  // namespace vllm::xpu::int4_kv
