@@ -7,7 +7,7 @@ Pinned upstream clone SHA at clone time: see `PINNED_SHA.txt`.
 | Piece | Status |
 |-------|--------|
 | `csrc/xpu/attn/int4_kv_dequant.hpp` | **Landed** — nibble unpack + zp steganography matching Triton |
-| `DecodeFwdMainloop::Int4KV` | **Landed** — R3 vectorized tile FE: hoist one scale/row + packed-u8 vector load → ElementQ (soft-prefetch dropped; JOB5 tg) |
+| `DecodeFwdMainloop::Int4KV` | **Landed** — scale-hoist FE (per-element dequant_byte); soft-prefetch + full-row dequant dropped (JOB5/6) |
 | Host dispatch (`paged_decode_xe2.cpp`) | **Cute hot path** for uint8 KV + per-token-head scales (hd=128, block%64) |
 | M1 SYCL `paged_decode_int4.hpp` | **Rollback only** — `VLLM_XPU_FA_INT4_M1_SYCL=1` (A/B unchanged) |
 | `flash_api.cpp` | Byte KV allowed; decode-only; splits=1 for int4 |
