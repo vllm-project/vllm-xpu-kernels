@@ -198,8 +198,8 @@ void cutlass_paged_decode_impl(
         "int4 paged_decode requires paged varlen layout");
     TORCH_CHECK(
         !is_sink, "int4 paged_decode does not support softmax sink");
-    // R4 Phase C: Cute Int4KV allows splits>1 (ReduceSplitK) when
-    // VLLM_XPU_FA_INT4_SPLITK=1. M1 path still rejects splits>1 above.
+    // R6 Phase A: Cute Int4KV allows splits>1 (ReduceSplitK) when
+    // VLLM_XPU_FA_INT4_SPLITK=1 (deep-only num_splits_int4). M1 rejects above.
     if (!vllm::xpu::fa_int4_splitk()) {
       TORCH_CHECK(
           num_kv_splits <= 1,

@@ -485,23 +485,47 @@ std::vector<at::Tensor> mha_varlen_fwd(
           q.options().dtype(out_dtype).device(q.device()));
     }
 
-    // R4 Phase C: int4 Cute split-K when VLLM_XPU_FA_INT4_SPLITK=1 (default OFF).
-    // STOP_SPLITK_KEY: fp16 get_num_splits over-splits short KEY (~54→~7 class
-    // with other R4 flags). Keep OFF until int4-calibrated splitter. M1 always 1.
+    // R6 Phase A: int4 Cute deep-only split-K when VLLM_XPU_FA_INT4_SPLITK=1
+    // (default OFF). Uses num_splits_int4 — never fp16 get_num_splits (STOP_SPLITK_KEY).
+    // M1 always forces splits=1.
     const bool int4_allow_splitk =
         is_int4_kv && vllm::xpu::fa_int4_splitk() &&
         !vllm::xpu::env_flag("VLLM_XPU_FA_INT4_M1_SYCL", /*default_on=*/false);
-    int num_kv_splits =
-        (is_int4_kv && !int4_allow_splitk)
-            ? 1
-            : num_splits.value_or(get_num_splits(
-                  queue,
-                  batch_size,
-                  num_heads_q,
-                  num_heads_kv,
-                  effective_seqlen_k,
-                  block_size,
-                  tuned_decode_config(q, k, v)));
+    int num_kv_splits = 1;
+    if (is_int4_kv && !int4_allow_splitk) {
+      num_kv_splits = 1;
+    } else if (is_int4_kv && int4_allow_splitk) {
+      if (num_splits.has_value()) {
+        num_kv_splits = num_splits.value();
+      } else {
+        // Int4 Cute path requires block_size % 64 == 0 → kv_tile=64.
+        constexpr int kInt4KvTile = 64;
+        int kv_tiles = static_cast<int>(
+            (int64_t{effective_seqlen_k} + kInt4KvTile - 1) / kInt4KvTile);
+        auto device = queue.get_device();
+        int num_xe_cores =
+            device.get_info<sycl::ext::intel::info::device::gpu_slices>() *
+            device.get_info<
+                sycl::ext::intel::info::device::gpu_subslices_per_slice>();
+        num_kv_splits = vllm::xpu::paged_decode_tuning::num_splits_int4(
+            /*head_dim=*/128,
+            batch_size,
+            num_heads_q,
+            num_heads_kv,
+            effective_seqlen_k,
+            kv_tiles,
+            num_xe_cores);
+      }
+    } else {
+      num_kv_splits = num_splits.value_or(get_num_splits(
+          queue,
+          batch_size,
+          num_heads_q,
+          num_heads_kv,
+          effective_seqlen_k,
+          block_size,
+          tuned_decode_config(q, k, v)));
+    }
 
     // The partial outputs carry the output precision, which differs from Q's
     // for full fp8 attention.
