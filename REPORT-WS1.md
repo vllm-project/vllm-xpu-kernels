@@ -18,15 +18,16 @@ KEEP tip before R5A: `4e5c0fa` (JOB9c KEY 58.94)
 - `f189edf` dropped soft-prefetch; `9494265` scale-hoist only → JOB6 PASS KEY ~54–57.
 - **Bans:** never hot-path `dequant_row_to`; never sink-memcpy soft-prefetch.
 
-## R5 (DESIGN-fa-int4-r5) — Phase A attempt #1
+## R5 (DESIGN-fa-int4-r5) — Phase A
 
 | Phase | What | Flag (defaults) |
 |-------|------|-----------------|
-| **A** | Needed-byte u32 FE (not full-row); tip stays scalar | `TILE_FE` **1**; opt-in **`3`** / `PACKED_FE=1` |
+| **A#1** | Needed-byte u32 FE — JOB12b **FLAT** vs TILE=1 Spec-OFF | retired as win path |
+| **A#2** | Cute `make_block_2d_copy_B` on packed_hs=64 + MMA-lane `dequant_lane` | `TILE_FE` **1**; opt-in **`3`** / `PACKED_FE=1` |
 | **B** | LSC — not this job | `LSC_PREFETCH` **OFF** |
 | **C** | Split-K — not this job | `SPLITK` **OFF** |
 
-**R5A FE:** per-`k_pos` scale-hoist + `load_packed_u32_word` only for words touched by MMA lanes + `dequant_lane`. Never `load_packed_u8_row(64)` / `dequant_row_to`. Cute `TiledCopy` on packed_hs deferred (D128 vs pack64 hazard) — attempt #2 if captain grants.
+**R5A#2 FE:** one XE_LOAD_2D packed K tile per K; V per-VV packed slice matching PV tile; scale-hoist + `dequant_lane` only. Never `load_packed_u8_row(64)` / `dequant_row_to` / sink-prefetch. Default tip stays level 1 until KEY≥58.
 
 ### JOB7/8 STOP carry-forward
 

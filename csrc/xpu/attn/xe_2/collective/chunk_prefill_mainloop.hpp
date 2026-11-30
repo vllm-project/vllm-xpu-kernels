@@ -1201,9 +1201,7 @@ struct DecodeFwdMainloop<
     auto pKgK = prefetch_k.get_slice(thr_id).partition_S(gK);
     auto pVgV = prefetch_v.get_slice(thr_id).partition_S(gV);
 
-    // Int4KV LSC: packed-u8 XE_PREFETCH_2D (%%null). JOB5 bans: no sink-memcpy
-    // soft-prefetch; no logical-D Cute prefetch. Default OFF (STOP_LSC until
-    // isolated KEY A/B ≥ floor). STOP_TILE_ROW: full-row FE removed (JOB8).
+    // Int4KV LSC: packed-u8 XE_PREFETCH_2D (%%null). Default OFF (STOP_LSC).
     auto prefetch_int4_k = [&](int phys_tile) {
       if constexpr (Int4KV) {
         if (!params.int4_lsc_prefetch) return;
@@ -1366,46 +1364,76 @@ struct DecodeFwdMainloop<
 
       /* GEMM 1: S = K * Q */
       clear(tSrS); /* TODO: fuse w/ initial gemm call */
-      for (int D = 0; D < size<4>(tKgK); D++) {
-        copy(copy_q, tQgQ(_, _, _, D), tQrQ);
-        reorder(tQrQ, tSrQ);
 
-        if constexpr (Int4KV) {
-          // Scale-hoist + MMA-lane dequant only. JOB5/JOB8 bans: never
-          // dequant_row_to / load_packed_u8_row(64). R5 PACKED_FE: needed-byte
-          // u32 word loads (TILE_FE=3); else tip scalar K_2D gathers.
-          auto tKcK = thr_mma_qk.partition_B(
-              PagedKV ? gK(_, _, tile_idx, D) : gK(_, _, K, D));
-          int cached_k = -1;
-          vllm::xpu::int4_kv::ScaleZp sz{};
-          if (params.int4_packed_fe) {
-            auto* const k_row0 = reinterpret_cast<uint8_t const*>(
-                raw_pointer_cast(K_2D.data()));
-            int const k_stride = static_cast<int>(get<0>(K_2D.stride()));
-            int cached_widx = -1;
-            uint32_t cached_word = 0;
+      // R5A#2: one Cute packed K load per K-tile (XE_LOAD_2D on packed_hs=64).
+      // Fragment kept for all logical D iters; dequant_lane only MMA lanes.
+      if constexpr (Int4KV) {
+        if (params.int4_packed_fe) {
+          constexpr int kPackD = vllm::xpu::int4_kv::kPackedHsHd128;
+          auto K_pack = make_tensor(
+              K_2D.data(),
+              make_layout(
+                  make_shape(get<0>(K_2D.shape()), Int<kPackD>{}),
+                  make_stride(get<0>(K_2D.stride()), _1{})));
+          auto copy_k_pack = make_block_2d_copy_B(mma_qk, K_pack);
+          auto thr_ck = copy_k_pack.get_slice(thr_id);
+          Tensor cK_pack = make_identity_tensor(
+              make_shape(get<0>(K_2D.shape()), Int<kPackD>{}));
+          auto TilePackQK = make_shape(
+              get<0>(TileShapeQK{}), get<1>(TileShapeQK{}), Int<kPackD>{});
+          Tensor gK_pack = local_tile(
+              cK_pack, TilePackQK, make_coord(_, _, _), Step<X, _1, _1>{});
+          auto tKgK_pack = thr_ck.partition_S(gK_pack);
+          auto tKrK_pack =
+              thr_ck.partition_sg_fragment_D(gK_pack(_, _, 0, 0));
+          int const pack_tile = PagedKV ? tile_idx : K;
+          copy(
+              copy_k_pack, tKgK_pack(_, _, _, pack_tile, 0), tKrK_pack);
+          auto tKcK_pack = thr_ck.partition_S(
+              PagedKV ? gK_pack(_, _, tile_idx, 0) : gK_pack(_, _, K, 0));
+
+          for (int D = 0; D < size<4>(tKgK); D++) {
+            copy(copy_q, tQgQ(_, _, _, D), tQrQ);
+            reorder(tQrQ, tSrQ);
+            auto tKcK = thr_mma_qk.partition_B(
+                PagedKV ? gK(_, _, tile_idx, D) : gK(_, _, K, D));
+            int cached_k = -1;
+            vllm::xpu::int4_kv::ScaleZp sz{};
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < tSrK.size(); ++i) {
               int const k_pos = static_cast<int>(get<0>(tKcK(i)));
               int const d_pos = static_cast<int>(get<1>(tKcK(i)));
               int const byte_idx = d_pos >> 1;
-              int const widx = byte_idx >> 2;
               if (k_pos != cached_k) {
                 cached_k = k_pos;
-                cached_widx = -1;
                 sz = load_int4_scale(params.scale_k, k_pos, kv_head, params);
               }
-              if (widx != cached_widx) {
-                cached_widx = widx;
-                cached_word = vllm::xpu::int4_kv::load_packed_u32_word(
-                    k_row0 + k_pos * k_stride, widx);
+              uint8_t packed_b = 0;
+              bool found = false;
+              CUTLASS_PRAGMA_UNROLL
+              for (int j = 0; j < tKrK_pack.size(); ++j) {
+                if (static_cast<int>(get<0>(tKcK_pack(j))) == k_pos &&
+                    static_cast<int>(get<1>(tKcK_pack(j))) == byte_idx) {
+                  packed_b = static_cast<uint8_t>(tKrK_pack(j));
+                  found = true;
+                }
               }
-              uint8_t const packed_b = vllm::xpu::int4_kv::extract_u8_from_u32(
-                  cached_word, byte_idx & 3);
+              if (!found) {
+                packed_b = static_cast<uint8_t>(K_pack(k_pos, byte_idx));
+              }
               tSrK(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
                   packed_b, d_pos, sz);
             }
-          } else {
+            cute::gemm(mma_qk, tSrQ, tSrK, tSrS);
+          }
+        } else {
+          for (int D = 0; D < size<4>(tKgK); D++) {
+            copy(copy_q, tQgQ(_, _, _, D), tQrQ);
+            reorder(tQrQ, tSrQ);
+            auto tKcK = thr_mma_qk.partition_B(
+                PagedKV ? gK(_, _, tile_idx, D) : gK(_, _, K, D));
+            int cached_k = -1;
+            vllm::xpu::int4_kv::ScaleZp sz{};
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < tSrK.size(); ++i) {
               int const k_pos = static_cast<int>(get<0>(tKcK(i)));
@@ -1419,8 +1447,15 @@ struct DecodeFwdMainloop<
               tSrK(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
                   packed_b, d_pos, sz);
             }
+            cute::gemm(mma_qk, tSrQ, tSrK, tSrS);
           }
-        } else {
+        }
+      } else {
+      for (int D = 0; D < size<4>(tKgK); D++) {
+        copy(copy_q, tQgQ(_, _, _, D), tQrQ);
+        reorder(tQrQ, tSrQ);
+
+        {
           auto tKgK_cache =
               PagedKV ? tKgK(_, _, _, tile_idx, _) : tKgK(_, _, _, K, _);
           copy(copy_k, tKgK_cache(_, _, _, D), tKrK);
@@ -1431,6 +1466,7 @@ struct DecodeFwdMainloop<
 
         cute::gemm(mma_qk, tSrQ, tSrK, tSrS);
       }
+      }  // !Int4KV / Int4KV GEMM1
 
       /* V prefetch for GEMM 2 */
       if constexpr (Int4KV) {
@@ -1507,29 +1543,59 @@ struct DecodeFwdMainloop<
           int cached_k = -1;
           vllm::xpu::int4_kv::ScaleZp sz{};
           if (params.int4_packed_fe) {
-            auto* const v_base = reinterpret_cast<uint8_t const*>(
+            // PV tile V=32 → 16 packed bytes needed; load 32-byte slice via
+            // make_block_2d_copy_B matching MMA B (32,k) — not full-row memcpy.
+            constexpr int kPackD = vllm::xpu::int4_kv::kPackedHsHd128;
+            constexpr int kVPackTile = get<1>(TileShapePV{});  // 32
+            int byte0 = VV * (kVPackTile / 2);
+            if (byte0 + kVPackTile > kPackD) byte0 = kPackD - kVPackTile;
+            auto* const v_u8 = reinterpret_cast<uint8_t const*>(
                 raw_pointer_cast(V_2D.data()));
-            int const v_stride = static_cast<int>(get<1>(V_2D.stride()));
-            int cached_widx = -1;
-            uint32_t cached_word = 0;
+            auto V_pack = make_tensor(
+                make_gmem_ptr(v_u8 + byte0),
+                make_layout(
+                    make_shape(Int<kVPackTile>{}, get<1>(V_2D.shape())),
+                    make_stride(_1{}, get<1>(V_2D.stride()))));
+            auto copy_v_pack = make_block_2d_copy_B(mma_pv, V_pack);
+            auto thr_cv = copy_v_pack.get_slice(thr_id);
+            Tensor cV_pack = make_identity_tensor(
+                make_shape(Int<kVPackTile>{}, get<1>(V_2D.shape())));
+            auto tile_v_pack =
+                make_shape(Int<kVPackTile>{}, get<1>(TileShapeQK{}));
+            Tensor gV_pack =
+                local_tile(cV_pack, tile_v_pack, make_coord(_0{}, _));
+            auto tVgV_pack = thr_cv.partition_S(gV_pack);
+            auto tVrV_pack =
+                thr_cv.partition_sg_fragment_D(gV_pack(_, _, 0));
+            int const pack_tile = PagedKV ? tile_idx : K;
+            copy(copy_v_pack, tVgV_pack(_, _, _, pack_tile), tVrV_pack);
+            auto tVcV_pack = thr_cv.partition_S(
+                PagedKV ? gV_pack(_, _, tile_idx) : gV_pack(_, _, K));
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < tArV.size(); ++i) {
               int const v_pos = static_cast<int>(get<0>(tVcV(i)));
               int const k_pos = static_cast<int>(get<1>(tVcV(i)));
               int const byte_idx = v_pos >> 1;
-              int const widx = byte_idx >> 2;
+              int const local_byte = byte_idx - byte0;
               if (k_pos != cached_k) {
                 cached_k = k_pos;
-                cached_widx = -1;
                 sz = load_int4_scale(params.scale_v, k_pos, kv_head, params);
               }
-              if (widx != cached_widx) {
-                cached_widx = widx;
-                cached_word = vllm::xpu::int4_kv::load_packed_u32_word(
-                    v_base + k_pos * v_stride, widx);
+              uint8_t packed_b = 0;
+              bool found = false;
+              if (local_byte >= 0 && local_byte < kVPackTile) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int j = 0; j < tVrV_pack.size(); ++j) {
+                  if (static_cast<int>(get<1>(tVcV_pack(j))) == k_pos &&
+                      static_cast<int>(get<0>(tVcV_pack(j))) == local_byte) {
+                    packed_b = static_cast<uint8_t>(tVrV_pack(j));
+                    found = true;
+                  }
+                }
               }
-              uint8_t const packed_b = vllm::xpu::int4_kv::extract_u8_from_u32(
-                  cached_word, byte_idx & 3);
+              if (!found) {
+                packed_b = static_cast<uint8_t>(V_2D(byte_idx, k_pos));
+              }
               tArV(i) = vllm::xpu::int4_kv::dequant_lane<ElementQ>(
                   packed_b, v_pos, sz);
             }
