@@ -499,7 +499,8 @@ if(EXISTS "${_sycl_arch_def}")
   else()
     message(STATUS "Toolchain lacks intel_gpu_cri architecture enumerator")
   endif()
-  file(STRINGS "${_sycl_arch_def}" _nvl_arch_lines REGEX "intel_gpu_nvl_p[^_a-zA-Z0-9]")
+  file(STRINGS "${_sycl_arch_def}" _nvl_arch_lines
+       REGEX "intel_gpu_nvl_p[^_a-zA-Z0-9]")
   if(NOT _nvl_arch_lines)
     # Some .def files use a bare token without trailing non-id; retry looser.
     file(STRINGS "${_sycl_arch_def}" _nvl_arch_lines REGEX "intel_gpu_nvl_p")
@@ -524,8 +525,7 @@ if(EXISTS "${_sycl_arch_def}")
     endif()
   endif()
 else()
-  message(
-    STATUS "SYCL device_architecture.def not found at ${_sycl_arch_def}")
+  message(STATUS "SYCL device_architecture.def not found at ${_sycl_arch_def}")
 endif()
 
 # Feature compile defines — these guard op registrations and interface code so

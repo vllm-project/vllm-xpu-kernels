@@ -464,8 +464,7 @@ struct DecodeKernelLauncher {
 
     // Int4KV: avoid work_group_scratch_memory so SYCL Graph capture works
     // (same muse boot path as tip 9494265 with VLLM_XPU_ENABLE_XPU_GRAPH=1).
-    constexpr bool kInt4GraphSafe =
-        FMHAKernel::CollectiveMainloop::Int4KV;
+    constexpr bool kInt4GraphSafe = FMHAKernel::CollectiveMainloop::Int4KV;
 
     if constexpr (kInt4GraphSafe) {
       launch_policy policy{
@@ -750,9 +749,7 @@ void decode_policy_dispatch_impl(
 /// q8/q16 h128 p64 policies so general dtype dispatch stays lean.
 template <bool Causal, bool Local, bool Sink, typename ElementQ>
 inline void decode_int4_kernel_dispatch(
-    sycl::queue& queue,
-    const paged_decode_args_t& args,
-    int q_group) {
+    sycl::queue& queue, const paged_decode_args_t& args, int q_group) {
   constexpr int PipelineStages = 1;
   if (q_group <= 8) {
     return PagedDecodeConfig<
@@ -787,9 +784,8 @@ inline void decode_int4_kernel_dispatch(
 }
 
 template <typename ElementQ>
-inline void decode_int4_dispatch_q(
-    sycl::queue& queue,
-    const paged_decode_args_t& args) {
+inline void
+decode_int4_dispatch_q(sycl::queue& queue, const paged_decode_args_t& args) {
   const int q_group = args.num_heads_q / args.num_heads_k;
   // Decode API forces is_causal=false; sink unsupported for int4. Keep local.
   if (args.is_local) {

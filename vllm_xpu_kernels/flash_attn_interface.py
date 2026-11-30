@@ -508,7 +508,8 @@ def flash_attn_varlen_func(
     is_int4_kv = (
         k.dtype == torch.uint8 and v.dtype == torch.uint8
         and k_descale is not None and v_descale is not None
-        and k_descale.dtype == torch.float32 and v_descale.dtype == torch.float32
+        and k_descale.dtype == torch.float32
+        and v_descale.dtype == torch.float32
         and k_descale.numel() > 1 and v_descale.numel() > 1)
     if is_int4_kv:
         if not FA_INT4_AVAILABLE:

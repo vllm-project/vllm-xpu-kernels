@@ -949,7 +949,8 @@ struct DecodeFwdMainloop<
 
   CUTLASS_HOST_DEVICE static bool can_implement(Arguments const& args) {
     if constexpr (Int4KV) {
-      // Host enforces hd=128 / packed_hs=64; require scales + tile-aligned pages.
+      // Host enforces hd=128 / packed_hs=64; require scales + tile-aligned
+      // pages.
       return args.scale_k != nullptr && args.scale_v != nullptr &&
              args.page_size > 0 &&
              (args.page_size % static_cast<int>(get<1>(TileShapeQK{})) == 0) &&
@@ -961,17 +962,12 @@ struct DecodeFwdMainloop<
 
   /// Per-token-head packed scale → (scale, zp) for physical KV row.
   CUTLASS_DEVICE static vllm::xpu::int4_kv::ScaleZp load_int4_scale(
-      void const* scale_ptr,
-      int phys_k,
-      int kv_head,
-      Arguments const& params) {
+      void const* scale_ptr, int phys_k, int kv_head, Arguments const& params) {
     int const block_id = phys_k / params.page_stride_elements;
     int const slot = phys_k % params.page_size;
-    float const packed =
-        static_cast<float const*>(scale_ptr)
-            [block_id * params.scale_stride_page +
-             slot * params.scale_stride_seq +
-             kv_head * params.scale_stride_heads];
+    float const packed = static_cast<float const*>(scale_ptr)
+        [block_id * params.scale_stride_page + slot * params.scale_stride_seq +
+         kv_head * params.scale_stride_heads];
     return vllm::xpu::int4_kv::unpack_scale_zp(packed);
   }
 
@@ -1220,8 +1216,7 @@ struct DecodeFwdMainloop<
             get<0>(TileShapeQK{}), get<1>(TileShapeQK{}), Int<kPackD>{});
         Tensor gK_pack = local_tile(
             cK_pack, TilePackQK, make_coord(_, _, _), Step<X, _1, _1>{});
-        auto pKgK_pack =
-            prefetch_k_pack.get_slice(thr_id).partition_S(gK_pack);
+        auto pKgK_pack = prefetch_k_pack.get_slice(thr_id).partition_S(gK_pack);
         for (int D = 0; D < size<4>(pKgK_pack); D++) {
           prefetch(prefetch_k_pack, pKgK_pack(_, _, _, phys_tile, D));
         }
@@ -1241,10 +1236,8 @@ struct DecodeFwdMainloop<
             make_block_2d_prefetch<SGPerWG::value>(tile_v_pack, V_pack);
         Tensor cV_pack = make_identity_tensor(
             make_shape(Int<kPackD>{}, get<1>(V_2D.shape())));
-        Tensor gV_pack =
-            local_tile(cV_pack, tile_v_pack, make_coord(_0{}, _));
-        auto pVgV_pack =
-            prefetch_v_pack.get_slice(thr_id).partition_S(gV_pack);
+        Tensor gV_pack = local_tile(cV_pack, tile_v_pack, make_coord(_0{}, _));
+        auto pVgV_pack = prefetch_v_pack.get_slice(thr_id).partition_S(gV_pack);
         prefetch(prefetch_v_pack, pVgV_pack(_, _, _, phys_tile));
       }
     };
@@ -1384,11 +1377,9 @@ struct DecodeFwdMainloop<
           Tensor gK_pack = local_tile(
               cK_pack, TilePackQK, make_coord(_, _, _), Step<X, _1, _1>{});
           auto tKgK_pack = thr_ck.partition_S(gK_pack);
-          auto tKrK_pack =
-              thr_ck.partition_sg_fragment_D(gK_pack(_, _, 0, 0));
+          auto tKrK_pack = thr_ck.partition_sg_fragment_D(gK_pack(_, _, 0, 0));
           int const pack_tile = PagedKV ? tile_idx : K;
-          copy(
-              copy_k_pack, tKgK_pack(_, _, _, pack_tile, 0), tKrK_pack);
+          copy(copy_k_pack, tKgK_pack(_, _, _, pack_tile, 0), tKrK_pack);
           auto tKcK_pack = thr_ck.partition_S(
               PagedKV ? gK_pack(_, _, tile_idx, 0) : gK_pack(_, _, K, 0));
 
@@ -1451,21 +1442,21 @@ struct DecodeFwdMainloop<
           }
         }
       } else {
-      for (int D = 0; D < size<4>(tKgK); D++) {
-        copy(copy_q, tQgQ(_, _, _, D), tQrQ);
-        reorder(tQrQ, tSrQ);
+        for (int D = 0; D < size<4>(tKgK); D++) {
+          copy(copy_q, tQgQ(_, _, _, D), tQrQ);
+          reorder(tQrQ, tSrQ);
 
-        {
-          auto tKgK_cache =
-              PagedKV ? tKgK(_, _, _, tile_idx, _) : tKgK(_, _, _, K, _);
-          copy(copy_k, tKgK_cache(_, _, _, D), tKrK);
-          // reorder() performs the (vectorized) fp8 -> ElementQ cast; the
-          // per-tensor scale_k has been folded into effective_scale above.
-          reorder(tKrK, tSrK);
+          {
+            auto tKgK_cache =
+                PagedKV ? tKgK(_, _, _, tile_idx, _) : tKgK(_, _, _, K, _);
+            copy(copy_k, tKgK_cache(_, _, _, D), tKrK);
+            // reorder() performs the (vectorized) fp8 -> ElementQ cast; the
+            // per-tensor scale_k has been folded into effective_scale above.
+            reorder(tKrK, tSrK);
+          }
+
+          cute::gemm(mma_qk, tSrQ, tSrK, tSrS);
         }
-
-        cute::gemm(mma_qk, tSrQ, tSrK, tSrS);
-      }
       }  // !Int4KV / Int4KV GEMM1
 
       /* V prefetch for GEMM 2 */
@@ -1538,8 +1529,7 @@ struct DecodeFwdMainloop<
       for (int VV = 0; VV < VTiles; VV++) {
         if constexpr (Int4KV) {
           auto tVcV = thr_mma_pv.partition_B(
-              PagedKV ? gV_split(_, _, VV, tile_idx)
-                      : gV_split(_, _, VV, K));
+              PagedKV ? gV_split(_, _, VV, tile_idx) : gV_split(_, _, VV, K));
           int cached_k = -1;
           vllm::xpu::int4_kv::ScaleZp sz{};
           if (params.int4_packed_fe) {
@@ -1549,8 +1539,8 @@ struct DecodeFwdMainloop<
             constexpr int kVPackTile = get<1>(TileShapePV{});  // 32
             int byte0 = VV * (kVPackTile / 2);
             if (byte0 + kVPackTile > kPackD) byte0 = kPackD - kVPackTile;
-            auto* const v_u8 = reinterpret_cast<uint8_t const*>(
-                raw_pointer_cast(V_2D.data()));
+            auto* const v_u8 =
+                reinterpret_cast<uint8_t const*>(raw_pointer_cast(V_2D.data()));
             auto V_pack = make_tensor(
                 make_gmem_ptr(v_u8 + byte0),
                 make_layout(
@@ -1565,8 +1555,7 @@ struct DecodeFwdMainloop<
             Tensor gV_pack =
                 local_tile(cV_pack, tile_v_pack, make_coord(_0{}, _));
             auto tVgV_pack = thr_cv.partition_S(gV_pack);
-            auto tVrV_pack =
-                thr_cv.partition_sg_fragment_D(gV_pack(_, _, 0));
+            auto tVrV_pack = thr_cv.partition_sg_fragment_D(gV_pack(_, _, 0));
             int const pack_tile = PagedKV ? tile_idx : K;
             copy(copy_v_pack, tVgV_pack(_, _, _, pack_tile), tVrV_pack);
             auto tVcV_pack = thr_cv.partition_S(

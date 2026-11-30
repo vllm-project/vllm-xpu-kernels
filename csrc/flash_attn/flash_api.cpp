@@ -196,12 +196,11 @@ std::vector<at::Tensor> mha_varlen_fwd(
       v.scalar_type() == k_type, "key and value must have the same dtype");
   // Int4-KV: packed uint8 K/V + per-token-head float scales (not fp8
   // per-tensor broadcast). Detected here so dtype checks accept Byte KV.
-  const bool is_int4_kv =
-      k_type == at::ScalarType::Byte &&
-      k_scale.has_value() && v_scale.has_value() &&
-      k_scale->scalar_type() == at::ScalarType::Float &&
-      v_scale->scalar_type() == at::ScalarType::Float &&
-      k_scale->numel() > 1 && v_scale->numel() > 1;
+  const bool is_int4_kv = k_type == at::ScalarType::Byte &&
+                          k_scale.has_value() && v_scale.has_value() &&
+                          k_scale->scalar_type() == at::ScalarType::Float &&
+                          v_scale->scalar_type() == at::ScalarType::Float &&
+                          k_scale->numel() > 1 && v_scale->numel() > 1;
   if (k_type != at::ScalarType::Float8_e5m2 &&
       k_type != at::ScalarType::Float8_e4m3fn && !is_int4_kv) {
     TORCH_CHECK(
@@ -222,8 +221,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
         ")");
     // block_table_ is the paged-KV optional; is_paged is assigned later.
     TORCH_CHECK(
-        block_table_.has_value(),
-        "int4 KV M1 requires paged KV (block_table)");
+        block_table_.has_value(), "int4 KV M1 requires paged KV (block_table)");
     // Prefill / mix_batch not in M1 slice — decode-only vertical.
     TORCH_CHECK(
         max_seqlen_q == 1,
@@ -486,8 +484,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
     }
 
     // R6 Phase A: int4 Cute deep-only split-K when VLLM_XPU_FA_INT4_SPLITK=1
-    // (default OFF). Uses num_splits_int4 — never fp16 get_num_splits (STOP_SPLITK_KEY).
-    // M1 always forces splits=1.
+    // (default OFF). Uses num_splits_int4 — never fp16 get_num_splits
+    // (STOP_SPLITK_KEY). M1 always forces splits=1.
     const bool int4_allow_splitk =
         is_int4_kv && vllm::xpu::fa_int4_splitk() &&
         !vllm::xpu::env_flag("VLLM_XPU_FA_INT4_M1_SYCL", /*default_on=*/false);

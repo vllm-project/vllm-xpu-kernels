@@ -166,7 +166,8 @@ inline int num_splits_int4(
   if (kv_tiles < kInt4DeepTiles) return 1;
 
   const int cores = std::max(1, num_xe_cores);
-  const int64_t streams = int64_t{std::max(1, batch)} * std::max(1, num_heads_kv);
+  const int64_t streams =
+      int64_t{std::max(1, batch)} * std::max(1, num_heads_kv);
   // Already fills Xe cores → splitting only adds ReduceSplitK.
   if (streams >= int64_t{cores}) return 1;
 

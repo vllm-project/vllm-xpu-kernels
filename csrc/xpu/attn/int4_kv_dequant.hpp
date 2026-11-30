@@ -22,11 +22,13 @@
 namespace vllm::xpu::int4_kv {
 
 inline constexpr int kInt4PackingFactor = 2;
-inline constexpr int kScalePadU8 = 4;  // sizeof(float) / sizeof(uint8_t)
+inline constexpr int kScalePadU8 = 4;      // sizeof(float) / sizeof(uint8_t)
 inline constexpr int kPackedHsHd128 = 64;  // hd=128 Cute int4 path
 
 /// Bytes of packed int4 data per head for logical head_size (e.g. 128 → 64).
-inline constexpr int packed_hs(int head_size) { return head_size / kInt4PackingFactor; }
+inline constexpr int packed_hs(int head_size) {
+  return head_size / kInt4PackingFactor;
+}
 
 /// Content bytes per (token, kv_head): [K|Ks|V|Vs] — 136 for D=128.
 inline constexpr int content_bytes(int head_size) {
@@ -38,7 +40,8 @@ struct ScaleZp {
   float zp;
 };
 
-/// Split packed scale float: zp in low 4 mantissa bits, scale with those bits cleared.
+/// Split packed scale float: zp in low 4 mantissa bits, scale with those bits
+/// cleared.
 inline ScaleZp unpack_scale_zp(float packed_scale) {
   uint32_t bits;
   static_assert(sizeof(float) == sizeof(uint32_t));
@@ -56,8 +59,8 @@ inline void unpack_nibbles(uint8_t packed, uint8_t& lo, uint8_t& hi) {
 }
 
 /// Dequantize one packed byte → two float values (even, odd lanes).
-inline void dequant_byte(uint8_t packed, float scale, float zp, float& even,
-                         float& odd) {
+inline void
+dequant_byte(uint8_t packed, float scale, float zp, float& even, float& odd) {
   uint8_t lo, hi;
   unpack_nibbles(packed, lo, hi);
   even = (static_cast<float>(lo) - zp) * scale;
@@ -65,8 +68,11 @@ inline void dequant_byte(uint8_t packed, float scale, float zp, float& even,
 }
 
 /// Expand ``packed_hs`` uint8 bytes into ``head_size`` floats (D=2*packed_hs).
-inline void dequant_head(const uint8_t* packed, int packed_hs_len, float packed_scale,
-                         float* out /* head_size */) {
+inline void dequant_head(
+    const uint8_t* packed,
+    int packed_hs_len,
+    float packed_scale,
+    float* out /* head_size */) {
   const ScaleZp sz = unpack_scale_zp(packed_scale);
   for (int i = 0; i < packed_hs_len; ++i) {
     float even, odd;
@@ -115,15 +121,18 @@ inline ElementOut dequant_lane(uint8_t packed_b, int d_pos, ScaleZp sz) {
 
 /// Sparse: lane from a packed-u8 row buffer at logical ``d_pos``.
 template <typename ElementOut>
-inline ElementOut dequant_lane_from_row(uint8_t const* packed_row, int d_pos,
-                                        ScaleZp sz) {
+inline ElementOut
+dequant_lane_from_row(uint8_t const* packed_row, int d_pos, ScaleZp sz) {
   return dequant_lane<ElementOut>(packed_row[d_pos >> 1], d_pos, sz);
 }
 
 /// Host/oracle only: full-row ElementOut expand. **Hot-path ban (JOB5).**
 template <typename ElementOut>
-inline void dequant_row_to(uint8_t const* packed, int packed_hs_len, ScaleZp sz,
-                           ElementOut* out /* head_size */) {
+inline void dequant_row_to(
+    uint8_t const* packed,
+    int packed_hs_len,
+    ScaleZp sz,
+    ElementOut* out /* head_size */) {
   for (int i = 0; i < packed_hs_len; ++i) {
     float even, odd;
     dequant_byte(packed[i], sz.scale, sz.zp, even, odd);

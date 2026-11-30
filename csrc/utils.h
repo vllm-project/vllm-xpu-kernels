@@ -121,12 +121,12 @@ static inline bool is_xe3p_arch(at::DeviceIndex device_index = -1) {
 #if defined(VLLM_XPU_HAS_INTEL_GPU_CRI) || defined(VLLM_XPU_HAS_INTEL_GPU_NVL_P)
   auto arch = get_device_architecture(device_index);
   return
-#ifdef VLLM_XPU_HAS_INTEL_GPU_CRI
+  #ifdef VLLM_XPU_HAS_INTEL_GPU_CRI
       arch == syclex::architecture::intel_gpu_cri ||
-#endif
-#ifdef VLLM_XPU_HAS_INTEL_GPU_NVL_P
+  #endif
+  #ifdef VLLM_XPU_HAS_INTEL_GPU_NVL_P
       arch == syclex::architecture::intel_gpu_nvl_p ||
-#endif
+  #endif
       false;
 #else
   (void)device_index;
@@ -181,13 +181,15 @@ static inline bool mhc_use_tf32() {
   return true;
 }
 
-/// Env flag: missing → ``default_on``; "0"/"false"/"off"/"no" → false; else true.
+/// Env flag: missing → ``default_on``; "0"/"false"/"off"/"no" → false; else
+/// true.
 static inline bool env_flag(const char* name, bool default_on) {
   auto env_val = getEnv(name);
   if (!env_val.has_value()) return default_on;
   auto value = env_val.value();
-  return !(value == "0" || value == "false" || value == "FALSE" ||
-           value == "off" || value == "OFF" || value == "no" || value == "NO");
+  return !(
+      value == "0" || value == "false" || value == "FALSE" || value == "off" ||
+      value == "OFF" || value == "no" || value == "NO");
 }
 
 /// R4/R5 Int4KV feature gates.
