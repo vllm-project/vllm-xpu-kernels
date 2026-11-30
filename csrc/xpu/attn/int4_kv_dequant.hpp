@@ -1,6 +1,6 @@
 /***************************************************************************************************
- * Copyright (C) 2025 — FA2 int4-KV greenfield (fork-local).
- * SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (C) 2025 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Shared INT4 per-token-head dequant helpers for Xe FA2.
  * Must match vLLM Triton write/read semantics in
