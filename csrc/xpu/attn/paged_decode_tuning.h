@@ -143,4 +143,45 @@ inline int num_splits(
   return best_splits;
 }
 
+// ---------------------------------------------------------------------------
+// R6 Phase A: int4-calibrated split-K (NOT a call-through to num_splits).
+// Deep-only: protect short KEY (STOP_SPLITK_KEY). Conservative attempt #1.
+// ---------------------------------------------------------------------------
+constexpr int kInt4DeepTokens = 8192;
+constexpr int kInt4DeepTiles = 2 * kMinTilesForSplit;  // 8
+constexpr int kInt4MaxSplits = 4;  // hard cap (fp16 allows 32)
+
+/// Int4 Cute decode splitter. Returns 1 unless seq is deep and the grid is
+/// under-occupied. Prefer fewer splits than fp16 (per-tile dequant FE tax).
+inline int num_splits_int4(
+    int /*head_dim*/,
+    int batch,
+    int /*num_heads_q*/,
+    int num_heads_kv,
+    int seqlen_k,
+    int kv_tiles,
+    int num_xe_cores) {
+  // Deep gate: short / KEY-length contexts stay splits=1.
+  if (seqlen_k < kInt4DeepTokens) return 1;
+  if (kv_tiles < kInt4DeepTiles) return 1;
+
+  const int cores = std::max(1, num_xe_cores);
+  const int64_t streams = int64_t{std::max(1, batch)} * std::max(1, num_heads_kv);
+  // Already fills Xe cores → splitting only adds ReduceSplitK.
+  if (streams >= int64_t{cores}) return 1;
+
+  // Int4-aware: coarser than fp16 (/12) → fewer splits (/16).
+  int splits_bw = std::max(1, kv_tiles / 16);
+  int splits_par =
+      std::max(1, static_cast<int>((int64_t{cores} + streams - 1) / streams));
+  int splits = std::max(splits_bw, splits_par);
+
+  splits = std::min(splits, kInt4MaxSplits);
+  splits = std::min(splits, std::max(1, kv_tiles));
+  // Keep ≥ kMinTilesForSplit tiles per split when possible.
+  int max_by_tiles = std::max(1, kv_tiles / kMinTilesForSplit);
+  splits = std::min(splits, max_by_tiles);
+  return std::max(1, splits);
+}
+
 }  // namespace vllm::xpu::paged_decode_tuning

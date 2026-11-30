@@ -33,7 +33,21 @@ KEEP tip before R5A: `4e5c0fa` (JOB9c KEY 58.94)
 | **STOP_TILE_ROW** | JOB8: full-row `load_packed_u8_row(64)` → KEY ~54→~7 | Env `2` clamped→1 |
 | **STOP_PACKED_FE** | JOB13b: TILE_FE=3 Cute copy KEY −26% Spec-OFF | Env `3` clamped→1; `PACKED_FE` ignored |
 | **STOP_LSC** | Unproven alone vs KEY≥58 | Default **OFF** |
-| **STOP_SPLITK_KEY** | fp16 splitter over-splits short KEY | Default **OFF** |
+| **STOP_SPLITK_KEY** | fp16 splitter over-splits short KEY | Default **OFF**; R6 uses `num_splits_int4` instead |
+
+## R6 (DESIGN-fa-int4-r6) — Phase A attempt #1
+
+Deep-only int4-calibrated split-K on KEEP tip FE (`TILE_FE=1`). No FE/LSC/PACKED changes.
+
+| Rule | Attempt #1 |
+|------|------------|
+| Gate | `seqlen_k < 8192` OR `kv_tiles < 8` → **splits=1** |
+| Cap | `≤ 4`; fewer than fp16 (`kv_tiles/16`) |
+| Saturation | `batch * Hkv ≥ num_xe_cores` → **1** |
+| Flag | `VLLM_XPU_FA_INT4_SPLITK` default **OFF** |
+| M1 | always splits=1 |
+
+Gates: Spec-OFF KEY ≥21.79 (JOB11); APPROX ≥58; deep ≥ JOB11; Oracle A splits=1 vs N.
 
 **XPU graph fix:** Int4KV uses `local_mem_size` / `local_accessor` instead of `work_group_scratch_memory` so muse boot with `VLLM_XPU_ENABLE_XPU_GRAPH=1` works (oneAPI < 2026.0 cannot capture WG-scratch kernels).
 
