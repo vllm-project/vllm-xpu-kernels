@@ -813,7 +813,7 @@ class top_k_per_row_decode_kernel {
   const int32_t* indices_;
 };
 
-// Delegate-based selection for wide rows (Intel BMG): one work-group per row.
+// Delegate-based selection for wide rows: one work-group per row.
 // top_k_per_row_decode/prefill route a call here where tryRun's dispatch rule
 // says it is faster. Rows of at least minDelegateLen(topK) columns run the
 // delegate select; shorter rows, and a row on which the select gives up (more
@@ -1765,18 +1765,28 @@ struct top_k_per_row_delegate_kernel {
   }
 };
 
-// Dispatch rule, measured on B70 (BMG-G31) over decode and prefill launches and
-// many value distributions: taken only where it was >= ~1.0x on all of them.
-// That is BMG-G31 only, topK in {512, 1024, 2048}, rows <= xeCores (one
-// work-group per row; many short rows in a wide tensor lose to the radix
-// kernels' ~5 groups per core) and minWidth(topK) <= width <= kMaxWidth (below,
-// clustered rows lose: the radix kernel finishes them in one histogram step).
+// Dispatch rule, from the device's capabilities only (no SKU list): taken where
+// it was >= ~1.0x over decode and prefill launches and many value
+// distributions. That is topK in {512, 1024, 2048}, rows <= maxRows(xeCores)
+// (one work-group per row, all resident at once; many short rows in a wide
+// tensor lose to the radix kernels' ~5 groups per core), minWidth(topK) <=
+// width <= kMaxWidth (below, clustered rows lose: the radix kernel finishes
+// them in one histogram step) and an arena that fits the core's SLM.
+static constexpr int64_t minWidth(int64_t topK) {
+  return topK <= 1024 ? 32768 : std::max<int64_t>(45056, 22 * topK);
+}
+
+static constexpr int64_t maxRows(int xeCores) { return xeCores; }
+
 struct DeviceCaps {
   int xeCores = 0;  // 0: the select is not taken on this device
   size_t localMemBytes = 0;
 };
 
 // Decided once per device index; read without a lock after the first call.
+// Needs only the Xe-core count (sub-group 32 and 512-wide work-groups are
+// already assumed by the radix kernels); whether the arena fits is checked per
+// launch.
 static const DeviceCaps& capsFor(int deviceIndex) {
   constexpr int kMaxDevices = 64;
   static DeviceCaps caps[kMaxDevices];
@@ -1786,11 +1796,8 @@ static const DeviceCaps& capsFor(int deviceIndex) {
   std::call_once(once[deviceIndex], [&] {
     namespace intel_info = sycl::ext::intel::info::device;
     const sycl::device device = c10::xpu::get_raw_device(deviceIndex);
-    if (::vllm::xpu::is_bmg_g31(deviceIndex) &&
-        device.has(sycl::aspect::ext_intel_gpu_slices) &&
-        device.has(sycl::aspect::ext_intel_gpu_subslices_per_slice) &&
-        device.get_info<sycl::info::device::max_work_group_size>() >=
-            static_cast<size_t>(kNumThreads)) {
+    if (device.has(sycl::aspect::ext_intel_gpu_slices) &&
+        device.has(sycl::aspect::ext_intel_gpu_subslices_per_slice)) {
       caps[deviceIndex].xeCores =
           static_cast<int>(device.get_info<intel_info::gpu_slices>()) *
           static_cast<int>(
@@ -1825,8 +1832,8 @@ static bool tryRun(
     return false;
   const int64_t width = logits.size(1);
   const DeviceCaps& caps = capsFor(logits.device().index());
-  if (width < (topK <= 1024 ? 32768 : std::max<int64_t>(45056, 22 * topK)) ||
-      width > kMaxWidth || numRows > caps.xeCores)
+  if (width < minWidth(topK) || width > kMaxWidth ||
+      numRows > maxRows(caps.xeCores))
     return false;
   if (indices.device() != logits.device() ||
       indices.scalar_type() != at::kInt || indices.dim() != 2 ||
@@ -1899,7 +1906,7 @@ void top_k_per_row_decode(
   TORCH_CHECK(indices.size(0) == numRows);
   TORCH_CHECK(indices.size(1) == topK);
 
-  // Wide rows on BMG: delegate-based selection.
+  // Wide rows: delegate-based selection where the device supports it.
   if (vllm::delegate_topk::tryRun<false>(
           logits, seqLens, seqLens, indices, numRows, stride0, topK, next_n))
     return;
@@ -2048,7 +2055,7 @@ void top_k_per_row_prefill(
   TORCH_CHECK(indices.size(0) == numRows);
   TORCH_CHECK(indices.size(1) == topK);
 
-  // Wide rows on BMG: delegate-based selection.
+  // Wide rows: delegate-based selection where the device supports it.
   if (vllm::delegate_topk::tryRun<true>(
           logits, rowStarts, rowEnds, indices, numRows, stride0, topK, 1))
     return;
