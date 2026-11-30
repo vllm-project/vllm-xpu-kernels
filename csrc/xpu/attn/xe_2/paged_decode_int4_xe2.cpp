@@ -1,6 +1,6 @@
 /***************************************************************************************************
- * Copyright (C) 2025 — FA2 int4-KV greenfield (fork-local).
- * SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (C) 2025 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Host launcher for M1 xe_2 int4 paged_decode (hd=128, block=64 policy).
  **************************************************************************************************/
