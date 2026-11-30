@@ -23,13 +23,13 @@ MINI_PYTEST_PARAMS = {
 
 # Test parameters
 NUM_ROWS = [1, 32, 2050, 8239]
-TOP_K_VALUES = [2048, 3000]
+TOP_K_VALUES = [512, 1024, 2048, 3000]
 BATCH_SIZE = [1, 2, 512]
 NEXT_N = [1, 8]
 DATA_GENERATION = ["random", "10LSBits"]
 # > 200 * 1000 to test split work,
 # only use for large vocab test
-VOCAB_SIZE = [300000]
+VOCAB_SIZE = [250000, 300000]
 
 
 def create_random_logits(
@@ -274,3 +274,36 @@ def test_top_k_per_row_decode_large_vocab_size(
     data_generation = "random"
     _run_top_k_per_row_decode_test(top_k, batch_size, next_n, vocab_size,
                                    data_generation)
+
+
+@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@pytest.mark.parametrize("prefill", [False, True])
+@torch.inference_mode()
+def test_top_k_per_row_wide_rows(top_k: int, prefill: bool) -> None:
+    """Few wide rows: the shape served by the delegate select where the
+    device supports it (else the radix kernels). Prefill uses misaligned
+    row starts; checks unique, in-range indices with exact top-k values."""
+    torch.set_default_device("xpu")
+    num_rows, width = 4, 65536
+    torch.manual_seed(0)
+    logits = torch.randn(num_rows, width, dtype=torch.float32)
+    step = 3 if prefill else 0
+    starts = torch.arange(num_rows, dtype=torch.int32) * step
+    ends = torch.full((num_rows,), width, dtype=torch.int32)
+    indices = torch.empty((num_rows, top_k), dtype=torch.int32)
+    if prefill:
+        topk_per_row_prefill(logits, starts, ends, indices, num_rows, top_k)
+    else:
+        topk_per_row_decode(logits, 1, ends, indices, num_rows, top_k)
+    for r in range(num_rows):
+        s = int(starts[r])
+        window = logits[r, s:]
+        idx = indices[r].long()
+        assert idx.unique().numel() == top_k
+        assert int(idx.min()) >= 0 and int(idx.max()) < window.numel()
+        torch.testing.assert_close(
+            window[idx].sort(descending=True).values,
+            window.topk(top_k).values,
+            rtol=0,
+            atol=0,
+        )
