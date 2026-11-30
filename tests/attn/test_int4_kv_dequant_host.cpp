@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Host-only smoke for int4_kv_dequant.hpp (no SYCL / no GPU).
- * Build: g++ -std=c++17 -I../.. -o test_int4_dequant test_int4_kv_dequant_host.cpp && ./test_int4_dequant
+ * Build: g++ -std=c++17 -I../.. -o test_int4_dequant
+ *test_int4_kv_dequant_host.cpp && ./test_int4_dequant
  **************************************************************************************************/
 
 #include "csrc/xpu/attn/int4_kv_dequant.hpp"
@@ -57,8 +58,9 @@ int main() {
   load_packed_u8_row(head.data(), loaded.data(), 64);
   assert(loaded[0] == packed);
   assert(std::fabs(dequant_lane<float>(loaded[0], 0, sz) - even) < 1e-5f);
-  assert(std::fabs(dequant_lane_from_row<float>(loaded.data(), 1, sz) - odd) <
-         1e-5f);
+  assert(
+      std::fabs(dequant_lane_from_row<float>(loaded.data(), 1, sz) - odd) <
+      1e-5f);
   // Host-only full-row expand (banned on device hot path)
   std::vector<float> row_out(128, 0.f);
   dequant_row_to(loaded.data(), 64, sz, row_out.data());

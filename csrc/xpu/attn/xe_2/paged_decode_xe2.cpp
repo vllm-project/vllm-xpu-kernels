@@ -13,7 +13,8 @@ using namespace cute;
 
 namespace {
 
-/// Debug rollback: force M1 scalar SYCL int4 decode (VLLM_XPU_FA_INT4_M1_SYCL=1).
+/// Debug rollback: force M1 scalar SYCL int4 decode
+/// (VLLM_XPU_FA_INT4_M1_SYCL=1).
 bool force_int4_m1_sycl() {
   auto env_value = getEnv("VLLM_XPU_FA_INT4_M1_SYCL");
   if (!env_value.has_value()) return false;
@@ -62,9 +63,7 @@ void cutlass_paged_decode_xe2(
     TORCH_CHECK(
         is_paged && is_varlen,
         "int4 paged_decode requires paged varlen layout");
-    TORCH_CHECK(
-        !is_sink,
-        "int4 paged_decode M1 does not support softmax sink");
+    TORCH_CHECK(!is_sink, "int4 paged_decode M1 does not support softmax sink");
     TORCH_CHECK(
         num_kv_splits <= 1,
         "int4 paged_decode M1 does not support split-K (num_kv_splits=",
@@ -196,8 +195,7 @@ void cutlass_paged_decode_impl(
     TORCH_CHECK(
         is_paged && is_varlen,
         "int4 paged_decode requires paged varlen layout");
-    TORCH_CHECK(
-        !is_sink, "int4 paged_decode does not support softmax sink");
+    TORCH_CHECK(!is_sink, "int4 paged_decode does not support softmax sink");
     // R6 Phase A: Cute Int4KV allows splits>1 (ReduceSplitK) when
     // VLLM_XPU_FA_INT4_SPLITK=1 (deep-only num_splits_int4). M1 rejects above.
     if (!vllm::xpu::fa_int4_splitk()) {
@@ -264,9 +262,10 @@ void cutlass_paged_decode_impl(
         "int4 Cute paged_decode requires block_size multiple of 64, got ",
         block_size);
     TORCH_CHECK(
-        k_scale->sizes() ==
-                at::IntArrayRef(
-                    {key_cache.size(0), key_cache.size(1), key_cache.size(2)}) &&
+        k_scale->sizes() == at::IntArrayRef(
+                                {key_cache.size(0),
+                                 key_cache.size(1),
+                                 key_cache.size(2)}) &&
             v_scale->sizes() == k_scale->sizes(),
         "int4 scales must be [blocks, block_size, Hkv]");
   }

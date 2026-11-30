@@ -155,13 +155,15 @@ static inline bool mhc_use_tf32() {
   return true;
 }
 
-/// Env flag: missing → ``default_on``; "0"/"false"/"off"/"no" → false; else true.
+/// Env flag: missing → ``default_on``; "0"/"false"/"off"/"no" → false; else
+/// true.
 static inline bool env_flag(const char* name, bool default_on) {
   auto env_val = getEnv(name);
   if (!env_val.has_value()) return default_on;
   auto value = env_val.value();
-  return !(value == "0" || value == "false" || value == "FALSE" ||
-           value == "off" || value == "OFF" || value == "no" || value == "NO");
+  return !(
+      value == "0" || value == "false" || value == "FALSE" || value == "off" ||
+      value == "OFF" || value == "no" || value == "NO");
 }
 
 /// R4/R5 Int4KV feature gates.
