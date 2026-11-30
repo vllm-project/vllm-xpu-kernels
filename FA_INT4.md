@@ -7,7 +7,7 @@ Pinned upstream clone SHA at clone time: see `PINNED_SHA.txt`.
 | Piece | Status |
 |-------|--------|
 | `csrc/xpu/attn/int4_kv_dequant.hpp` | **Landed** — sparse lane + R5 needed-byte u32 helpers; soft-prefetch deleted (JOB5) |
-| `DecodeFwdMainloop::Int4KV` | **R5A#2** — tip scalar+hoist; TILE_FE=3 / PACKED_FE = Cute `make_block_2d_copy_B` on packed_hs; STOP_TILE_ROW; LSC/SPLITK OFF |
+| `DecodeFwdMainloop::Int4KV` | tip scalar+hoist KEEP; **STOP_PACKED_FE** / STOP_TILE_ROW; LSC/SPLITK OFF |
 | Host dispatch (`paged_decode_xe2.cpp`) | **Cute hot path** for uint8 KV + per-token-head scales (hd=128, block%64) |
 | M1 SYCL `paged_decode_int4.hpp` | **Rollback only** — `VLLM_XPU_FA_INT4_M1_SYCL=1` (A/B unchanged); splits≤1 |
 | `flash_api.cpp` | Byte KV allowed; decode-only; split-K gated by `VLLM_XPU_FA_INT4_SPLITK` |
@@ -42,10 +42,10 @@ g++ -std=c++17 -I. -o /tmp/test_int4_dequant tests/attn/test_int4_kv_dequant_hos
 |-----|---------|--------|
 | `VLLM_XPU_FA_INT4=1` | (vLLM) | vLLM routes int4 FA (Python) |
 | `VLLM_XPU_FA_INT4_M1_SYCL=1` | OFF | Force M1 scalar SYCL decode (oracle / A/B); splits forced to 1 |
-| `VLLM_XPU_FA_INT4_TILE_FE` | **1** | `0`/`1` = scalar+hoist (KEEP). **`2` clamped→1**. **`3`** = R5A#2 Cute packed TiledCopy |
-| `VLLM_XPU_FA_INT4_PACKED_FE` | **OFF** | Alias of TILE_FE=3 (`make_block_2d_copy_B` on packed_hs=64; not full-row memcpy) |
-| `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **OFF** | Cute `XE_PREFETCH_2D` / `%%null`. **STOP_LSC** — leave OFF this job |
-| `VLLM_XPU_FA_INT4_SPLITK` | **OFF** | **STOP_SPLITK_KEY** — leave OFF this job |
+| `VLLM_XPU_FA_INT4_TILE_FE` | **1** | `0`/`1` = scalar+hoist (KEEP). **`2`/`3` clamped→1** — STOP_TILE_ROW / **STOP_PACKED_FE** |
+| `VLLM_XPU_FA_INT4_PACKED_FE` | ignored | **STOP_PACKED_FE** (JOB13b KEY 15.16 vs 20.59) — forces tip FE |
+| `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **OFF** | **STOP_LSC** |
+| `VLLM_XPU_FA_INT4_SPLITK` | **OFF** | **STOP_SPLITK_KEY** |
 | (default kernels) | | Cute/DPAS Int4KV dequant FE |
 
 **XPU graph:** Int4KV launches use `local_accessor` SLM (`compat::local_mem_size`), not `work_group_scratch_memory`, so `VLLM_XPU_ENABLE_XPU_GRAPH=1` works on oneAPI < 2026.0. Enabling `SPLITK=1` still uses the graph-safe local_mem path.

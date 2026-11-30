@@ -18,22 +18,20 @@ KEEP tip before R5A: `4e5c0fa` (JOB9c KEY 58.94)
 - `f189edf` dropped soft-prefetch; `9494265` scale-hoist only → JOB6 PASS KEY ~54–57.
 - **Bans:** never hot-path `dequant_row_to`; never sink-memcpy soft-prefetch.
 
-## R5 (DESIGN-fa-int4-r5) — Phase A
+## R5 (DESIGN-fa-int4-r5) — Phase A STOP (2 attempts)
 
-| Phase | What | Flag (defaults) |
-|-------|------|-----------------|
-| **A#1** | Needed-byte u32 FE — JOB12b **FLAT** vs TILE=1 Spec-OFF | retired as win path |
-| **A#2** | Cute `make_block_2d_copy_B` on packed_hs=64 + MMA-lane `dequant_lane` | `TILE_FE` **1**; opt-in **`3`** / `PACKED_FE=1` |
-| **B** | LSC — not this job | `LSC_PREFETCH` **OFF** |
-| **C** | Split-K — not this job | `SPLITK` **OFF** |
+| Phase | What | Verdict |
+|-------|------|---------|
+| **A#1** | Needed-byte u32 FE | JOB12b **FLAT** (20.09 vs 20.04) |
+| **A#2** | Cute `make_block_2d_copy_B` packed_hs=64 | JOB13b **REGRESS** Spec-OFF KEY 15.16 vs TILE=1 20.59 (−26%) |
+| **B/C** | LSC / SPLITK | still **OFF** |
 
-**R5A#2 FE:** one XE_LOAD_2D packed K tile per K; V per-VV packed slice matching PV tile; scale-hoist + `dequant_lane` only. Never `load_packed_u8_row(64)` / `dequant_row_to` / sink-prefetch. Default tip stays level 1 until KEY≥58.
-
-### JOB7/8 STOP carry-forward
+### STOP tags
 
 | Tag | Evidence | Action |
 |-----|----------|--------|
-| **STOP_TILE_ROW** | JOB8: full-row `load_packed_u8_row(64)` → KEY ~54→~7 | Env `2` clamped; hot path gone |
+| **STOP_TILE_ROW** | JOB8: full-row `load_packed_u8_row(64)` → KEY ~54→~7 | Env `2` clamped→1 |
+| **STOP_PACKED_FE** | JOB13b: TILE_FE=3 Cute copy KEY −26% Spec-OFF | Env `3` clamped→1; `PACKED_FE` ignored |
 | **STOP_LSC** | Unproven alone vs KEY≥58 | Default **OFF** |
 | **STOP_SPLITK_KEY** | fp16 splitter over-splits short KEY | Default **OFF** |
 
