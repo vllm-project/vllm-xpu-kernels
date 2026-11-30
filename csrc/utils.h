@@ -191,9 +191,9 @@ static inline bool env_flag(const char* name, bool default_on) {
 }
 
 /// R4/R5 Int4KV feature gates.
-/// TILE_FE: 0=scalar+hoist, 1=alias of 0 (default tip KEEP),
-/// 2=STOP_TILE_ROW (clamped→1), 3=R5 packed needed-byte FE (opt-in).
-/// PACKED_FE=1 aliases level 3. LSC/SPLITK default OFF.
+/// TILE_FE: 0=scalar+hoist, 1=alias of 0 (default tip KEEP).
+/// 2=STOP_TILE_ROW (clamped→1); 3=STOP_PACKED_FE (JOB13b KEY −26%, clamped→1).
+/// PACKED_FE ignored (forces tip FE). LSC/SPLITK default OFF.
 static inline int fa_int4_tile_fe_level() {
   auto env_val = getEnv("VLLM_XPU_FA_INT4_TILE_FE");
   if (!env_val.has_value()) return 1;  // default tip = scalar alias
@@ -201,17 +201,13 @@ static inline int fa_int4_tile_fe_level() {
   if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" ||
       v == "no" || v == "NO")
     return 0;
-  if (v == "3") return 3;  // R5 Phase A packed FE
-  // "2" retired (JOB8 STOP_TILE_ROW); treat as KEY-safe alias of 1.
+  // "2" STOP_TILE_ROW (JOB8); "3" STOP_PACKED_FE (JOB13b) → tip alias.
   return 1;
 }
 /// True when level != 0 (legacy bool callers).
 static inline bool fa_int4_tile_fe() { return fa_int4_tile_fe_level() != 0; }
-/// R5 Phase A: needed-byte u32 vector FE (not full-row). Default OFF.
-static inline bool fa_int4_packed_fe() {
-  if (fa_int4_tile_fe_level() >= 3) return true;
-  return env_flag("VLLM_XPU_FA_INT4_PACKED_FE", /*default_on=*/false);
-}
+/// R5 Phase A STOP_PACKED_FE: always tip FE (ignore env / TILE_FE=3).
+static inline bool fa_int4_packed_fe() { return false; }
 static inline bool fa_int4_lsc_prefetch() {
   return env_flag("VLLM_XPU_FA_INT4_LSC_PREFETCH", /*default_on=*/false);
 }
