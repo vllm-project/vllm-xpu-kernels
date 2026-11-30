@@ -4,7 +4,8 @@
  *
  * M1 vertical slice: paged decode with in-kernel int4 per-token-head dequant.
  * Scope: head_size=128, block_size multiple of 64 (policy target block=64),
- * Q in fp16/bf16, GQA, causal decode (q_len typically 1), optional local window.
+ * Q in fp16/bf16, GQA, causal decode (q_len typically 1), optional local
+ *window.
  *
  * Correctness-first SYCL path (not Cute/DPAS). Hot path is DecodeFwdMainloop
  * Int4KV; keep this launcher behind VLLM_XPU_FA_INT4_M1_SYCL=1 for A/B.
@@ -30,12 +31,12 @@ static_assert(kHeadSize % kWgSize == 0);
 inline constexpr int kDimsPerWi = kHeadSize / kWgSize;
 
 struct Int4DecodeParams {
-  const void* query;       // ElementQ [total_q, Hq, 128]
-  const uint8_t* key;      // [blocks, block_size, Hkv, 64]
-  const uint8_t* value;    // [blocks, block_size, Hkv, 64]
-  const float* k_scale;    // [blocks, block_size, Hkv] packed scale+zp
-  const float* v_scale;    // [blocks, block_size, Hkv]
-  void* out;               // ElementQ [total_q, Hq, 128]
+  const void* query;           // ElementQ [total_q, Hq, 128]
+  const uint8_t* key;          // [blocks, block_size, Hkv, 64]
+  const uint8_t* value;        // [blocks, block_size, Hkv, 64]
+  const float* k_scale;        // [blocks, block_size, Hkv] packed scale+zp
+  const float* v_scale;        // [blocks, block_size, Hkv]
+  void* out;                   // ElementQ [total_q, Hq, 128]
   const int32_t* block_table;  // [batch, max_blocks]
   const int32_t* cu_seqlens_q;
   const int32_t* seqused_k;  // [batch] KV lengths
@@ -134,26 +135,28 @@ struct PagedDecodeInt4Kernel {
       const int page_idx = pos / p.block_size;
       const int slot = pos - page_idx * p.block_size;
       const int32_t block_id =
-          p.block_table[static_cast<int64_t>(batch) * p.bt_stride_batch +
-                        page_idx];
+          p.block_table
+              [static_cast<int64_t>(batch) * p.bt_stride_batch + page_idx];
 
       const float packed_sk =
-          p.k_scale[static_cast<int64_t>(block_id) * p.ks_stride_page +
-                    static_cast<int64_t>(slot) * p.ks_stride_seq +
-                    static_cast<int64_t>(kv_head) * p.ks_stride_heads];
+          p.k_scale
+              [static_cast<int64_t>(block_id) * p.ks_stride_page +
+               static_cast<int64_t>(slot) * p.ks_stride_seq +
+               static_cast<int64_t>(kv_head) * p.ks_stride_heads];
       const float packed_sv =
-          p.v_scale[static_cast<int64_t>(block_id) * p.vs_stride_page +
-                    static_cast<int64_t>(slot) * p.vs_stride_seq +
-                    static_cast<int64_t>(kv_head) * p.vs_stride_heads];
+          p.v_scale
+              [static_cast<int64_t>(block_id) * p.vs_stride_page +
+               static_cast<int64_t>(slot) * p.vs_stride_seq +
+               static_cast<int64_t>(kv_head) * p.vs_stride_heads];
 
-      const uint8_t* k_row =
-          p.key + static_cast<int64_t>(block_id) * p.k_stride_page +
-          static_cast<int64_t>(slot) * p.k_stride_seq +
-          static_cast<int64_t>(kv_head) * p.k_stride_heads;
-      const uint8_t* v_row =
-          p.value + static_cast<int64_t>(block_id) * p.v_stride_page +
-          static_cast<int64_t>(slot) * p.v_stride_seq +
-          static_cast<int64_t>(kv_head) * p.v_stride_heads;
+      const uint8_t* k_row = p.key +
+                             static_cast<int64_t>(block_id) * p.k_stride_page +
+                             static_cast<int64_t>(slot) * p.k_stride_seq +
+                             static_cast<int64_t>(kv_head) * p.k_stride_heads;
+      const uint8_t* v_row = p.value +
+                             static_cast<int64_t>(block_id) * p.v_stride_page +
+                             static_cast<int64_t>(slot) * p.v_stride_seq +
+                             static_cast<int64_t>(kv_head) * p.v_stride_heads;
 
       const ScaleZp sk = unpack_scale_zp(packed_sk);
       const ScaleZp sv = unpack_scale_zp(packed_sv);
@@ -201,11 +204,10 @@ struct PagedDecodeInt4Kernel {
 };
 
 template <typename ElementQ>
-inline void launch_paged_decode_int4(sycl::queue& queue,
-                                     const Int4DecodeParams& params) {
-  const size_t n_wg =
-      static_cast<size_t>(params.batch_size) *
-      static_cast<size_t>(params.num_heads_q);
+inline void
+launch_paged_decode_int4(sycl::queue& queue, const Int4DecodeParams& params) {
+  const size_t n_wg = static_cast<size_t>(params.batch_size) *
+                      static_cast<size_t>(params.num_heads_q);
   queue.submit([&](sycl::handler& cgh) {
     PagedDecodeInt4Kernel<ElementQ> kn{params};
     cgh.parallel_for(
