@@ -1,4 +1,7 @@
 /***************************************************************************************************
+ * Copyright (C) 2025 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * Host-only smoke for int4_kv_dequant.hpp (no SYCL / no GPU).
  * Build: g++ -std=c++17 -I../.. -o test_int4_dequant test_int4_kv_dequant_host.cpp && ./test_int4_dequant
  **************************************************************************************************/

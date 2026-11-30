@@ -1,6 +1,6 @@
 /***************************************************************************************************
- * Copyright (C) 2025 — FA2 int4-KV greenfield (fork-local).
- * SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (C) 2025 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
  * M1 vertical slice: paged decode with in-kernel int4 per-token-head dequant.
  * Scope: head_size=128, block_size multiple of 64 (policy target block=64),
