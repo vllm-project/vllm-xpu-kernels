@@ -45,7 +45,7 @@ g++ -std=c++17 -I. -o /tmp/test_int4_dequant tests/attn/test_int4_kv_dequant_hos
 | `VLLM_XPU_FA_INT4_TILE_FE` | **1** | `0`/`1` = scalar+hoist (KEEP). **`2`/`3` clamped→1** — STOP_TILE_ROW / **STOP_PACKED_FE** |
 | `VLLM_XPU_FA_INT4_PACKED_FE` | ignored | **STOP_PACKED_FE** (JOB13b KEY 15.16 vs 20.59) — forces tip FE |
 | `VLLM_XPU_FA_INT4_LSC_PREFETCH` | **OFF** | **STOP_LSC** |
-| `VLLM_XPU_FA_INT4_SPLITK` | **OFF** | **STOP_SPLITK_KEY** |
+| `VLLM_XPU_FA_INT4_SPLITK` | **OFF** | R6 deep-only `num_splits_int4` (seq≥8k, tiles≥8, cap≤4). Short KEY stays 1. M1 always 1 |
 | (default kernels) | | Cute/DPAS Int4KV dequant FE |
 
 **XPU graph:** Int4KV launches use `local_accessor` SLM (`compat::local_mem_size`), not `work_group_scratch_memory`, so `VLLM_XPU_ENABLE_XPU_GRAPH=1` works on oneAPI < 2026.0. Enabling `SPLITK=1` still uses the graph-safe local_mem path.
