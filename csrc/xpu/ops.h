@@ -472,6 +472,12 @@ void fused_input_norm(
     torch::Tensor& weight,
     torch::Tensor& bias);
 
+void bf16_decode_gemv(
+    torch::Tensor& out,
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const c10::optional<torch::Tensor>& bias);
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compact_sampling_mask(
     const torch::Tensor& logits,
     const torch::Tensor& cu_num_logits,

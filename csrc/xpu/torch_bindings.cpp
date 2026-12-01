@@ -419,6 +419,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "vmm_tensor_from_ptr(int ptr, int num_bytes, int device_index) -> "
       "Tensor");
   xpu_ops.impl("vmm_tensor_from_ptr", &vmm_tensor_from_ptr);
+
+  xpu_ops.def(
+      "bf16_decode_gemv(Tensor(a!) out, Tensor input, Tensor weight, "
+      "Tensor? bias) -> ()");
+  xpu_ops.impl("bf16_decode_gemv", torch::kXPU, &bf16_decode_gemv);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
