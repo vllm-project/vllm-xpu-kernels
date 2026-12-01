@@ -474,11 +474,13 @@ def test_xe_grouped_gemm_mxfp4(m, n, k, e, topk, dtype, has_bias):
         ("mxfp4", 2048, 32, 64),
     ],
 )
-def test_xe_grouped_gemm_scale_pitch(weight_format, k, group_size,
+def test_xe_grouped_gemm_scale_pitch(monkeypatch, weight_format, k, group_size,
                                      scale_pitch_bytes):
     """Check INT4/MXFP4 grouped GEMM across scale row pitches on Xe2."""
     if not torch.xpu.is_available():
         pytest.skip("XPU required")
+    # Force CUTLASS so this test continues to guard CUTLASS scale-pitch logic.
+    monkeypatch.setenv("VLLM_XPU_MOE_DECODE_GEMV", "0")
 
     seed_everything(7)
     num_experts, m, n = 2, 1, 256
@@ -860,3 +862,193 @@ def test_xe_grouped_gemm_nvfp4(m, n, k, e, topk, dtype, has_bias):
 
     atol = max(2e-2, float(ref.abs().max()) * 2e-2)
     torch.testing.assert_close(output, ref, rtol=2e-2, atol=atol)
+
+
+def _ref_fp4_grouped_gemm(weight_format, input_A, input_B, scale_B, bias,
+                          num_rows_per_expert, n, k, dtype):
+    group_size = 16 if weight_format == "nvfp4" else 32
+    lut = torch.tensor(_E2M1_TABLE, dtype=torch.float32, device=DEVICE)
+    b_u8 = input_B.view(torch.uint8)
+    out = torch.zeros((input_A.shape[0], n), dtype=dtype, device=DEVICE)
+    pre = 0
+    for i in range(num_rows_per_expert.numel()):
+        r = int(num_rows_per_expert[i].item())
+        if r == 0:
+            continue
+        inp = input_A[pre:pre + r].to(torch.float32)
+        b_packed = b_u8[i].to(torch.int64)
+        lo = lut[b_packed & 0xF]
+        hi = lut[(b_packed >> 4) & 0xF]
+        w = torch.stack([lo, hi], dim=-1).reshape(n, k // group_size,
+                                                  group_size)
+        if weight_format == "nvfp4":
+            sc = scale_B[i].to(torch.float32).unsqueeze(-1)
+        else:
+            sc = torch.exp2(scale_B[i].to(torch.float32) - 127.0).unsqueeze(-1)
+        wei = (w * sc).reshape(n, k)
+        y = inp @ wei.t()
+        if bias is not None:
+            y = y + bias[i].to(torch.float32)
+        out[pre:pre + r] = y.to(dtype)
+        pre += r
+    return out
+
+
+@pytest.mark.parametrize("weight_format", ["nvfp4", "mxfp4"])
+@pytest.mark.parametrize(
+    "e,n,k,row_pattern",
+    [
+        # Inkling-2-Mini single-stream decode (8 experts x 1 row)
+        (128, 2304, 1152, [1] * 8),
+        (128, 2304, 2304, [1] * 8),
+        # E > 128 (multi-chunk active-expert scan)
+        (256, 512, 1152, [1] * 8),
+        # Stacked multi-row experts (MC=4 path, e.g. topk<=4 or hot experts)
+        (128, 2304, 1152, [8]),
+        (128, 2304, 1152, [4, 4]),
+        (16, 256, 96, [2, 3, 1]),
+        # Tail N (% 8 == 0, not % 32 == 0) + padding rows + empty experts
+        (16, 120, 96, [1, 2]),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16],
+                         ids=format_tc)
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_xe_moe_decode_gemv_fp4(monkeypatch, weight_format, e, n, k,
+                                row_pattern, dtype, has_bias):
+    """128-GRF NVFP4/MXFP4 decode GEMV parity vs FP32 ref and CUTLASS."""
+    if not torch.xpu.is_available():
+        pytest.skip("XPU required")
+    seed_everything(11)
+    active_rows = sum(row_pattern)
+    # Include trailing padding row on the last case to test untouched tail.
+    total_m = active_rows + (1 if n == 120 else 0)
+    group_size = 16 if weight_format == "nvfp4" else 32
+
+    input_A = torch.randn((total_m, k), dtype=dtype,
+                          device=DEVICE).contiguous() / 10
+    b_raw = torch.randint(0,
+                          256, (e, n, k // 2),
+                          dtype=torch.uint8,
+                          device=DEVICE).contiguous()
+    if weight_format == "nvfp4":
+        input_B = b_raw
+        scale_B = torch.randint(40,
+                                72, (e, n, k // group_size),
+                                dtype=torch.uint8,
+                                device=DEVICE).view(
+                                    torch.float8_e4m3fn).contiguous()
+    else:
+        input_B = b_raw.view(torch.float4_e2m1fn_x2)
+        scale_B = torch.randint(120,
+                                128, (e, n, k // group_size),
+                                dtype=torch.uint8,
+                                device=DEVICE).contiguous()
+
+    bias = (torch.randn((e, n), dtype=dtype, device=DEVICE).contiguous() /
+            10 if has_bias else None)
+    num_rows_per_expert = torch.zeros(e, device=DEVICE, dtype=torch.int32)
+    stride = max(1, e // max(len(row_pattern), 1))
+    for idx, cnt in enumerate(row_pattern):
+        num_rows_per_expert[idx * stride] = cnt
+
+    sentinel = 123.0
+    out_gemv = torch.full((total_m, n), sentinel, dtype=dtype, device=DEVICE)
+    monkeypatch.setenv("VLLM_XPU_MOE_DECODE_GEMV", "1")
+    monkeypatch.setenv("VLLM_XPU_MOE_DECODE_GEMV_MAX_ROWS", "8")
+    cutlass_grouped_gemm_xe2(input_A, input_B, scale_B, bias, out_gemv,
+                             num_rows_per_expert, n, k, e)
+
+    ref = _ref_fp4_grouped_gemm(weight_format, input_A, input_B, scale_B, bias,
+                                num_rows_per_expert, n, k, dtype)
+    atol = max(2e-2, float(ref[:active_rows].abs().max()) * 2e-2)
+    torch.testing.assert_close(out_gemv[:active_rows],
+                               ref[:active_rows],
+                               rtol=2e-2,
+                               atol=atol)
+    if total_m > active_rows:
+        assert torch.all(out_gemv[active_rows:] == sentinel)
+
+    # Also verify in-process parity against CUTLASS when GEMV is disabled.
+    out_cutlass = torch.full((total_m, n),
+                             sentinel,
+                             dtype=dtype,
+                             device=DEVICE)
+    monkeypatch.setenv("VLLM_XPU_MOE_DECODE_GEMV", "0")
+    cutlass_grouped_gemm_xe2(input_A, input_B, scale_B, bias, out_cutlass,
+                             num_rows_per_expert, n, k, e)
+    torch.testing.assert_close(out_gemv[:active_rows],
+                               out_cutlass[:active_rows],
+                               rtol=2e-2,
+                               atol=atol)
+
+
+def test_xe_moe_decode_gemv_validation_passthrough(monkeypatch):
+    """Invalid inputs must fall through to CUTLASS TORCH_CHECKs (no OOB)."""
+    if not torch.xpu.is_available():
+        pytest.skip("XPU required")
+    monkeypatch.setenv("VLLM_XPU_MOE_DECODE_GEMV", "1")
+    e, n, k, m = 4, 256, 128, 4
+    a = torch.randn((m, k), dtype=torch.bfloat16, device=DEVICE)
+    b = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8,
+                      device=DEVICE).view(torch.float4_e2m1fn_x2)
+    s = torch.randint(120, 128, (e, n, k // 32), dtype=torch.uint8,
+                      device=DEVICE)
+    rows = torch.tensor([1, 1, 1, 1], dtype=torch.int32, device=DEVICE)
+    d = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
+
+    # 1D bias must be rejected (CUTLASS requires 2D [E, N]).
+    bad_bias = torch.zeros((n, ), dtype=torch.bfloat16, device=DEVICE)
+    with pytest.raises(RuntimeError):
+        cutlass_grouped_gemm_xe2(a, b, s, bad_bias, d, rows, n, k, e)
+
+    # Bare uint8 weights + uint8 scales must not silently run as MXFP4.
+    with pytest.raises(RuntimeError):
+        cutlass_grouped_gemm_xe2(a, b.view(torch.uint8), s, None, d, rows, n,
+                                 k, e)
+
+
+@pytest.mark.parametrize("weight_format", ["nvfp4", "mxfp4"])
+def test_xe_moe_decode_gemv_xpu_graph_replay(monkeypatch, weight_format):
+    """XPU graph replay with changing routing must be bitwise equal to eager."""
+    if not torch.xpu.is_available() or not hasattr(torch.xpu, "XPUGraph"):
+        pytest.skip("XPU Graph required")
+    monkeypatch.setenv("VLLM_XPU_MOE_DECODE_GEMV", "1")
+    seed_everything(13)
+    e, n, k, m = 32, 256, 256, 8
+    group_size = 16 if weight_format == "nvfp4" else 32
+    a = torch.randn((m, k), dtype=torch.bfloat16, device=DEVICE) / 10
+    b_raw = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8,
+                          device=DEVICE)
+    if weight_format == "nvfp4":
+        b = b_raw
+        s = torch.randint(40, 72, (e, n, k // group_size), dtype=torch.uint8,
+                          device=DEVICE).view(torch.float8_e4m3fn)
+    else:
+        b = b_raw.view(torch.float4_e2m1fn_x2)
+        s = torch.randint(120, 128, (e, n, k // group_size), dtype=torch.uint8,
+                          device=DEVICE)
+
+    rows = torch.zeros(e, dtype=torch.int32, device=DEVICE)
+    rows[:8] = 1
+    out_g = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
+
+    # Warmup then capture
+    cutlass_grouped_gemm_xe2(a, b, s, None, out_g, rows, n, k, e)
+    torch.xpu.synchronize()
+    g = torch.xpu.XPUGraph()
+    with torch.xpu.graph(g):
+        cutlass_grouped_gemm_xe2(a, b, s, None, out_g, rows, n, k, e)
+
+    # Replay with different routing (including stacked multi-row experts)
+    rows.zero_()
+    rows[3] = 4
+    rows[17] = 3
+    rows[29] = 1
+    g.replay()
+    torch.xpu.synchronize()
+
+    out_eager = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
+    cutlass_grouped_gemm_xe2(a, b, s, None, out_eager, rows, n, k, e)
+    torch.xpu.synchronize()
+    assert torch.equal(out_g, out_eager)
