@@ -46,7 +46,7 @@
 #include "csrc/xpu/attn/paged_decode_tuning.h"
 
 #ifndef VLLM_GRF_SIZE
-  #define VLLM_GRF_SIZE 256
+  #define VLLM_GRF_SIZE 512
 #endif
 
 #ifdef __SYCL_DEVICE_ONLY__

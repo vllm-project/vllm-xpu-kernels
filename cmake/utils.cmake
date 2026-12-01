@@ -778,13 +778,11 @@ function(add_xe3_kernel_library LIBRARY_NAME)
             -Wno-pragma-once-outside-header)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE -DSYCL_INTEL_TARGET=35
                                                      -DVLLM_XPU_ENABLE_XE3P)
-  # GRF size: Xe3p prefers 512-GRF per thread, NVL uses 256. The top-level build
-  # pins VLLM_XPU_XE3P_GRF_SIZE (256 by default; libraries may override it). The
-  # value is applied per kernel through the SYCL maximum_registers property.
+  # GRF size: Xe3p GEMM kernels (MoE GEMM, attention) use 512-GRF per thread;
+  # NVL uses 256. Applied per kernel through the SYCL maximum_registers
+  # property.
   if(BUILD_ON_NVL)
     set(_xe3_grf_size 256)
-  elseif(DEFINED VLLM_XPU_XE3P_GRF_SIZE)
-    set(_xe3_grf_size ${VLLM_XPU_XE3P_GRF_SIZE})
   else()
     set(_xe3_grf_size 512)
   endif()

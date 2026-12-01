@@ -16,7 +16,7 @@
 #include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #ifndef VLLM_GRF_SIZE
-  #define VLLM_GRF_SIZE 256
+  #define VLLM_GRF_SIZE 512
 #endif
 
 #include "collective/chunk_prefill_scheduler.hpp"

@@ -478,9 +478,6 @@ if(BUILD_SYCL_TLA_KERNELS)
     # branch on it (mirrors intel_gpu_cri DPC++ target above).
     list(APPEND SYCL_TLA_KERNELS_COMPILE_FLAGS
          "-D__SYCL_TARGET_INTEL_GPU_CRI__")
-    # Xe3p can use 512-GRF per thread on newer toolchains, but pin to 256-GRF
-    # for now so the XE3 kernels build consistently across oneAPI releases.
-    set(VLLM_XPU_XE3P_GRF_SIZE 256)
     if(MOE_KERNELS_ENABLED)
       add_subdirectory(csrc/xpu/grouped_gemm/xe_3)
       list(APPEND GROUPED_GEMM_LIB_NAME "grouped_gemm_xe_3")
