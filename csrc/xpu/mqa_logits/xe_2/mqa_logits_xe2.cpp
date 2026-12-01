@@ -1,6 +1,6 @@
 #include <limits>
 #include <sycl/sycl.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 #include <c10/xpu/XPUStream.h>
 
 #include <torch/all.h>
@@ -564,7 +564,9 @@ torch::Tensor fp8_mqa_logits_xe2(
           sycl_grid,
           sycl_block,
           local_mem_size{static_cast<std::size_t>(smem_size)},
-          kernel_properties{sycl_exp::sub_group_size<16>}},
+          kernel_properties{
+              sycl_exp::sub_group_size<16>,
+              sycl::ext::intel::experimental::maximum_registers<256>}},
       queue,
       params);
 #else
@@ -572,7 +574,8 @@ torch::Tensor fp8_mqa_logits_xe2(
       sycl::ext::oneapi::experimental::work_group_scratch_size(smem_size),
   };
   compat::experimental::kernel_properties kernel_props{
-      sycl::ext::oneapi::experimental::sub_group_size<16>};
+      sycl::ext::oneapi::experimental::sub_group_size<16>,
+      sycl::ext::intel::experimental::maximum_registers<256>};
   compat::experimental::launch_policy policy{
       sycl_grid, sycl_block, launch_props, kernel_props};
   auto event =
@@ -670,7 +673,9 @@ torch::Tensor fp8_paged_mqa_logits_xe2(
           sycl_grid,
           sycl_block,
           local_mem_size{static_cast<std::size_t>(smem_size)},
-          kernel_properties{sycl_exp::sub_group_size<16>}},
+          kernel_properties{
+              sycl_exp::sub_group_size<16>,
+              sycl::ext::intel::experimental::maximum_registers<256>}},
       queue,
       params);
 #else
@@ -678,7 +683,8 @@ torch::Tensor fp8_paged_mqa_logits_xe2(
       sycl::ext::oneapi::experimental::work_group_scratch_size(smem_size),
   };
   compat::experimental::kernel_properties kernel_props{
-      sycl::ext::oneapi::experimental::sub_group_size<16>};
+      sycl::ext::oneapi::experimental::sub_group_size<16>,
+      sycl::ext::intel::experimental::maximum_registers<256>};
   compat::experimental::launch_policy policy{
       sycl_grid, sycl_block, launch_props, kernel_props};
   auto event =

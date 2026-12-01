@@ -241,6 +241,14 @@ message(STATUS "FetchContent base directory: ${FETCHCONTENT_BASE_DIR}")
 set(CMAKE_INSTALL_RPATH "$ORIGIN")
 
 if(VLLM_GPU_LANG STREQUAL "SYCL")
+  # Kernels use the SYCL maximum_registers property and the
+  # -fsycl-targets=intel_gpu_<arch> AOT targets, both need DPC++ >= 2026.2.
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "2026.2")
+    message(
+      FATAL_ERROR
+        "DPC++ >= 2026.2 is required (found ${CMAKE_CXX_COMPILER_VERSION}).")
+  endif()
+
   #
   # For SYCL we want to use the same flags as CUDA, so we set them here. Note
   # that SYCL does not support all CUDA flags, so some of them will be ignored.
@@ -277,6 +285,20 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
     set(AOT_DEVICES "${AOT_DEVICES},${XE3_AOT_DEVICES}")
   endif()
 
+  # SPIR-V extensions passed to llvm-spirv. resolve_sycl_aot_flags() forwards
+  # them once per -fsycl-targets entry (-Xspirv-translator=<target>), since the
+  # implicit form cannot be used with more than one target.
+  set(SYCL_SPIRV_EXT_FLAGS
+      "-spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate"
+  )
+
+  # Resolve AOT compile and link flags for the combined AOT_DEVICES list:
+  # supported Intel GPUs map to -fsycl-targets=intel_gpu_<arch>,..., anything
+  # else (e.g. pvc or stepping-specific names) falls back to spir64_gen.
+  resolve_sycl_aot_flags(
+    "${AOT_DEVICES}" COMPILE_FLAGS_OUT AOT_SYCL_COMPILE_FLAGS LINK_FLAGS_OUT
+    AOT_SYCL_LINK_FLAGS)
+
   # ============= COMPILE OPTIONS ==================
   set(SYCL_FLAGS "")
   set(SYCL_KERNEL_OPTIONS)
@@ -286,12 +308,11 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
   list(APPEND SYCL_FLAGS "-lze_loader")
   list(APPEND SYCL_FLAGS "-Wno-unused-command-line-argument")
 
-  set(SYCL_COMPILE_FLAGS ${SYCL_FLAGS})
-  set(SYCL_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS} "-O3" "-DNDEBUG")
-  if(AOT_DEVICES)
-    set(SYCL_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS} -fsycl-targets=spir64_gen)
-  endif()
-  # Final build option be like: icpx -fsycl -fsycl-target=spir64_gen
+  # Target-agnostic base compile flags shared with arch-specific sub-libraries
+  # (XE2/XE3/companion) so each target adds its own -fsycl-targets=... cleanly.
+  set(SYCL_COMPILE_FLAGS_BASE ${SYCL_FLAGS} "-O3" "-DNDEBUG")
+  set(SYCL_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS_BASE} ${AOT_SYCL_COMPILE_FLAGS})
+  # Final build option be like: icpx -fsycl -fsycl-targets=intel_gpu_cri
   # ${SYCL_KERNEL_OPTIONS} -fsycl-host-compiler=gcc
   # -fsycl-host-compiler-options='${CMAKE_HOST_FLAGS}' kernel.cpp -o kernel.o
   set(VLLM_GPU_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS})
@@ -302,27 +323,17 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
   # For l0 ops like getMemoryInfo
   list(APPEND SYCL_LINK_FLAGS "-lze_loader")
   list(APPEND SYCL_LINK_FLAGS "-Wno-unused-command-line-argument")
+  # Target-agnostic base device link flags; each target appends its own resolved
+  # AOT flags from resolve_sycl_aot_flags().
   set(SYCL_DEVICE_LINK_FLAGS ${SYCL_LINK_FLAGS})
   set(SYCL_DEVICE_LINK_FLAGS
       ${SYCL_DEVICE_LINK_FLAGS} -fsycl-max-parallel-link-jobs=16
       -flink-huge-device-code)
-  set(SYCL_DEVICE_LINK_FLAGS
-      ${SYCL_DEVICE_LINK_FLAGS}
-      "-Xspirv-translator;-spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate"
-  )
-  if(AOT_DEVICES)
-    list(APPEND SYCL_DEVICE_LINK_FLAGS -fsycl-targets=spir64_gen
-         -Xsycl-target-backend=spir64_gen)
-  endif()
 
-  # Final link option be like: icpx -fsycl -fsycl-target=spir64_gen
-  # ${SYCL_DEVICE_LINK_FLAGS} -Xsycl-target-backend=spir64_gen
-  # '${SYCL_OFFLINE_COMPILER_FLAGS}' kernel.o -o device-code.o
-  set(FINAL_LINK_OPTIONS "")
-  list(APPEND FINAL_LINK_OPTIONS ${SYCL_DEVICE_LINK_FLAGS})
-  if(AOT_DEVICES)
-    list(APPEND FINAL_LINK_OPTIONS "-device ${AOT_DEVICES}")
-  endif()
+  # Final link option be like: icpx -fsycl -fsycl-targets=...
+  # ${SYCL_DEVICE_LINK_FLAGS} -Xspirv-translator=<target> '-spirv-ext=...'
+  # [-Xsycl-target-backend=spir64_gen '-device ...'] kernel.o -o device-code.o
+  set(FINAL_LINK_OPTIONS ${SYCL_DEVICE_LINK_FLAGS} ${AOT_SYCL_LINK_FLAGS})
 
   set(VLLM_GPU_LINK_FLAGS ${FINAL_LINK_OPTIONS})
 
@@ -429,7 +440,8 @@ if(BUILD_SYCL_TLA_KERNELS)
       ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
       ${CUTLASS_APP_INCLUDE_DIR})
 
-  set(SYCL_TLA_KERNELS_COMPILE_FLAGS ${VLLM_GPU_COMPILE_FLAGS})
+  # Per-library AOT targets are appended in add_xe{2,3}_kernel_library.
+  set(SYCL_TLA_KERNELS_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS_BASE})
   list(APPEND SYCL_TLA_KERNELS_COMPILE_FLAGS ${VLLM_CUTLASS_FLAGS})
   list(APPEND SYCL_TLA_KERNELS_COMPILE_FLAGS "-fno-sycl-instrument-device-code")
 
@@ -581,20 +593,26 @@ function(add_xe3_companion_library target guard source)
 
   add_library(${target} SHARED "${source}")
   set_property(TARGET ${target} PROPERTY CXX_STANDARD 20)
-  target_compile_options(${target} PRIVATE ${VLLM_GPU_COMPILE_FLAGS} -fPIC)
+  # Unlike VLLM_GPU_COMPILE_FLAGS / VLLM_GPU_LINK_FLAGS, which may also carry
+  # Xe2 devices such as bmg/pvc in a combined build, these libraries must only
+  # compile and AOT-link for Xe3 devices (cri/nvl).
+  set(_xe3_devices "")
+  if(AOT_DEVICES)
+    set(_xe3_devices "${XE3_AOT_DEVICES}")
+  endif()
+  resolve_sycl_aot_flags("${_xe3_devices}" COMPILE_FLAGS_OUT _xe3_compile_flags
+                         LINK_FLAGS_OUT _xe3_link_flags)
+  set(_compile_flags ${VLLM_GPU_COMPILE_FLAGS})
+  list(FILTER _compile_flags EXCLUDE REGEX "^-fsycl-targets=")
+  target_compile_options(${target} PRIVATE ${_compile_flags}
+                                           ${_xe3_compile_flags} -fPIC)
   # Keep the fast path on regardless of how VLLM_GPU_COMPILE_FLAGS is built.
   target_compile_definitions(${target} PRIVATE ${ARGN})
   target_include_directories(${target} PRIVATE csrc ${VLLM_XPU_INCLUDE_DIR})
   target_link_libraries(${target} PRIVATE torch ${TORCH_LIBRARIES})
 
-  # Unlike VLLM_GPU_LINK_FLAGS, which may also carry Xe2 devices such as bmg/pvc
-  # in a combined build, these libraries must only AOT compile for Xe3 devices
-  # (cri/nvl).
-  set(_link_flags ${SYCL_DEVICE_LINK_FLAGS})
-  if(AOT_DEVICES AND XE3_AOT_DEVICES)
-    list(APPEND _link_flags "-device ${XE3_AOT_DEVICES}")
-  endif()
-  target_link_options(${target} PRIVATE ${_link_flags})
+  target_link_options(${target} PRIVATE ${SYCL_DEVICE_LINK_FLAGS}
+                      ${_xe3_link_flags})
 
   # Ship alongside the extensions; global rpath is already $ORIGIN.
   set_target_properties(${target} PROPERTIES LIBRARY_OUTPUT_DIRECTORY

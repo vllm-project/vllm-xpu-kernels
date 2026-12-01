@@ -18,7 +18,7 @@
 #pragma once
 
 #include <c10/util/Exception.h>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 #include "../runner/greedy_dispatch.hpp"
 #include "../mainloop/xe_moe_mainloop.hpp"
 #include "../mainloop/xe_moe_scale_copy.hpp"
@@ -290,7 +290,7 @@ void launch_greedy_config(sycl::queue& stream, GreedyArguments args) {
   namespace oneapi = sycl::ext::oneapi::experimental;
   namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, intel::grf_size<VLLM_GRF_SIZE>};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<char, 1> storage(
         sycl::range<1>(shared_bytes), handler);
