@@ -57,6 +57,25 @@ def _should_use_ref_fused_moe(is_mxfp8: bool, is_block_fp8: bool) -> bool:
             and not _env_native_default_on(NATIVE_BLOCK_FP8_ENV))
 
 
+def _int4_gemv_applies(A, A_scale, B_scale, bias, K) -> bool:
+    """Return True when an int4 grouped GEMM call can run moe_int4_gemv.
+
+    Only decode-sized calls (at most INT4_GEMV_MAX_ROWS rows) qualify, and
+    only if they fit csrc/xpu/grouped_gemm/moe_int4_gemv.cpp: fp16/bf16
+    activations with no activation scale and no bias, and contiguous
+    [E, N, K / group] scales in the dtype of A with K % 512 == 0 and
+    group % 32 == 0. Calls that do not qualify keep the grouped GEMM. The
+    kernel's other requirements (int8 B from prepack_weights(), contiguous A
+    and D, D in the dtype of A) are left to its TORCH_CHECKs.
+    """
+    return (A_scale is None and bias is None
+            and A.shape[0] <= INT4_GEMV_MAX_ROWS
+            and A.dtype in (torch.float16, torch.bfloat16)
+            and B_scale is not None and B_scale.dtype == A.dtype
+            and B_scale.dim() == 3 and B_scale.is_contiguous()
+            and K % 512 == 0 and (K // B_scale.shape[-1]) % 32 == 0)
+
+
 def _get_recipe(is_fp8, is_mxfp8, is_mxfp4, is_int4, is_block_fp8):
     if is_mxfp8:
         return "mxfp8"
@@ -471,12 +490,8 @@ class XpuFusedMoe:
 
     def _grouped_gemm(self, A, A_scale, B, B_scale, bias, D,
                       rows_per_expert, N, K):
-        if (self._use_int4_gemv and A_scale is None and bias is None
-                and A.shape[0] <= INT4_GEMV_MAX_ROWS
-                and A.dtype in (torch.float16, torch.bfloat16)
-                and B_scale is not None and B_scale.dtype == A.dtype
-                and B_scale.dim() == 3 and B_scale.is_contiguous()
-                and K % 512 == 0 and (K // B_scale.shape[-1]) % 32 == 0):
+        if self._use_int4_gemv and _int4_gemv_applies(A, A_scale, B_scale,
+                                                      bias, K):
             torch.ops._xpu_C.moe_int4_gemv(A, B, B_scale, rows_per_expert, D,
                                            N, K, self.num_experts)
             return
