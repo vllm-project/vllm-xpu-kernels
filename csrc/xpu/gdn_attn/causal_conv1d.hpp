@@ -314,7 +314,7 @@ struct causal_conv1d_kernel {
     if (seq_end_offset - seq_start_offset > 1) {
       // because current group is unable to know if old states are needed by
       // other group, hard to update states inplace if prefill
-      if (seq_end_offset - 1 == token_id) {
+      if (conv_states_tmp != nullptr && seq_end_offset - 1 == token_id) {
 #pragma unroll
         for (int i = 0; i < Width - 1; ++i) {
 #pragma unroll
@@ -1084,9 +1084,14 @@ void causal_conv1d(
 
   auto dtype = conv_states.dtype();
   auto device = conv_states.device();
-  torch::Tensor conv_states_tmp = torch::empty(
-      {std::max(batch_size, 1), width - 1, conv_elems},
-      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor conv_states_tmp;
+  void* conv_states_tmp_ptr = nullptr;
+  if (!is_spec && num_prefills > 0) {
+    conv_states_tmp = torch::empty(
+        {std::max(batch_size, 1), width - 1, conv_elems},
+        torch::dtype(dtype).device(device).requires_grad(false));
+    conv_states_tmp_ptr = conv_states_tmp.data_ptr();
+  }
 
 #define KERNEL_LAUNCHER(scalar_t, width, reorder_input)                       \
   kernel_launcher<scalar_t, width, reorder_input>(                            \
@@ -1105,7 +1110,7 @@ void causal_conv1d(
           : nullptr,                                                          \
       reinterpret_cast<scalar_t*>(conv_states.data_ptr()),                    \
       conv_states_strides,                                                    \
-      reinterpret_cast<scalar_t*>(conv_states_tmp.data_ptr()),                \
+      reinterpret_cast<scalar_t*>(conv_states_tmp_ptr),                       \
       reinterpret_cast<int*>(query_start_loc->data_ptr()),                    \
       token_indx.has_value() ? reinterpret_cast<int*>(token_indx->data_ptr()) \
                              : nullptr,                                       \
