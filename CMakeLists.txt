@@ -341,7 +341,7 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
   # Set CUTLASS_REVISION. Used for FetchContent. Also fixes some bogus messages
   # when building.
   set(CUTLASS_REVISION
-      "7b56b936b87f799f80dde60c2fd8d11c1128cebb"
+      "7b112378bc05c5155a61f71156de3aa08bc153f9"
       CACHE STRING "CUTLASS revision to use")
 
   if(DEFINED ENV{VLLM_CUTLASS_SRC_DIR})
