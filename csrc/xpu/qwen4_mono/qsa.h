@@ -44,8 +44,8 @@ inline float rope_value(Weights w, int64_t pos, int col) {
                      : float(static_cast<const Bf16*>(w.rope)[offset]);
 }
 
-// The main Q/K rotate the first 64 channels. The indexer rotates the even
-// channels of its 128-wide head using the same MRoPE table.
+// The main Q/K and indexer Q/K rotate the first 64 channels in NeoX order
+// using the same MRoPE table.
 template <int Dim, int RotStride>
 inline void normalize_rotate(
     sycl::sub_group sg,
@@ -124,7 +124,7 @@ inline void prepare_qsa(Item item, const Step& p) {
     } else if (head <= Heads + IndexHeads) {
       const int h = head - Heads - 1;
       if (!q.skip_topk)
-        normalize_rotate<IndexDim, 2>(
+        normalize_rotate<IndexDim, 1>(
             sg,
             src + MainQkv + h * IndexDim,
             p.weights.projection_norm[2],
@@ -174,7 +174,7 @@ inline void compress_key(
     const auto* xyz = reinterpret_cast<const int64_t*>(first_key + IndexDim);
     pos = {xyz[0], xyz[1], xyz[2]};
   }
-  normalize_rotate<IndexDim, 2>(
+  normalize_rotate<IndexDim, 1>(
       sg, local, p.weights.projection_norm[3], dst, p.epsilon, p.weights, pos);
 }
 
