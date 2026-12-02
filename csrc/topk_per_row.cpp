@@ -4006,12 +4006,10 @@ void top_k_per_row_decode(
   }
 
   if (vllm::topk_prune::use_for_decode(numRows, topK, stride1)) {
-    vllm::topk_prune::launch<true>(
+    vllm::topk_prune::launch_decode(
         queue,
         logits.data_ptr<float>(),
         seqLens.data_ptr<int>(),
-        nullptr,
-        nullptr,
         indices.data_ptr<int>(),
         numRows,
         stride0,
