@@ -30,7 +30,7 @@ struct chunk_causal_conv1d_kernel {
       const T* conv_weights,
       const T* conv_bias,
       T* conv_states,
-      const int conv_states_stride_0,
+      const ConvStateStrides conv_states_strides,
       T* conv_states_tmp,
       int* query_start_loc,
       int* cache_indices,
@@ -48,7 +48,9 @@ struct chunk_causal_conv1d_kernel {
       const int& qkvz_elems,
       const int& conv_elems,
       char* norm_slm_data,
-      const bool fuse_l2norm)
+      const bool fuse_l2norm,
+      const int* checkpoint_offsets = nullptr,
+      const int* checkpoint_state_indices = nullptr)
       : q_out(q_out),
         k_out(k_out),
         v_out(v_out),
@@ -60,7 +62,7 @@ struct chunk_causal_conv1d_kernel {
         conv_weights(conv_weights),
         conv_bias(conv_bias),
         conv_states(conv_states),
-        conv_states_stride_0(conv_states_stride_0),
+        conv_states_strides(conv_states_strides),
         conv_states_tmp(conv_states_tmp),
         query_start_loc(query_start_loc),
         cache_indices(cache_indices),
@@ -78,7 +80,9 @@ struct chunk_causal_conv1d_kernel {
         qkvz_elems(qkvz_elems),
         conv_elems(conv_elems),
         norm_slm_data(norm_slm_data),
-        fuse_l2norm(fuse_l2norm) {}
+        fuse_l2norm(fuse_l2norm),
+        checkpoint_offsets(checkpoint_offsets),
+        checkpoint_state_indices(checkpoint_state_indices) {}
 
   inline int lookup(int t) const { return token_indx ? token_indx[t] : t; }
 
@@ -156,7 +160,7 @@ struct chunk_causal_conv1d_kernel {
     // get states cache location
     int states_id = cache_indices[batch_id];
 
-    if (states_id == pad_slot_id) {
+    if (states_id <= pad_slot_id) {
       return;
     }
 
@@ -200,7 +204,8 @@ struct chunk_causal_conv1d_kernel {
     const bool has_init_conv_states =
         (has_initial_state == nullptr ||
          (has_initial_state != nullptr && has_initial_state[batch_id]));
-    T* conv_states_ptr = conv_states + states_id * conv_states_stride_0;
+    T* conv_states_ptr = conv_states + static_cast<int64_t>(states_id) *
+                                           conv_states_strides.slot;
 
     // load weights
     T local_weights[Width * elems_per_item];
@@ -231,9 +236,9 @@ struct chunk_causal_conv1d_kernel {
       for (int i = 0; i < states_load_len; ++i) {
 #pragma unroll
         for (int e = 0; e < elems_per_item; ++e) {
-          local_input[Width * e + i] = conv_states_ptr
-              [(Width - 1 - states_load_len + i) * conv_elems +
-               reordered_elems_offset + e];
+          local_input[Width * e + i] =
+              conv_states_ptr[conv_states_strides.offset(
+                  Width - 1 - states_load_len + i, reordered_elems_offset + e)];
         }
       }
     }
@@ -284,14 +289,35 @@ struct chunk_causal_conv1d_kernel {
           }
         }
       }
+      // The token ending an internal prefill checkpoint writes its conv
+      // window into the checkpoint slot; it differs from states_id.
+      if (checkpoint_offsets != nullptr) {
+        const int ckpt_offset = checkpoint_offsets[batch_id];
+        const int ckpt_states_id = checkpoint_state_indices[batch_id];
+        if (ckpt_offset > 0 && ckpt_states_id > pad_slot_id &&
+            token_id == seq_start_offset + ckpt_offset - 1) {
+          T* ckpt_states_ptr =
+              conv_states +
+              static_cast<int64_t>(ckpt_states_id) * conv_states_strides.slot;
+#pragma unroll
+          for (int i = 0; i < Width - 1; ++i) {
+#pragma unroll
+            for (int e = 0; e < elems_per_item; ++e) {
+              ckpt_states_ptr[conv_states_strides.offset(
+                  i, reordered_elems_offset + e)] =
+                  local_input[Width * e + i + 1];
+            }
+          }
+        }
+      }
     } else {
 // update states inplace if decode
 #pragma unroll
       for (int i = 0; i < Width - 1; ++i) {
 #pragma unroll
         for (int e = 0; e < elems_per_item; ++e) {
-          conv_states_ptr[i * conv_elems + reordered_elems_offset + e] =
-              local_input[Width * e + i + 1];
+          conv_states_ptr[conv_states_strides.offset(
+              i, reordered_elems_offset + e)] = local_input[Width * e + i + 1];
         }
       }
     }
@@ -406,7 +432,7 @@ struct chunk_causal_conv1d_kernel {
   const T* conv_weights;
   const T* conv_bias;
   T* conv_states;
-  const int conv_states_stride_0;
+  const ConvStateStrides conv_states_strides;
   T* conv_states_tmp;
   const int32_t* query_start_loc;
   const int* cache_indices;
@@ -425,6 +451,8 @@ struct chunk_causal_conv1d_kernel {
   const int conv_elems;
   char* norm_slm_data;
   const bool fuse_l2norm;
+  const int* checkpoint_offsets;
+  const int* checkpoint_state_indices;
 };
 
 template <typename T, bool ReorderInput>
@@ -583,7 +611,7 @@ struct chunk_update_states_kernel {
 
   chunk_update_states_kernel(
       T* conv_states,
-      const int conv_states_stride_0,
+      const ConvStateStrides conv_states_strides,
       const T* conv_states_tmp,
       const int* cache_indices,
       const int width,
@@ -591,7 +619,7 @@ struct chunk_update_states_kernel {
       const int32_t* query_start_loc,
       const int batch_size)
       : conv_states(conv_states),
-        conv_states_stride_0(conv_states_stride_0),
+        conv_states_strides(conv_states_strides),
         conv_states_tmp(conv_states_tmp),
         cache_indices(cache_indices),
         width(width),
@@ -624,14 +652,15 @@ struct chunk_update_states_kernel {
     }
 
     int states_id = cache_indices[batch_id];
-    T* conv_states_ptr = conv_states + states_id * conv_states_stride_0;
+    T* conv_states_ptr = conv_states + static_cast<int64_t>(states_id) *
+                                           conv_states_strides.slot;
     const T* conv_states_tmp_ptr =
         conv_states_tmp + batch_id * (width - 1) * conv_elems;
     for (int i = elems_start_offset_group + local_id;
          i < (local_group_id + 1) * elems_per_group;
          i += group_size) {
       if (i < conv_elems) {
-        conv_states_ptr[width_id * conv_elems + i] =
+        conv_states_ptr[conv_states_strides.offset(width_id, i)] =
             conv_states_tmp_ptr[width_id * conv_elems + i];
       }
     }
@@ -639,7 +668,7 @@ struct chunk_update_states_kernel {
 
  private:
   T* conv_states;
-  const int conv_states_stride_0;
+  const ConvStateStrides conv_states_strides;
   const T* conv_states_tmp;
   const int* cache_indices;
   const int width;
@@ -662,7 +691,7 @@ void kernel_launcher(
     const T* conv_weights,
     const T* conv_bias,
     T* conv_states,
-    const int conv_states_stride_0,
+    const ConvStateStrides conv_states_strides,
     T* conv_states_tmp,
     int* query_start_loc,
     int* cache_indices,
@@ -681,7 +710,9 @@ void kernel_launcher(
     const int& conv_elems,
     const int& num_prefills,
     const int& num_decodes,
-    const bool fuse_l2norm) {
+    const bool fuse_l2norm,
+    const int* checkpoint_offsets,
+    const int* checkpoint_state_indices) {
   using KERNEL_MAIN = chunk_causal_conv1d_kernel<T, Width, ReorderInput>;
   auto range_main = KERNEL_MAIN::get_nd_range(
       num_actual_tokens, num_k_heads, head_k_dim, num_v_heads, head_v_dim);
@@ -706,7 +737,7 @@ void kernel_launcher(
           conv_weights,
           conv_bias,
           conv_states,
-          conv_states_stride_0,
+          conv_states_strides,
           conv_states_tmp,
           query_start_loc,
           cache_indices,
@@ -724,7 +755,9 @@ void kernel_launcher(
           qkvz_elems,
           conv_elems,
           norm_slm_ptr,
-          fuse_l2norm);
+          fuse_l2norm,
+          checkpoint_offsets,
+          checkpoint_state_indices);
       task(item);
     });
   });
@@ -762,7 +795,7 @@ void kernel_launcher(
     queue.submit([&](sycl::handler& cgh) {
       KERNEL_UPDATE task(
           conv_states,
-          conv_states_stride_0,
+          conv_states_strides,
           conv_states_tmp,
           cache_indices,
           Width,
@@ -793,9 +826,11 @@ void chunk_causal_conv1d_xe2(
     const std::optional<torch::Tensor>&
         conv_bias,  // [num_k_heads * (2 * head_k_dim + head_v_dim * num_v_heads
                     // / num_k_heads)] or None
-    torch::Tensor&
-        conv_states,  // [cache_batch_size, width - 1, num_k_heads * (2 *
-                      // head_k_dim + head_v_dim * num_v_heads / num_k_heads)]
+    torch::Tensor& conv_states,  // SD [cache_batch_size, state_len, conv_elems]
+                                 // or DS [cache_batch_size, conv_elems,
+                                 // state_len], with state_len >= width - 1 and
+                                 // conv_elems = num_k_heads * (2 * head_k_dim +
+                                 // head_v_dim * num_v_heads / num_k_heads)
     const torch::Tensor& query_start_loc,  // [batch_size + 1]
     const torch::Tensor& cache_indices,    // [batch_size]
     const std::optional<torch::Tensor>&
@@ -807,7 +842,9 @@ void chunk_causal_conv1d_xe2(
     const bool reorder_input,
     const int* token_indx = nullptr,
     int num_actual_tokens_override = -1,
-    const bool fuse_l2norm = false) {
+    const bool fuse_l2norm = false,
+    const int* checkpoint_offsets = nullptr,
+    const int* checkpoint_state_indices = nullptr) {
   if (num_prefills == 0 && num_decodes == 0) {
     return;
   }
@@ -824,7 +861,8 @@ void chunk_causal_conv1d_xe2(
   const int qkvz_elems = mixed_qkvz.size(1);
   const int conv_elems = conv_weights.size(0);
   const int width = conv_weights.size(1);
-  const int conv_states_stride_0 = conv_states.stride(0);
+  const ConvStateStrides conv_states_strides =
+      get_conv_state_strides(conv_states, conv_elems, width);
 
   auto dtype = conv_states.dtype();
   auto device = conv_states.device();
@@ -848,7 +886,7 @@ void chunk_causal_conv1d_xe2(
           ? reinterpret_cast<scalar_t*>(conv_bias->data_ptr())     \
           : nullptr,                                               \
       reinterpret_cast<scalar_t*>(conv_states.data_ptr()),         \
-      conv_states_stride_0,                                        \
+      conv_states_strides,                                         \
       reinterpret_cast<scalar_t*>(conv_states_tmp.data_ptr()),     \
       reinterpret_cast<int*>(query_start_loc.data_ptr()),          \
       reinterpret_cast<int*>(cache_indices.data_ptr()),            \
@@ -869,7 +907,9 @@ void chunk_causal_conv1d_xe2(
       conv_elems,                                                  \
       num_prefills,                                                \
       num_decodes,                                                 \
-      fuse_l2norm);
+      fuse_l2norm,                                                 \
+      checkpoint_offsets,                                          \
+      checkpoint_state_indices);
 
 #define WIDTH_DISPATCH(scalar_t, width, reorder_input) \
   switch (width) {                                     \

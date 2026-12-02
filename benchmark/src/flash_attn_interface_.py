@@ -88,7 +88,7 @@ def build_decode_split_plan(
     - sum(splits_per_seq) == work_list.size(0) == total_wgs
     - For every emitted work item, kv_tile_count >= 1
     - For each seq, the work items partition [0, kv_tiles) exactly once
-    - splits_per_seq[i] <= num_kv_splits (so Oaccum/exp_sums/max_logits
+    - splits_per_seq[i] <= num_kv_splits (so Oaccum/softmax_lse_accum
       buffer indexing is safe)
     - splits_per_seq[i] folds in {single-split heuristic, balanced
       assignment, hard cap}; the kernel never needs to second-guess it.
@@ -275,7 +275,7 @@ def flash_attn_varlen_func_CalKernelTime(
 
         if start_event is not None:
             start_event.record()
-        out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
+        varlen_fwd_args = [
             q,
             k,
             v,
@@ -291,6 +291,7 @@ def flash_attn_varlen_func_CalKernelTime(
             max_seqlen_q,
             max_seqlen_k,
             dropout_p,
+            q_descale,
             k_descale,
             v_descale,
             softmax_scale,
@@ -306,7 +307,8 @@ def flash_attn_varlen_func_CalKernelTime(
             is_mix_batch,
             splits_per_seq_dev,
             work_list_dev,
-        )
+        ]
+        out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(*varlen_fwd_args)
         if end_event is not None:
             end_event.record()
     else:

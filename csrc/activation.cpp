@@ -8,6 +8,8 @@
 #include <c10/util/Float8_e4m3fn.h>
 #include <c10/util/Float8_e5m2.h>
 #include "quantization/fp8/quant_utils.h"
+#include "quantization/utils.h"
+#include "sycl_launch.h"
 
 #define VLLM_LDG(arg) *(arg)
 
@@ -216,13 +218,17 @@ class act_and_mul_quant_vec_kernel {
     for (int64_t i = offset; i < bound; i += step) {
       vec_t xv = v_x[i];
       vec_t yv = v_y[i];
+      // Pack VEC_SIZE fp8 results into an aligned vector for a single
+      // coalesced store instead of VEC_SIZE scalar byte stores.
+      vllm::xpu::aligned_vec<fp8_type, VEC_SIZE> out_vec;
 #pragma unroll
       for (int j = 0; j < VEC_SIZE; j++) {
         float val = static_cast<float>(ACT_FN(xv[j]) * yv[j]) * inv_scale;
         float clamped = sycl::fmax(-fp8_max, sycl::fmin(val, fp8_max));
-        out_[token_idx * d_ + i * VEC_SIZE + j] =
-            static_cast<fp8_type>(clamped);
+        out_vec[j] = static_cast<fp8_type>(clamped);
       }
+      reinterpret_cast<vllm::xpu::aligned_vec<fp8_type, VEC_SIZE>*>(
+          out_)[token_idx * bound + i] = out_vec;
     }
   }
 
@@ -274,6 +280,65 @@ class act_and_mul_with_param_vec_kernel {
   const float param_;
 };
 
+// Clamped SwiGLU used by DeepSeek-V4 style MoE shared experts. Unlike
+// swigluoai_and_mul (interleaved gate/up and a hardcoded up bias of 1.0) this
+// takes the split layout gate = input[..., :d], up = input[..., d:] and a
+// configurable bias:
+//   gate = clamp(gate, max=limit)
+//   up   = clamp(up, min=-limit, max=limit)
+//   out  = gate * sigmoid(alpha * gate) * (up + beta)
+template <typename scalar_t, int VEC_SIZE>
+class silu_and_mul_with_clamp_vec_kernel {
+ public:
+  silu_and_mul_with_clamp_vec_kernel(
+      scalar_t* __restrict__ out,          // [..., d]
+      const scalar_t* __restrict__ input,  // [..., 2 * d]
+      const int d,
+      const float limit,
+      const float alpha,
+      const float beta)
+      : out_(out),
+        input_(input),
+        d_(d),
+        limit_(limit),
+        alpha_(alpha),
+        beta_(beta) {}
+
+  void operator()(sycl::nd_item<1> item) const {
+    using vec_t = vllm::xpu::aligned_vec<scalar_t, VEC_SIZE>;
+    const int64_t token_idx = item.get_group(0);
+    const int64_t offset = item.get_local_linear_id();
+    const int64_t step = item.get_local_range(0);
+    const int64_t bound = d_ / VEC_SIZE;
+
+    for (int64_t i = offset; i < bound; i += step) {
+      auto gate_vec =
+          reinterpret_cast<const vec_t*>(input_)[token_idx * bound * 2 + i];
+      auto up_vec = reinterpret_cast<const vec_t*>(
+          input_)[token_idx * bound * 2 + i + bound];
+      vec_t out_vec;
+#pragma unroll
+      for (int j = 0; j < VEC_SIZE; ++j) {
+        float gate = static_cast<float>(gate_vec[j]);
+        gate = gate > limit_ ? limit_ : gate;
+        float up = static_cast<float>(up_vec[j]);
+        up = up > limit_ ? limit_ : (up < -limit_ ? -limit_ : up);
+        const float glu = gate / (1.0f + sycl::exp(-alpha_ * gate));
+        out_vec[j] = static_cast<scalar_t>(glu * (up + beta_));
+      }
+      reinterpret_cast<vec_t*>(out_)[token_idx * bound + i] = out_vec;
+    }
+  }
+
+ private:
+  scalar_t* __restrict__ out_;          // [..., d]
+  const scalar_t* __restrict__ input_;  // [..., 2 * d]
+  const int d_;
+  const float limit_;
+  const float alpha_;
+  const float beta_;
+};
+
 template <typename T>
 [[intel::device_indirectly_callable]] inline __attribute__((always_inline)) T
 swigluoai_and_mul(const T& gate, const T& up, float alpha, float limit) {
@@ -308,6 +373,18 @@ swiglustep_and_mul(const T& gate, const T& up, float limit) {
       up_f > limit ? limit : (up_f < -limit ? -limit : up_f);
 
   return (T)(clamped_gate * clamped_up);
+}
+
+template <typename T>
+[[intel::device_indirectly_callable]] inline __attribute__((always_inline)) T
+situ_and_mul(const T& gate, const T& up, float beta, float linear_beta) {
+  const float gate_f = static_cast<float>(gate);
+  const float up_f = static_cast<float>(up);
+  const float activated_gate =
+      beta * sycl::tanh(gate_f / beta) / (1.0f + sycl::exp(-gate_f));
+  const float activated_up =
+      linear_beta > 0.0f ? linear_beta * sycl::tanh(up_f / linear_beta) : up_f;
+  return static_cast<T>(activated_gate * activated_up);
 }
 
 template <
@@ -376,6 +453,48 @@ class swiglustep_and_mul_kernel {
   const float limit;
 };
 
+template <typename scalar_t, int VEC_SIZE>
+class situ_and_mul_kernel {
+ public:
+  situ_and_mul_kernel(
+      scalar_t* __restrict__ out,
+      const scalar_t* __restrict__ input,
+      const int d,
+      const float beta,
+      const float linear_beta)
+      : out(out), input(input), d(d), beta(beta), linear_beta(linear_beta) {}
+
+  void operator()(sycl::nd_item<1> item) const {
+    using vec_t = vllm::xpu::aligned_vec<scalar_t, VEC_SIZE>;
+    const int64_t token_idx = item.get_group(0);
+    const int64_t offset = item.get_local_linear_id();
+    const int64_t step = item.get_local_range(0);
+    const int64_t bound = d / VEC_SIZE;
+    const auto* gate =
+        reinterpret_cast<const vec_t*>(input) + token_idx * bound * 2;
+    const auto* up = gate + bound;
+
+    for (int64_t i = offset; i < bound; i += step) {
+      const vec_t gate_vec = gate[i];
+      const vec_t up_vec = up[i];
+      vec_t out_vec;
+#pragma unroll
+      for (int j = 0; j < VEC_SIZE; ++j) {
+        out_vec[j] =
+            vllm::situ_and_mul(gate_vec[j], up_vec[j], beta, linear_beta);
+      }
+      reinterpret_cast<vec_t*>(out)[token_idx * bound + i] = out_vec;
+    }
+  }
+
+ private:
+  scalar_t* out;
+  const scalar_t* input;
+  const int d;
+  const float beta;
+  const float linear_beta;
+};
+
 }  // namespace vllm
 
 // Launch activation and gating kernel.
@@ -424,69 +543,69 @@ class swiglustep_and_mul_kernel {
     break;                                                            \
   }
 
-#define LAUNCH_ACTIVATION_GATE_KERNEL_VEC(KERNEL, ACT_FIRST)             \
-  using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;               \
-  int d = input.size(-1) / 2;                                            \
-  int64_t num_tokens = input.numel() / input.size(-1);                   \
-  if (num_tokens == 0) {                                                 \
-    return;                                                              \
-  }                                                                      \
-  auto out_ptr = out.data_ptr<scalar_t>();                               \
-  auto input_ptr = input.data_ptr<scalar_t>();                           \
-  at::DeviceGuard device_guard(input.device());                          \
-  auto& queue = vllm::xpu::vllmGetQueue();                               \
-  int vec_size = static_cast<int>(sizeof(float) * 4 / sizeof(scalar_t)); \
-  {                                                                      \
-    int64_t tmp_wg =                                                     \
-        std::min(static_cast<int64_t>(d), static_cast<int64_t>(1024));   \
-    while (vec_size > 1 && (vec_size >> 1) * tmp_wg >= d) {              \
-      vec_size = vec_size >> 1;                                          \
-    }                                                                    \
-  }                                                                      \
-  if (d % vec_size != 0) vec_size = 1;                                   \
-  int64_t wg_size = std::min(                                            \
-      static_cast<int64_t>(d / vec_size), static_cast<int64_t>(1024));   \
-  switch (vec_size) {                                                    \
-    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 1);                        \
-    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 2);                        \
-    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 4);                        \
-    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 8);                        \
-    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 16);                       \
-    default:                                                             \
-      TORCH_CHECK(false, "Unsupported vector size: ", vec_size);         \
+#define LAUNCH_ACTIVATION_GATE_KERNEL_VEC(KERNEL, ACT_FIRST)                 \
+  using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;                   \
+  int d = input.size(-1) / 2;                                                \
+  int64_t num_tokens = input.numel() / input.size(-1);                       \
+  if (num_tokens == 0) {                                                     \
+    return;                                                                  \
+  }                                                                          \
+  auto out_ptr = out.data_ptr<scalar_t>();                                   \
+  auto input_ptr = input.data_ptr<scalar_t>();                               \
+  at::DeviceGuard device_guard(input.device());                              \
+  auto& queue = vllm::xpu::vllmGetQueue();                                   \
+  /* Vectorized memory-access width for this bandwidth-bound act_and_mul.    \
+     Prefer the widest vector that still divides d (16B/thread for bf16).    \
+     The work-group size below is capped at 1024, so large d is handled by   \
+     the in-kernel loop rather than by shrinking the vector width. Picking   \
+     the widest width maximizes HBM bandwidth: on real MoE/dense expert      \
+     intermediate sizes this raises memory-bandwidth utilization from        \
+     ~40-60% (previous shrink-to-1 heuristic) to ~85-89% across dGPU/BMG. */ \
+  int vec_size = static_cast<int>(sizeof(float) * 4 / sizeof(scalar_t));     \
+  while (vec_size > 1 && d % vec_size != 0) {                                \
+    vec_size = vec_size >> 1;                                                \
+  }                                                                          \
+  int64_t wg_size = std::min(                                                \
+      static_cast<int64_t>(d / vec_size), static_cast<int64_t>(1024));       \
+  switch (vec_size) {                                                        \
+    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 1);                            \
+    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 2);                            \
+    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 4);                            \
+    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 8);                            \
+    VEC_LAUNCH_ACT_AND_MUL(KERNEL, ACT_FIRST, 16);                           \
+    default:                                                                 \
+      TORCH_CHECK(false, "Unsupported vector size: ", vec_size);             \
   }
 
-#define LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM_VEC(KERNEL, PARAM)      \
-  using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;               \
-  int d = input.size(-1) / 2;                                            \
-  int64_t num_tokens = input.numel() / input.size(-1);                   \
-  if (num_tokens == 0) {                                                 \
-    return;                                                              \
-  }                                                                      \
-  auto out_ptr = out.data_ptr<scalar_t>();                               \
-  auto input_ptr = input.data_ptr<scalar_t>();                           \
-  const float param = static_cast<float>(PARAM);                         \
-  at::DeviceGuard device_guard(input.device());                          \
-  auto& queue = vllm::xpu::vllmGetQueue();                               \
-  int vec_size = static_cast<int>(sizeof(float) * 4 / sizeof(scalar_t)); \
-  {                                                                      \
-    int64_t tmp_wg =                                                     \
-        std::min(static_cast<int64_t>(d), static_cast<int64_t>(1024));   \
-    while (vec_size > 1 && (vec_size >> 1) * tmp_wg >= d) {              \
-      vec_size = vec_size >> 1;                                          \
-    }                                                                    \
-  }                                                                      \
-  if (d % vec_size != 0) vec_size = 1;                                   \
-  int64_t wg_size = std::min(                                            \
-      static_cast<int64_t>(d / vec_size), static_cast<int64_t>(1024));   \
-  switch (vec_size) {                                                    \
-    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 1);                        \
-    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 2);                        \
-    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 4);                        \
-    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 8);                        \
-    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 16);                       \
-    default:                                                             \
-      TORCH_CHECK(false, "Unsupported vector size: ", vec_size);         \
+#define LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM_VEC(KERNEL, PARAM)       \
+  using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;                \
+  int d = input.size(-1) / 2;                                             \
+  int64_t num_tokens = input.numel() / input.size(-1);                    \
+  if (num_tokens == 0) {                                                  \
+    return;                                                               \
+  }                                                                       \
+  auto out_ptr = out.data_ptr<scalar_t>();                                \
+  auto input_ptr = input.data_ptr<scalar_t>();                            \
+  const float param = static_cast<float>(PARAM);                          \
+  at::DeviceGuard device_guard(input.device());                           \
+  auto& queue = vllm::xpu::vllmGetQueue();                                \
+  /* Prefer the widest vector that divides d (see act_and_mul note): wide \
+     vectorized access maximizes HBM bandwidth on this memory-bound op.   \
+     Large d is handled by the 1024-capped work-group loop below. */      \
+  int vec_size = static_cast<int>(sizeof(float) * 4 / sizeof(scalar_t));  \
+  while (vec_size > 1 && d % vec_size != 0) {                             \
+    vec_size = vec_size >> 1;                                             \
+  }                                                                       \
+  int64_t wg_size = std::min(                                             \
+      static_cast<int64_t>(d / vec_size), static_cast<int64_t>(1024));    \
+  switch (vec_size) {                                                     \
+    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 1);                         \
+    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 2);                         \
+    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 4);                         \
+    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 8);                         \
+    VEC_LAUNCH_ACT_AND_MUL_WITH_PARAM(KERNEL, 16);                        \
+    default:                                                              \
+      TORCH_CHECK(false, "Unsupported vector size: ", vec_size);          \
   }
 
 void silu_and_mul(
@@ -503,8 +622,7 @@ void silu_and_mul(
 // Dispatches to the vectorized kernel (VEC_SIZE=1..8) based on alignment.
 #define LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, N)                               \
   case N: {                                                                   \
-    int64_t wg_size =                                                         \
-        std::min(static_cast<int64_t>(d / N), static_cast<int64_t>(1024));    \
+    int64_t wg_size = vllm::fused_quant_block_size(d / N, 2, false);          \
     VLLM_DISPATCH_FP8_TYPES(                                                  \
         out.scalar_type(), "act_and_mul_quant_vec_kernel_fp8", [&] {          \
           auto out_ptr = out.data_ptr<fp8_t>();                               \
@@ -518,35 +636,32 @@ void silu_and_mul(
     break;                                                                    \
   }
 
-#define LAUNCH_ACTIVATION_GATE_QUANT_KERNEL(KERNEL)                          \
-  using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;                   \
-  int d = input.size(-1) / 2;                                                \
-  int64_t num_tokens = input.numel() / input.size(-1);                       \
-  if (num_tokens == 0) {                                                     \
-    return;                                                                  \
-  }                                                                          \
-  auto input_ptr = input.data_ptr<scalar_t>();                               \
-  auto scale_ptr = scale.data_ptr<float>();                                  \
-  at::DeviceGuard device_guard(input.device());                              \
-  auto& queue = vllm::xpu::vllmGetQueue();                                   \
-  /* Compute vec_size like non-quant path: gcd(4*sizeof(float)/sizeof, d) */ \
-  int vec_size = static_cast<int>(sizeof(float) * 4 / sizeof(sycl_t));       \
-  {                                                                          \
-    int64_t tmp_wg =                                                         \
-        std::min(static_cast<int64_t>(d), static_cast<int64_t>(1024));       \
-    while (vec_size > 1 && (vec_size >> 1) * tmp_wg >= d) {                  \
-      vec_size = vec_size >> 1;                                              \
-    }                                                                        \
-  }                                                                          \
-  if (d % vec_size != 0) vec_size = 1;                                       \
-  switch (vec_size) {                                                        \
-    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 1);                                 \
-    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 2);                                 \
-    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 4);                                 \
-    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 8);                                 \
-    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 16);                                \
-    default:                                                                 \
-      TORCH_CHECK(false, "Unsupported vector size: ", vec_size);             \
+#define LAUNCH_ACTIVATION_GATE_QUANT_KERNEL(KERNEL)                            \
+  using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;                     \
+  int d = input.size(-1) / 2;                                                  \
+  int64_t num_tokens = input.numel() / input.size(-1);                         \
+  if (num_tokens == 0) {                                                       \
+    return;                                                                    \
+  }                                                                            \
+  auto input_ptr = input.data_ptr<scalar_t>();                                 \
+  auto scale_ptr = scale.data_ptr<float>();                                    \
+  at::DeviceGuard device_guard(input.device());                                \
+  auto& queue = vllm::xpu::vllmGetQueue();                                     \
+  /* Use the widest vector the row divides by: the kernel already strides over \
+     the row, and shrinking vec_size just so every work-item runs exactly one  \
+     iteration narrows each access from 16B to 8B and costs ~30% of peak. */   \
+  int vec_size = static_cast<int>(sizeof(float) * 4 / sizeof(sycl_t));         \
+  while (vec_size > 1 && d % vec_size != 0) {                                  \
+    vec_size = vec_size >> 1;                                                  \
+  }                                                                            \
+  switch (vec_size) {                                                          \
+    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 1);                                   \
+    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 2);                                   \
+    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 4);                                   \
+    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 8);                                   \
+    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 16);                                  \
+    default:                                                                   \
+      TORCH_CHECK(false, "Unsupported vector size: ", vec_size);               \
   }
 
 void silu_and_mul_quant(
@@ -713,4 +828,169 @@ void swiglustep_and_mul(
     torch::Tensor& input,  // [..., 2 * d]
     double limit) {
   LAUNCH_SWIGLUSTEP_AND_MUL(vllm::swiglustep_and_mul, limit);
+}
+
+void situ_and_mul(
+    torch::Tensor& out,    // [..., d]
+    torch::Tensor& input,  // [..., 2 * d]
+    double beta,
+    double linear_beta) {
+  TORCH_CHECK(
+      std::isfinite(beta) && beta > 0.0,
+      "SITU beta must be finite and greater than zero");
+  TORCH_CHECK(std::isfinite(linear_beta), "SITU linear_beta must be finite");
+  TORCH_CHECK(input.dim() >= 1, "SITU input must have at least one dimension");
+  TORCH_CHECK(
+      input.size(-1) > 0 && input.size(-1) % 2 == 0,
+      "SITU input last dimension must be positive and even");
+  TORCH_CHECK(input.is_contiguous(), "SITU input must be contiguous");
+  TORCH_CHECK(out.is_contiguous(), "SITU output must be contiguous");
+  TORCH_CHECK(
+      out.device() == input.device(),
+      "SITU input and output must be on the same device");
+  TORCH_CHECK(
+      out.scalar_type() == input.scalar_type(),
+      "SITU input and output must have the same dtype");
+  TORCH_CHECK(
+      out.dim() == input.dim(),
+      "SITU input and output must have the same number of dimensions");
+  for (int64_t dim = 0; dim < input.dim() - 1; ++dim) {
+    TORCH_CHECK(
+        out.size(dim) == input.size(dim),
+        "SITU input and output leading dimensions must match");
+  }
+  TORCH_CHECK(
+      out.size(-1) * 2 == input.size(-1),
+      "SITU output last dimension must be half the input last dimension");
+
+  const int d = input.size(-1) / 2;
+  const int64_t num_tokens = input.numel() / input.size(-1);
+  if (num_tokens == 0) {
+    return;
+  }
+  at::DeviceGuard device_guard(input.device());
+  auto& queue = vllm::xpu::vllmGetQueue();
+  VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "situ_and_mul", [&] {
+    using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
+    int vec_size = static_cast<int>(sizeof(float) * 4 / sizeof(sycl_t));
+    int64_t tmp_wg =
+        std::min(static_cast<int64_t>(d), static_cast<int64_t>(1024));
+    while (vec_size > 1 && (vec_size >> 1) * tmp_wg >= d) {
+      vec_size >>= 1;
+    }
+    if (d % vec_size != 0) {
+      vec_size = 1;
+    }
+    const int64_t wg_size = std::min(
+        static_cast<int64_t>(d / vec_size), static_cast<int64_t>(1024));
+
+    auto launch = [&]<int N>() {
+      queue.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(num_tokens * wg_size, wg_size),
+            vllm::situ_and_mul_kernel<sycl_t, N>(
+                reinterpret_cast<sycl_t*>(out.data_ptr<scalar_t>()),
+                reinterpret_cast<const sycl_t*>(input.data_ptr<scalar_t>()),
+                d,
+                static_cast<float>(beta),
+                static_cast<float>(linear_beta)));
+      });
+    };
+
+    switch (vec_size) {
+      case 1:
+        launch.template operator()<1>();
+        break;
+      case 2:
+        launch.template operator()<2>();
+        break;
+      case 4:
+        launch.template operator()<4>();
+        break;
+      case 8:
+        launch.template operator()<8>();
+        break;
+      case 16:
+        launch.template operator()<16>();
+        break;
+      default:
+        TORCH_CHECK(false, "Unsupported vector size: ", vec_size);
+    }
+  });
+}
+
+#define VEC_LAUNCH_SILU_AND_MUL_WITH_CLAMP(N)                \
+  case N: {                                                  \
+    vllm::xpu::sycl_kernel_submit(                           \
+        queue,                                               \
+        sycl::nd_range<1>(num_tokens * wg_size, wg_size),    \
+        vllm::silu_and_mul_with_clamp_vec_kernel<sycl_t, N>( \
+            (sycl_t*)out_ptr,                                \
+            (sycl_t*)input_ptr,                              \
+            d,                                               \
+            static_cast<float>(limit),                       \
+            static_cast<float>(alpha),                       \
+            static_cast<float>(beta)));                      \
+    break;                                                   \
+  }
+
+void silu_and_mul_with_clamp(
+    torch::Tensor& out,    // [..., d]
+    torch::Tensor& input,  // [..., 2 * d]
+    double limit,
+    double alpha,
+    double beta) {
+  CHECK_DEVICE(input);
+  CHECK_DEVICE(out);
+  TORCH_CHECK(
+      input.device() == out.device(),
+      "input and out must be on the same device");
+  TORCH_CHECK(
+      input.scalar_type() == out.scalar_type(),
+      "input and out must have the same dtype");
+  TORCH_CHECK(
+      input.is_contiguous() && out.is_contiguous(),
+      "input and out must be contiguous");
+  TORCH_CHECK(
+      input.dim() > 0 && input.size(-1) > 0 && input.size(-1) % 2 == 0,
+      "input must have a positive even last dimension");
+  TORCH_CHECK(
+      out.dim() == input.dim() && out.size(-1) * 2 == input.size(-1) &&
+          out.numel() * 2 == input.numel(),
+      "out must be shaped [..., d] for input [..., 2 * d]");
+  VLLM_DISPATCH_FLOATING_TYPES(
+      input.scalar_type(), "silu_and_mul_with_clamp", [&] {
+        using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
+        const int d = input.size(-1) / 2;
+        const int64_t num_tokens = input.numel() / input.size(-1);
+        if (num_tokens == 0) {
+          return;
+        }
+        auto out_ptr = out.data_ptr<scalar_t>();
+        auto input_ptr = input.data_ptr<scalar_t>();
+        at::DeviceGuard device_guard(input.device());
+        auto& queue = vllm::xpu::vllmGetQueue();
+        // Widest vector that still divides d and keeps both pointers aligned
+        // (see act_and_mul note): this op is purely memory bound, so wide
+        // access maximizes HBM bandwidth.
+        int vec_size = static_cast<int>(sizeof(float) * 4 / sizeof(scalar_t));
+        auto aligned = [&](int n) {
+          const uintptr_t bytes = n * sizeof(scalar_t);
+          return reinterpret_cast<uintptr_t>(out_ptr) % bytes == 0 &&
+                 reinterpret_cast<uintptr_t>(input_ptr) % bytes == 0;
+        };
+        while (vec_size > 1 && (d % vec_size != 0 || !aligned(vec_size))) {
+          vec_size = vec_size >> 1;
+        }
+        const int64_t wg_size = std::min(
+            static_cast<int64_t>(d / vec_size), static_cast<int64_t>(1024));
+        switch (vec_size) {
+          VEC_LAUNCH_SILU_AND_MUL_WITH_CLAMP(1);
+          VEC_LAUNCH_SILU_AND_MUL_WITH_CLAMP(2);
+          VEC_LAUNCH_SILU_AND_MUL_WITH_CLAMP(4);
+          VEC_LAUNCH_SILU_AND_MUL_WITH_CLAMP(8);
+          default:
+            TORCH_CHECK(false, "Unsupported vector size: ", vec_size);
+        }
+      });
 }

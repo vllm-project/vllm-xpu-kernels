@@ -206,14 +206,14 @@ CUTE_DEVICE void chunk_compute_A_kernel(
         // iteration may still be reading g_slm_ptr in the exp()
         // epilogue; all must arrive before any sub-group refills the
         // SLM (g_slm_ptr) for this iteration.
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
         CUTE_UNROLL
         for (int e = local_id; e < chunk_size; e += local_range) {
           g_slm_ptr[e] =
               a[(chunk_start_offset + e) + v_head_id * total_virtual_seqlen];
         }
 
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
 
         auto k_ptr = k +
                      static_cast<int64_t>(chunk_start_offset) * num_k_heads *
@@ -350,7 +350,7 @@ CUTE_DEVICE void chunk_inverse_kernel(
         for (int idx = local_id; idx < chunk_size; idx += local_range) {
           A_ptr_save[idx * chunk_size + idx] = 1.0f;
         }
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
 
         // inverse
         CUTE_UNROLL
@@ -370,7 +370,7 @@ CUTE_DEVICE void chunk_inverse_kernel(
           }
         }
 
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
 
         CUTE_UNROLL
         for (int m_idx = sg_id; m_idx < chunk_size; m_idx += sg_range) {
@@ -780,7 +780,7 @@ CUTE_DEVICE void chunk_compute_wu_kernel(
         // WAR fence: previous iteration's sub-groups may still be
         // reading beta_slm_ptr/g_slm_ptr; all must arrive before any
         // sub-group refills the SLM for this iteration.
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
         CUTE_UNROLL
         for (int e = local_id; e < chunk_size; e += local_range) {
           float beta_value =
@@ -791,7 +791,7 @@ CUTE_DEVICE void chunk_compute_wu_kernel(
           g_slm_ptr[e] = sycl::exp(a_value) * beta_value;
         }
 
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
 
         auto A_ptr = A +
                      static_cast<int64_t>(v_head_id) * total_virtual_seqlen *
@@ -903,7 +903,9 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
     const int num_k_heads,
     const int head_k_dim,
     const int num_v_heads,
-    const int head_v_dim) {
+    const int head_v_dim,
+    const int* checkpoint_offsets,
+    const int* checkpoint_state_indices) {
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
   int local_id = item.get_local_linear_id();
   int current_batch_id = item.get_group(0);
@@ -964,6 +966,29 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
         static_cast<int64_t>(cache_indices[batch_id]) * ssm_state_stride_0 +
         v_head_id * head_v_dim * head_k_dim;
 
+    // Internal prefill checkpoint: the state after the first
+    // `checkpoint_chunk * chunk_size` tokens is copied to its own cache slot.
+    int checkpoint_chunk = -1;
+    StateT* checkpoint_state_ptr = nullptr;
+    if (checkpoint_offsets != nullptr) {
+      const int ckpt_offset = checkpoint_offsets[batch_id];
+      const int ckpt_state_id = checkpoint_state_indices[batch_id];
+      if (ckpt_offset > 0 && ckpt_offset % chunk_size == 0 &&
+          ckpt_offset <= seq_len && ckpt_state_id > 0) {
+        checkpoint_chunk = ckpt_offset / chunk_size;
+        checkpoint_state_ptr =
+            ssm_state +
+            static_cast<int64_t>(ckpt_state_id) * ssm_state_stride_0 +
+            v_head_id * head_v_dim * head_k_dim;
+      }
+    }
+    auto copy_checkpoint_state = [&]() {
+      const int state_elems = head_v_dim * head_k_dim;
+      for (int e = local_id; e < state_elems; e += local_range) {
+        checkpoint_state_ptr[e] = ssm_state_ptr[e];
+      }
+    };
+
     for (int chunk_id = 0; chunk_id < current_chunks; ++chunk_id) {
       const bool has_prev_state = (chunk_id != 0) || initial_state;
       const int out_chunk_offset = seq_start_offset + chunk_id * chunk_size;
@@ -982,7 +1007,12 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
       // still be reading g_slm_ptr/g_multi_slm_ptr/g_exp_slm_ptr in
       // their output/state GEMM epilogues; all must arrive before any
       // sub-group refills these SLM buffers for this chunk.
-      item.barrier(sycl::access::fence_space::local_space);
+      sycl::group_barrier(item.get_group());
+      // The previous chunk's state is complete here, and it is only
+      // overwritten after the barrier below.
+      if (chunk_id == checkpoint_chunk) {
+        copy_checkpoint_state();
+      }
       CUTE_UNROLL
       for (int e = local_id; e < current_chunk_size; e += local_range) {
         float g_cumsum_value =
@@ -999,7 +1029,7 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
         g_multi_slm_ptr[e] = 0.0f;
         g_exp_slm_ptr[e] = 0.0f;
       }
-      item.barrier(sycl::access::fence_space::local_space);
+      sycl::group_barrier(item.get_group());
 
       auto W_ptr = w + v_head_id * total_virtual_seqlen * head_k_dim +
                    chunk_offset * head_k_dim;
@@ -1157,7 +1187,7 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
 
           // Barrier: ensure U_new[dv] is visible across all subgroups
           // before O2U reads it via U_tensor_T.
-          item.barrier(sycl::access::fence_space::local_space);
+          sycl::group_barrier(item.get_group());
 
           // --- O2U MMA: O[dv] += O1[dv] + O2 × U_T[dv] ---
           gemm_TTS(O2_tensor, U_tensor_T, tSrO_c, 0, dv, mma);
@@ -1226,6 +1256,10 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
         }
       }
     }
+    if (checkpoint_chunk == current_chunks) {
+      sycl::group_barrier(item.get_group());
+      copy_checkpoint_state();
+    }
     pre_chunks += current_chunks;
   }
 }
@@ -1273,7 +1307,9 @@ void kernel_launcher(
     const int num_k_heads,
     const int head_k_dim,
     const int num_v_heads,
-    const int head_v_dim) {
+    const int head_v_dim,
+    const int* checkpoint_offsets,
+    const int* checkpoint_state_indices) {
   using Element_non_CV = cutlass::platform::remove_cv_t<T>;
   auto op = XE_DPAS_TT<8, float, Element_non_CV>{};
 
@@ -1498,7 +1534,9 @@ void kernel_launcher(
               num_k_heads,
               head_k_dim,
               num_v_heads,
-              head_v_dim);
+              head_v_dim,
+              checkpoint_offsets,
+              checkpoint_state_indices);
         });
   });
 }
@@ -1521,7 +1559,9 @@ void chunk_gated_delta_rule_impl_xe2(
         has_initial_state,  // [batch_size] or None
     const int num_prefills,
     const int num_decodes,
-    const int* token_indx) {
+    const int* token_indx,
+    const int* checkpoint_offsets = nullptr,
+    const int* checkpoint_state_indices = nullptr) {
   if (num_prefills == 0 && num_decodes == 0) {
     return;
   }
@@ -1594,7 +1634,9 @@ void chunk_gated_delta_rule_impl_xe2(
       num_k_heads,                                                 \
       head_k_dim,                                                  \
       num_v_heads,                                                 \
-      head_v_dim);
+      head_v_dim,                                                  \
+      checkpoint_offsets,                                          \
+      checkpoint_state_indices);
 
 #define DISPATCH_STATE_DTYPE(scalar_t)                                  \
   do {                                                                  \
