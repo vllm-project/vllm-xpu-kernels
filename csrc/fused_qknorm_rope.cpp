@@ -14,6 +14,16 @@
 
 namespace vllm {
 
+template <typename T, int VEC>
+inline vllm::xpu::aligned_vec<T, VEC> load_vec(const T* ptr) {
+  return *reinterpret_cast<const vllm::xpu::aligned_vec<T, VEC>*>(ptr);
+}
+
+template <typename T, int VEC>
+inline void store_vec(T* ptr, const vllm::xpu::aligned_vec<T, VEC>& v) {
+  *reinterpret_cast<vllm::xpu::aligned_vec<T, VEC>*>(ptr) = v;
+}
+
 template <
     typename scalar_t,
     typename scalar_t_cache,
@@ -23,6 +33,12 @@ class fused_qk_norm_rope_kernel {
  public:
   static constexpr int SUB_GROUP_SIZE = 32;
   static constexpr int NUM_ELEMS_PER_THREAD = head_dim / SUB_GROUP_SIZE;
+  static constexpr int VEC =
+      std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>
+          ? (NUM_ELEMS_PER_THREAD >= 8 ? 8
+                                       : (NUM_ELEMS_PER_THREAD >= 2 ? 2 : 1))
+          : (NUM_ELEMS_PER_THREAD < 8 ? NUM_ELEMS_PER_THREAD : 8);
+  static constexpr int NUM_CHUNKS = NUM_ELEMS_PER_THREAD / VEC;
 
   static_assert(
       head_dim % (SUB_GROUP_SIZE * 2) == 0, "head_dim must be divisible by 64");
@@ -66,28 +82,24 @@ class fused_qk_norm_rope_kernel {
     if (token_idx >= num_tokens) return;
 
     const bool is_q = local_head_idx < num_heads_q;
-    const int head_idx = is_q ? local_head_idx : local_head_idx - num_heads_q;
-    const int num_heads = num_heads_q + num_heads_k + num_heads_v;
+    const int num_heads = total_qk_heads + num_heads_v;
+    const int offset_warp = (token_idx * num_heads + local_head_idx) * head_dim;
+    const int lane_dim_base = lane_id * NUM_ELEMS_PER_THREAD;
+    const int offset_thread = offset_warp + lane_dim_base;
 
-    // Compute the offset into the QKV tensor for this sub-group's head.
-    int offset_warp;
-    if (is_q) {
-      offset_warp = token_idx * num_heads * head_dim + head_idx * head_dim;
-    } else {
-      offset_warp = token_idx * num_heads * head_dim + num_heads_q * head_dim +
-                    head_idx * head_dim;
-    }
-    int offset_thread = offset_warp + lane_id * NUM_ELEMS_PER_THREAD;
-
-    // Load elements and compute sum of squares for RMSNorm.
+    // Load elements (vectorized) and compute sum of squares for RMSNorm.
     float elements[NUM_ELEMS_PER_THREAD];
     float sum_of_squares = 0.0f;
 
 #pragma unroll
-    for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-      float val = static_cast<float>(qkv[offset_thread + i]);
-      elements[i] = val;
-      sum_of_squares += val * val;
+    for (int c = 0; c < NUM_CHUNKS; c++) {
+      const auto v_in = load_vec<scalar_t, VEC>(qkv + offset_thread + c * VEC);
+#pragma unroll
+      for (int v = 0; v < VEC; v++) {
+        const float val = static_cast<float>(v_in[v]);
+        elements[c * VEC + v] = val;
+        sum_of_squares += val * val;
+      }
     }
 
     // Reduce sum across sub-group.
@@ -95,16 +107,21 @@ class fused_qk_norm_rope_kernel {
         sycl::reduce_over_group(sg, sum_of_squares, sycl::plus<float>());
 
     // Compute RMS normalization factor.
-    float rms_rcp =
+    const float rms_rcp =
         sycl::rsqrt(sum_of_squares / static_cast<float>(head_dim) + eps);
 
-    // Apply RMSNorm with learned weights.
+    // Load weights after reduction and apply RMSNorm.
     const scalar_t* weight = is_q ? q_weight : k_weight;
 #pragma unroll
-    for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-      int dim = lane_id * NUM_ELEMS_PER_THREAD + i;
-      float w = static_cast<float>(weight[dim]);
-      elements[i] *= rms_rcp * w;
+    for (int c = 0; c < NUM_CHUNKS; c++) {
+      const auto w_vec =
+          load_vec<scalar_t, VEC>(weight + lane_dim_base + c * VEC);
+#pragma unroll
+      for (int v = 0; v < VEC; v++) {
+        const int i = c * VEC + v;
+        const float w = static_cast<float>(w_vec[v]);
+        elements[i] *= rms_rcp * w;
+      }
     }
 
     // Apply RoPE.
@@ -116,56 +133,77 @@ class fused_qk_norm_rope_kernel {
 
     const int rotary_lanes = rotary_dim / NUM_ELEMS_PER_THREAD;
 
-    if (lane_id < rotary_lanes) {
-      if constexpr (!IS_NEOX) {
+    if constexpr (!IS_NEOX) {
+      if (lane_id < rotary_lanes) {
         // Interleaved-style RoPE (GPT-J style).
 #pragma unroll
         for (int i = 0; i < NUM_ELEMS_PER_THREAD / 2; ++i) {
           const int idx0 = 2 * i;
           const int idx1 = 2 * i + 1;
-          const int dim_idx = lane_id * NUM_ELEMS_PER_THREAD + idx0;
+          const int half_dim = (lane_dim_base + idx0) >> 1;
 
           const float val0 = elements[idx0];
           const float val1 = elements[idx1];
 
-          const int half_dim = dim_idx / 2;
           const float cos_val = static_cast<float>(cos_ptr[half_dim]);
           const float sin_val = static_cast<float>(sin_ptr[half_dim]);
 
           elements[idx0] = val0 * cos_val - val1 * sin_val;
           elements[idx1] = val0 * sin_val + val1 * cos_val;
         }
+      }
+    } else {
+      // Neox-style RoPE: compile-time constant XOR-8 fast path for half rotary,
+      // direct L1-cached partner load otherwise (zero indirect movs).
+      const int pair_offset = embed_dim / NUM_ELEMS_PER_THREAD;
+      const bool use_xor8 =
+          (embed_dim % NUM_ELEMS_PER_THREAD == 0) && (pair_offset == 8);
+      if (use_xor8) {
+        if (lane_id < 16) {
+#pragma unroll
+          for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
+            float partner_val = sycl::permute_group_by_xor(sg, elements[i], 8);
+            if (lane_id < 8) {
+              partner_val = -partner_val;
+            }
+            const int d = lane_dim_base + i;
+            const int half_dim = (d >= embed_dim) ? (d - embed_dim) : d;
+            const float cos_val = static_cast<float>(cos_ptr[half_dim]);
+            const float sin_val = static_cast<float>(sin_ptr[half_dim]);
+            elements[i] = elements[i] * cos_val + partner_val * sin_val;
+          }
+        }
       } else {
-        // Neox-style RoPE: exchange data with partner lane.
-        sycl::group_barrier(sg);
-        const int pair_offset = (rotary_dim / 2) / NUM_ELEMS_PER_THREAD;
-
 #pragma unroll
         for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-          float partner_val =
-              sycl::permute_group_by_xor(sg, elements[i], pair_offset);
-
-          if (lane_id < pair_offset) {
-            partner_val = -partner_val;
+          const int d = lane_dim_base + i;
+          if (d < rotary_dim) {
+            const int partner_dim =
+                (d < embed_dim) ? (d + embed_dim) : (d - embed_dim);
+            float partner_val =
+                static_cast<float>(qkv[offset_warp + partner_dim]) *
+                (rms_rcp * static_cast<float>(weight[partner_dim]));
+            if (d < embed_dim) {
+              partner_val = -partner_val;
+            }
+            const int half_dim = (d >= embed_dim) ? (d - embed_dim) : d;
+            const float cos_val = static_cast<float>(cos_ptr[half_dim]);
+            const float sin_val = static_cast<float>(sin_ptr[half_dim]);
+            elements[i] = elements[i] * cos_val + partner_val * sin_val;
           }
-
-          int dim_idx = lane_id * NUM_ELEMS_PER_THREAD + i;
-          dim_idx = (dim_idx * 2) % rotary_dim;
-          int half_dim = dim_idx / 2;
-
-          const float cos_val = static_cast<float>(cos_ptr[half_dim]);
-          const float sin_val = static_cast<float>(sin_ptr[half_dim]);
-
-          elements[i] = elements[i] * cos_val + partner_val * sin_val;
         }
-        sycl::group_barrier(sg);
       }
     }
 
-    // Store results back in-place.
+    // Store results back in-place (vectorized).
 #pragma unroll
-    for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-      qkv[offset_thread + i] = static_cast<scalar_t>(elements[i]);
+    for (int c = 0; c < NUM_CHUNKS; c++) {
+      vllm::xpu::aligned_vec<scalar_t, VEC> out_vec;
+#pragma unroll
+      for (int v = 0; v < VEC; v++) {
+        out_vec[v] = static_cast<scalar_t>(elements[c * VEC + v]);
+      }
+      store_vec<scalar_t, VEC>(qkv + offset_thread + c * VEC, out_vec);
     }
   }
 
@@ -196,6 +234,17 @@ class fused_qk_norm_rope_n_heads_kernel {
   static constexpr int NUM_ELEMS_PER_THREAD = head_dim / SUB_GROUP_SIZE;
   static constexpr int HALF_NEPT = NUM_ELEMS_PER_THREAD / 2;
   static constexpr int HALF_DIM = head_dim / 2;
+  static constexpr int VEC =
+      std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>
+          ? (NUM_ELEMS_PER_THREAD >= 8 ? 8
+                                       : (NUM_ELEMS_PER_THREAD >= 2 ? 2 : 1))
+          : (NUM_ELEMS_PER_THREAD < 8 ? NUM_ELEMS_PER_THREAD : 8);
+  static constexpr int NUM_CHUNKS = NUM_ELEMS_PER_THREAD / VEC;
+  static constexpr int CACHE_MAX_VEC =
+      16 / static_cast<int>(sizeof(scalar_t_cache));
+  static constexpr int CACHE_VEC =
+      HALF_NEPT < CACHE_MAX_VEC ? HALF_NEPT : CACHE_MAX_VEC;
+  static constexpr int CACHE_CHUNKS = HALF_NEPT / CACHE_VEC;
 
   static_assert(
       head_dim % (SUB_GROUP_SIZE * 2) == 0, "head_dim must be divisible by 64");
@@ -249,99 +298,165 @@ class fused_qk_norm_rope_n_heads_kernel {
     const int last_qk_head = total_qk_heads - 1;
     const int token_base = token_idx * num_heads;
 
+    const bool has_q = (first_head < num_heads_q);
+    const bool has_k = (first_head + HEADS_PER_SG > num_heads_q);
+
     const scalar_t_cache* cos_ptr =
         cos_sin_cache + position_ids[token_idx] * rotary_dim;
 
     HeadBatch sos{};
-    bool is_q_all[HEADS_PER_SG];
 
     if constexpr (INTERLEAVED) {
-      const scalar_t_cache* sin_ptr = cos_ptr + HALF_DIM;
-      float qw_f[HALF_NEPT], qw_p[HALF_NEPT], kw_f[HALF_NEPT], kw_p[HALF_NEPT];
-      float cos_j[HALF_NEPT], sin_j[HALF_NEPT];
-#pragma unroll
-      for (int j = 0; j < HALF_NEPT; j++) {
-        const int fd = lane_id * HALF_NEPT + j;
-        qw_f[j] = static_cast<float>(q_weight[fd]);
-        qw_p[j] = static_cast<float>(q_weight[fd + HALF_DIM]);
-        kw_f[j] = static_cast<float>(k_weight[fd]);
-        kw_p[j] = static_cast<float>(k_weight[fd + HALF_DIM]);
-        cos_j[j] = static_cast<float>(cos_ptr[fd]);
-        sin_j[j] = static_cast<float>(sin_ptr[fd]);
-      }
-
-      int off_all[HEADS_PER_SG];
+      const int lane_half_off = lane_id * HALF_NEPT;
       float ef[HEADS_PER_SG][HALF_NEPT];
       float ep[HEADS_PER_SG][HALF_NEPT];
+
 #pragma unroll
       for (int k = 0; k < HEADS_PER_SG; k++) {
         const int head = sycl::min(first_head + k, last_qk_head);
-        is_q_all[k] = head < num_heads_q;
-        off_all[k] = (token_base + head) * head_dim + lane_id * HALF_NEPT;
+        const int off = (token_base + head) * head_dim + lane_half_off;
+        const auto vf = load_vec<scalar_t, HALF_NEPT>(qkv + off);
+        const auto vp = load_vec<scalar_t, HALF_NEPT>(qkv + off + HALF_DIM);
 #pragma unroll
         for (int j = 0; j < HALF_NEPT; j++) {
-          ef[k][j] = static_cast<float>(qkv[off_all[k] + j]);
-          ep[k][j] = static_cast<float>(qkv[off_all[k] + HALF_DIM + j]);
+          ef[k][j] = static_cast<float>(vf[j]);
+          ep[k][j] = static_cast<float>(vp[j]);
           sos.v[k] += ef[k][j] * ef[k][j] + ep[k][j] * ep[k][j];
         }
       }
 
       sub_group_sum(sg, sos);
 
+      const scalar_t_cache* sin_ptr = cos_ptr + HALF_DIM;
+      float cos_j[HALF_NEPT], sin_j[HALF_NEPT];
 #pragma unroll
-      for (int k = 0; k < HEADS_PER_SG; k++) {
-        const float rms_rcp =
-            sycl::rsqrt(sos.v[k] / static_cast<float>(head_dim) + eps);
+      for (int c = 0; c < CACHE_CHUNKS; c++) {
+        const auto cv = load_vec<scalar_t_cache, CACHE_VEC>(
+            cos_ptr + lane_half_off + c * CACHE_VEC);
+        const auto sv = load_vec<scalar_t_cache, CACHE_VEC>(
+            sin_ptr + lane_half_off + c * CACHE_VEC);
+#pragma unroll
+        for (int v = 0; v < CACHE_VEC; v++) {
+          cos_j[c * CACHE_VEC + v] = static_cast<float>(cv[v]);
+          sin_j[c * CACHE_VEC + v] = static_cast<float>(sv[v]);
+        }
+      }
+
+      float qw_f[HALF_NEPT], qw_p[HALF_NEPT];
+      float kw_f[HALF_NEPT], kw_p[HALF_NEPT];
+      if constexpr (HEADS_PER_SG >= 8) {
+        if (has_q) {
+          const auto qfv =
+              load_vec<scalar_t, HALF_NEPT>(q_weight + lane_half_off);
+          const auto qpv = load_vec<scalar_t, HALF_NEPT>(
+              q_weight + lane_half_off + HALF_DIM);
+#pragma unroll
+          for (int j = 0; j < HALF_NEPT; j++) {
+            qw_f[j] = static_cast<float>(qfv[j]);
+            qw_p[j] = static_cast<float>(qpv[j]);
+          }
+        }
+        if (has_k) {
+          const auto kfv =
+              load_vec<scalar_t, HALF_NEPT>(k_weight + lane_half_off);
+          const auto kpv = load_vec<scalar_t, HALF_NEPT>(
+              k_weight + lane_half_off + HALF_DIM);
+#pragma unroll
+          for (int j = 0; j < HALF_NEPT; j++) {
+            kw_f[j] = static_cast<float>(kfv[j]);
+            kw_p[j] = static_cast<float>(kpv[j]);
+          }
+        }
+      } else {
+        const auto qfv =
+            load_vec<scalar_t, HALF_NEPT>(q_weight + lane_half_off);
+        const auto qpv =
+            load_vec<scalar_t, HALF_NEPT>(q_weight + lane_half_off + HALF_DIM);
+        const auto kfv =
+            load_vec<scalar_t, HALF_NEPT>(k_weight + lane_half_off);
+        const auto kpv =
+            load_vec<scalar_t, HALF_NEPT>(k_weight + lane_half_off + HALF_DIM);
 #pragma unroll
         for (int j = 0; j < HALF_NEPT; j++) {
-          const float nf =
-              ef[k][j] * rms_rcp * (is_q_all[k] ? qw_f[j] : kw_f[j]);
-          const float np =
-              ep[k][j] * rms_rcp * (is_q_all[k] ? qw_p[j] : kw_p[j]);
-          qkv[off_all[k] + j] =
-              static_cast<scalar_t>(nf * cos_j[j] - np * sin_j[j]);
-          qkv[off_all[k] + HALF_DIM + j] =
-              static_cast<scalar_t>(nf * sin_j[j] + np * cos_j[j]);
+          qw_f[j] = static_cast<float>(qfv[j]);
+          qw_p[j] = static_cast<float>(qpv[j]);
+          kw_f[j] = static_cast<float>(kfv[j]);
+          kw_p[j] = static_cast<float>(kpv[j]);
+        }
+      }
+
+#pragma unroll
+      for (int k = 0; k < HEADS_PER_SG; k++) {
+        const int head = sycl::min(first_head + k, last_qk_head);
+        const bool is_q = head < num_heads_q;
+        const int off = (token_base + head) * head_dim + lane_half_off;
+        const float rms_rcp =
+            sycl::rsqrt(sos.v[k] / static_cast<float>(head_dim) + eps);
+        vllm::xpu::aligned_vec<scalar_t, HALF_NEPT> out_f, out_p;
+#pragma unroll
+        for (int j = 0; j < HALF_NEPT; j++) {
+          const float nf = ef[k][j] * rms_rcp * (is_q ? qw_f[j] : kw_f[j]);
+          const float np = ep[k][j] * rms_rcp * (is_q ? qw_p[j] : kw_p[j]);
+          out_f[j] = static_cast<scalar_t>(nf * cos_j[j] - np * sin_j[j]);
+          out_p[j] = static_cast<scalar_t>(nf * sin_j[j] + np * cos_j[j]);
+        }
+        if (first_head + k < total_qk_heads) {
+          store_vec<scalar_t, HALF_NEPT>(qkv + off, out_f);
+          store_vec<scalar_t, HALF_NEPT>(qkv + off + HALF_DIM, out_p);
         }
       }
       return;
     }
 
+    const int lane_dim_base = lane_id * NUM_ELEMS_PER_THREAD;
     const scalar_t_cache* sin_ptr = cos_ptr + embed_dim;
+
+    // For head_dim < 256 (zero PVC spill pressure), issue weight and GPT-J
+    // cos/sin loads before qkv loads so their latency is hidden behind the
+    // RMS reduction. For head_dim >= 256, defer them until after reduction
+    // to eliminate PVC register spills.
     float q_w[NUM_ELEMS_PER_THREAD];
     float k_w[NUM_ELEMS_PER_THREAD];
-#pragma unroll
-    for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-      const int dim = lane_id * NUM_ELEMS_PER_THREAD + i;
-      q_w[i] = static_cast<float>(q_weight[dim]);
-      k_w[i] = static_cast<float>(k_weight[dim]);
-    }
-
-    // Issue the GPT-J cos/sin loads before the qkv loads so their latency
-    // is hidden behind the RMS reduction.
     float cos_r[HALF_NEPT], sin_r[HALF_NEPT];
-    if constexpr (!IS_NEOX) {
-      if (lane_id < rotary_lanes) {
+    if constexpr (head_dim < 256) {
 #pragma unroll
-        for (int i = 0; i < HALF_NEPT; ++i) {
-          cos_r[i] = static_cast<float>(cos_ptr[lane_id * HALF_NEPT + i]);
-          sin_r[i] = static_cast<float>(sin_ptr[lane_id * HALF_NEPT + i]);
+      for (int c = 0; c < NUM_CHUNKS; c++) {
+        const auto qv =
+            load_vec<scalar_t, VEC>(q_weight + lane_dim_base + c * VEC);
+        const auto kv =
+            load_vec<scalar_t, VEC>(k_weight + lane_dim_base + c * VEC);
+#pragma unroll
+        for (int v = 0; v < VEC; v++) {
+          q_w[c * VEC + v] = static_cast<float>(qv[v]);
+          k_w[c * VEC + v] = static_cast<float>(kv[v]);
+        }
+      }
+      if constexpr (!IS_NEOX) {
+        if (lane_id < rotary_lanes) {
+#pragma unroll
+          for (int i = 0; i < HALF_NEPT; ++i) {
+            cos_r[i] = static_cast<float>(cos_ptr[lane_id * HALF_NEPT + i]);
+            sin_r[i] = static_cast<float>(sin_ptr[lane_id * HALF_NEPT + i]);
+          }
         }
       }
     }
 
-    int off_all[HEADS_PER_SG];
     float elems[HEADS_PER_SG][NUM_ELEMS_PER_THREAD];
+
 #pragma unroll
     for (int k = 0; k < HEADS_PER_SG; k++) {
       const int head = sycl::min(first_head + k, last_qk_head);
-      is_q_all[k] = head < num_heads_q;
-      off_all[k] =
-          (token_base + head) * head_dim + lane_id * NUM_ELEMS_PER_THREAD;
+      const int off = (token_base + head) * head_dim + lane_dim_base;
 #pragma unroll
-      for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-        elems[k][i] = static_cast<float>(qkv[off_all[k] + i]);
-        sos.v[k] += elems[k][i] * elems[k][i];
+      for (int c = 0; c < NUM_CHUNKS; c++) {
+        const auto v_in = load_vec<scalar_t, VEC>(qkv + off + c * VEC);
+#pragma unroll
+        for (int v = 0; v < VEC; v++) {
+          const float val = static_cast<float>(v_in[v]);
+          elems[k][c * VEC + v] = val;
+          sos.v[k] += val * val;
+        }
       }
     }
 
@@ -349,16 +464,44 @@ class fused_qk_norm_rope_n_heads_kernel {
 
 #pragma unroll
     for (int k = 0; k < HEADS_PER_SG; k++) {
-      const float rms_rcp =
-          sycl::rsqrt(sos.v[k] / static_cast<float>(head_dim) + eps);
+      sos.v[k] = sycl::rsqrt(sos.v[k] / static_cast<float>(head_dim) + eps);
+    }
+
+    if constexpr (head_dim >= 256) {
 #pragma unroll
-      for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-        elems[k][i] *= rms_rcp * (is_q_all[k] ? q_w[i] : k_w[i]);
+      for (int c = 0; c < NUM_CHUNKS; c++) {
+        const auto qv =
+            load_vec<scalar_t, VEC>(q_weight + lane_dim_base + c * VEC);
+        const auto kv =
+            load_vec<scalar_t, VEC>(k_weight + lane_dim_base + c * VEC);
+#pragma unroll
+        for (int v = 0; v < VEC; v++) {
+          q_w[c * VEC + v] = static_cast<float>(qv[v]);
+          k_w[c * VEC + v] = static_cast<float>(kv[v]);
+        }
       }
     }
 
-    if (lane_id < rotary_lanes) {
-      if constexpr (!IS_NEOX) {
+#pragma unroll
+    for (int k = 0; k < HEADS_PER_SG; k++) {
+      const int head = sycl::min(first_head + k, last_qk_head);
+      const bool is_q = head < num_heads_q;
+      const float rms_rcp = sos.v[k];
+#pragma unroll
+      for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
+        elems[k][i] *= rms_rcp * (is_q ? q_w[i] : k_w[i]);
+      }
+    }
+
+    if constexpr (!IS_NEOX) {
+      if (lane_id < rotary_lanes) {
+        if constexpr (head_dim >= 256) {
+#pragma unroll
+          for (int i = 0; i < HALF_NEPT; ++i) {
+            cos_r[i] = static_cast<float>(cos_ptr[lane_id * HALF_NEPT + i]);
+            sin_r[i] = static_cast<float>(sin_ptr[lane_id * HALF_NEPT + i]);
+          }
+        }
 #pragma unroll
         for (int i = 0; i < HALF_NEPT; ++i) {
           const float cos_val = cos_r[i];
@@ -371,26 +514,54 @@ class fused_qk_norm_rope_n_heads_kernel {
             elems[k][2 * i + 1] = val0 * sin_val + val1 * cos_val;
           }
         }
-      } else {
+      }
+    } else {
+      const bool use_xor8 =
+          (embed_dim % NUM_ELEMS_PER_THREAD == 0) && (pair_offset == 8);
+      if (use_xor8) {
+        if (lane_id < 16) {
+#pragma unroll
+          for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
+            HeadBatch payload;
+#pragma unroll
+            for (int k = 0; k < HEADS_PER_SG; k++)
+              payload.v[k] = elems[k][i];
+            const HeadBatch partner =
+                sycl::permute_group_by_xor(sg, payload, 8);
+            const bool neg_partner = (lane_id < 8);
+
+            const int d = lane_dim_base + i;
+            const int half_dim = (d >= embed_dim) ? (d - embed_dim) : d;
+            const float cos_val = static_cast<float>(cos_ptr[half_dim]);
+            const float sin_val = static_cast<float>(sin_ptr[half_dim]);
+            const float signed_sin = neg_partner ? -sin_val : sin_val;
+#pragma unroll
+            for (int k = 0; k < HEADS_PER_SG; k++) {
+              elems[k][i] = payload.v[k] * cos_val + partner.v[k] * signed_sin;
+            }
+          }
+        }
+      } else if (lane_id < rotary_lanes) {
 #pragma unroll
         for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-          HeadBatch payload;
-#pragma unroll
-          for (int k = 0; k < HEADS_PER_SG; k++)
-            payload.v[k] = elems[k][i];
-          const HeadBatch partner =
-              sycl::permute_group_by_xor(sg, payload, pair_offset);
-          const float sign = (lane_id < pair_offset) ? -1.0f : 1.0f;
-
-          int dim_idx = (lane_id * NUM_ELEMS_PER_THREAD + i) * 2;
-          if (dim_idx >= rotary_dim) dim_idx -= rotary_dim;
-          const int half_dim = dim_idx >> 1;
+          const int d = lane_dim_base + i;
+          const int partner_dim =
+              (d < embed_dim) ? (d + embed_dim) : (d - embed_dim);
+          const int half_dim = (d >= embed_dim) ? (d - embed_dim) : d;
           const float cos_val = static_cast<float>(cos_ptr[half_dim]);
           const float sin_val = static_cast<float>(sin_ptr[half_dim]);
+          const float signed_sin = (d < embed_dim) ? -sin_val : sin_val;
+          const float qw_p = static_cast<float>(q_weight[partner_dim]);
+          const float kw_p = static_cast<float>(k_weight[partner_dim]);
 #pragma unroll
           for (int k = 0; k < HEADS_PER_SG; k++) {
-            elems[k][i] =
-                payload.v[k] * cos_val + sign * partner.v[k] * sin_val;
+            const int head = sycl::min(first_head + k, last_qk_head);
+            const bool is_q = head < num_heads_q;
+            const int head_base = (token_base + head) * head_dim;
+            const float partner_val =
+                static_cast<float>(qkv[head_base + partner_dim]) *
+                (sos.v[k] * (is_q ? qw_p : kw_p));
+            elems[k][i] = elems[k][i] * cos_val + partner_val * signed_sin;
           }
         }
       }
@@ -398,9 +569,18 @@ class fused_qk_norm_rope_n_heads_kernel {
 
 #pragma unroll
     for (int k = 0; k < HEADS_PER_SG; k++) {
+      if (first_head + k < total_qk_heads) {
+        const int head = sycl::min(first_head + k, last_qk_head);
+        const int off = (token_base + head) * head_dim + lane_dim_base;
 #pragma unroll
-      for (int i = 0; i < NUM_ELEMS_PER_THREAD; i++) {
-        qkv[off_all[k] + i] = static_cast<scalar_t>(elems[k][i]);
+        for (int c = 0; c < NUM_CHUNKS; c++) {
+          vllm::xpu::aligned_vec<scalar_t, VEC> out_vec;
+#pragma unroll
+          for (int v = 0; v < VEC; v++) {
+            out_vec[v] = static_cast<scalar_t>(elems[k][c * VEC + v]);
+          }
+          store_vec<scalar_t, VEC>(qkv + off + c * VEC, out_vec);
+        }
       }
     }
   }
@@ -484,7 +664,7 @@ void launch_fused_qk_norm_rope(
   using sycl_t = typename vllm::xpu::SyclTypeTrait<scalar_t>::Type;
   using sycl_cache_t = typename vllm::xpu::SyclTypeTrait<scalar_t_cache>::Type;
 
-  constexpr int block_size = 256;
+  constexpr int block_size = 128;
   constexpr int sgs_per_wg = block_size / 32;
 
   const int total_qk_heads = num_heads_q + num_heads_k;
