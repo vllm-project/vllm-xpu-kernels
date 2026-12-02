@@ -472,6 +472,16 @@ void fused_input_norm(
     torch::Tensor& weight,
     torch::Tensor& bias);
 
+void short_conv1d_decode(
+    torch::Tensor& out,
+    const torch::Tensor& x,
+    torch::Tensor& conv_state,
+    const torch::Tensor& weight,
+    const std::optional<torch::Tensor>& cache_indices,
+    bool state_channel_last,
+    bool add_residual,
+    double out_scale);
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compact_sampling_mask(
     const torch::Tensor& logits,
     const torch::Tensor& cu_num_logits,

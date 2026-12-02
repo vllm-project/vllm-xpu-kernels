@@ -419,6 +419,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "vmm_tensor_from_ptr(int ptr, int num_bytes, int device_index) -> "
       "Tensor");
   xpu_ops.impl("vmm_tensor_from_ptr", &vmm_tensor_from_ptr);
+
+  xpu_ops.def(
+      "short_conv1d_decode(Tensor(a!) out, Tensor x, Tensor(b!) conv_state, "
+      "Tensor weight, Tensor? cache_indices=None, "
+      "bool state_channel_last=False, bool add_residual=True, "
+      "float out_scale=1.0) -> ()");
+  xpu_ops.impl("short_conv1d_decode", torch::kXPU, &short_conv1d_decode);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
