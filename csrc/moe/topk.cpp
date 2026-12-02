@@ -514,7 +514,7 @@ class TopKGating {
       float max_val_with_bias = row_chunk_with_bias[0];
       float max_val = row_chunk[0];
       int expert_local = start_col;
-      int max_val_idx = 0;
+      [[maybe_unused]] int max_val_idx = 0;
 #pragma unroll
       for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
            ++ldg, col += COLS_PER_GROUP_LDG) {
@@ -529,32 +529,60 @@ class TopKGating {
             max_val_with_bias = val_with_bias;
             max_val = val;
             expert_local = col + ii;
-            max_val_idx = ldg * ELTS_PER_LDG + ii;
+            if constexpr (!(THREADS_PER_ROW > 1 && VPT <= 8)) {
+              max_val_idx = ldg * ELTS_PER_LDG + ii;
+            }
           }
         }
       }
 
-      // Now, we perform the argmax reduce. We use the butterfly pattern so
-      // threads reach consensus about the max. This will be useful for K > 1 so
-      // that the threads can agree on "who" had the max value. That thread can
-      // then blank out their max with -inf and the warp can run more
-      // iterations...
+      // Now, we perform the argmax reduce across the row's threads with
+      // lowest-expert tie-breaking. When a full sub-group owns one row and
+      // VPT <= 16, group collectives avoid butterfly-loop register pressure.
       int expert = expert_local;
+      if constexpr (THREADS_PER_ROW == WARP_SIZE && VPT <= 16) {
+        const float global_max_wb = sycl::reduce_over_group(
+            sg, max_val_with_bias, sycl::maximum<float>());
+        if constexpr (LDG_PER_THREAD == 1) {
+          static_assert(
+              WARP_SIZE <= 32,
+              "group_ballot extract_bits requires sub-group size <= 32");
+          // With LDG_PER_THREAD == 1, lane index increases monotonically with
+          // expert index, so ctz(eq_mask) selects the lowest expert on ties.
+          uint32_t eq_mask = 0;
+          sycl::ext::oneapi::group_ballot(
+              sg, max_val_with_bias == global_max_wb)
+              .extract_bits(eq_mask);
+          const uint32_t win_lane = eq_mask ? sycl::ctz(eq_mask) : 0u;
+          max_val = sycl::select_from_group(sg, max_val, win_lane);
+          expert = sycl::select_from_group(sg, expert_local, win_lane);
+        } else {
+          const int win_expert = sycl::reduce_over_group(
+              sg,
+              (max_val_with_bias == global_max_wb) ? expert_local : NUM_EXPERTS,
+              sycl::minimum<int>());
+          expert = (win_expert < NUM_EXPERTS) ? win_expert : 0;
+          const uint32_t win_lane =
+              static_cast<uint32_t>((expert / ELTS_PER_LDG) % THREADS_PER_ROW);
+          max_val = sycl::select_from_group(sg, max_val, win_lane);
+        }
+      } else {
 #pragma unroll
-      for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
-        float other_max_with_bias =
-            sycl::permute_group_by_xor(sg, max_val_with_bias, mask);
-        float other_max = sycl::permute_group_by_xor(sg, max_val, mask);
-        int other_expert = sycl::permute_group_by_xor(sg, expert, mask);
+        for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+          float other_max_with_bias =
+              sycl::permute_group_by_xor(sg, max_val_with_bias, mask);
+          float other_max = sycl::permute_group_by_xor(sg, max_val, mask);
+          int other_expert = sycl::permute_group_by_xor(sg, expert, mask);
 
-        // We want lower indices to "win" in every thread so we break ties this
-        // way
-        if (other_max_with_bias > max_val_with_bias ||
-            (other_max_with_bias == max_val_with_bias &&
-             other_expert < expert)) {
-          max_val_with_bias = other_max_with_bias;
-          max_val = other_max;
-          expert = other_expert;
+          // We want lower indices to "win" in every thread so we break ties
+          // this way
+          if (other_max_with_bias > max_val_with_bias ||
+              (other_max_with_bias == max_val_with_bias &&
+               other_expert < expert)) {
+            max_val_with_bias = other_max_with_bias;
+            max_val = other_max;
+            expert = other_expert;
+          }
         }
       }
 
@@ -579,10 +607,24 @@ class TopKGating {
         source_rows[idx] = k_idx * num_rows + thread_row;
       }
 
-      // Finally, we clear the value in the thread with the current max if there
-      // is another iteration to run.
-      if (expert == expert_local) {
-        row_chunk_with_bias[max_val_idx] = -10000.f;
+      // Clear the winning entry so subsequent k iterations skip it. For small
+      // VPT (>1 thread/row), an unrolled predicated clear avoids indirect GRF
+      // indexing without spilling.
+      if constexpr (THREADS_PER_ROW > 1 && VPT <= 8) {
+#pragma unroll
+        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
+             ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+          for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+            if (col + ii == expert) {
+              row_chunk_with_bias[ldg * ELTS_PER_LDG + ii] = -10000.f;
+            }
+          }
+        }
+      } else {
+        if (expert == expert_local) {
+          row_chunk_with_bias[max_val_idx] = -10000.f;
+        }
       }
     }
 
