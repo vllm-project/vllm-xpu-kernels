@@ -111,7 +111,22 @@ __attribute__((visibility("hidden"))) void policy_dispatch_func(
         "If this is unexpected, please report at:\n"
         "  https://github.com/vllm-project/vllm-xpu-kernels/issues/364");
   } else {
-    policy_dispatch_impl<chunk_policy, Bs...>(queue, cuQKType, args);
+    const bool full_fp8 = cuQKType.q_type == CutlassDType::float8_e4m3 ||
+                          cuQKType.q_type == CutlassDType::float8_e5m2;
+    if (full_fp8) {
+      if constexpr (
+          std::is_same_v<chunk_policy, chunk_policy_head128> ||
+          std::is_same_v<chunk_policy, chunk_policy_head256>) {
+        fp8_policy_dispatch_impl<chunk_policy, Bs...>(queue, cuQKType, args);
+      } else {
+        TORCH_CHECK(
+            false,
+            "Full fp8 chunk_prefill only supports head dimension 128 or 256 "
+            "with paged block_size >= 32.");
+      }
+    } else {
+      policy_dispatch_impl<chunk_policy, Bs...>(queue, cuQKType, args);
+    }
   }
 }
 
