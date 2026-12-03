@@ -40,7 +40,7 @@
 #include "cutlass/kernel_hardware_info.hpp"
 
 #include "cute/util/type_traits.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
+#include "csrc/xpu/attn/fmha_fusion.hpp"
 #include "csrc/xpu/attn/xe_2/collective/chunk_prefill_mainloop.hpp"
 #include "csrc/xpu/attn/xe_2/collective/chunk_prefill_epilogue.hpp"
 
