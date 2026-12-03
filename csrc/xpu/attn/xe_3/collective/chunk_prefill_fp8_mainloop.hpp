@@ -47,7 +47,7 @@
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/atom/mma_atom.hpp"
 #include "cute/util/sycl_vec.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
+#include "csrc/xpu/attn/fmha_fusion.hpp"
 
 #ifndef VLLM_GRF_SIZE
   #define VLLM_GRF_SIZE 256
@@ -131,9 +131,9 @@ xe_kv_retarget_payload(int* payload, Tensor2D const& t, int surf) {
 #endif
 }
 
-template <int RowMode, int N, class Tensor2D>
+template <int RowMode, int N, class BaseT, class Tensor2D>
 CUTLASS_DEVICE void xe_kv_retarget_payloads(
-    Xe2DPreparedPayloads<N>& prepared, Tensor2D const& t, int surf) {
+    Xe2DPreparedPayloads<N, BaseT>& prepared, Tensor2D const& t, int surf) {
   CUTLASS_PRAGMA_UNROLL
   for (int i = 0; i < N; ++i) {
     xe_kv_retarget_payload<RowMode>(prepared.payloads[i], t, surf);
@@ -588,12 +588,12 @@ struct FMHAFwdMainloop<
     // ------
 
     /* Initialization steps for first block: Q load, K/V payloads, O init */
-    using PreparedK_t =
-        decltype(prepare_payloads(copy_k, tKgK(_, _, _, 0, 0), tKrK));
-    using PreparedV_t =
-        decltype(prepare_payloads(copy_v, tVgV(_, _, _, 0, 0), tVrV));
+    using PreparedK_t = decltype(prepare_payloads(copy_k, tKgK(_, _, _, 0, 0)));
+    using PreparedV_t = decltype(prepare_payloads(copy_v, tVgV(_, _, _, 0, 0)));
     std::array<PreparedK_t, DTiles> prepared_k;
     std::array<PreparedV_t, VTiles> prepared_v;
+    auto k_seq_delta = [](auto rows) { return make_coord(rows, _0{}); };
+    auto v_seq_delta = [](auto rows) { return make_coord(_0{}, rows); };
 
     /* Preload + reorder Q once; reused across all K iterations. */
     CUTLASS_PRAGMA_UNROLL
@@ -627,19 +627,18 @@ struct FMHAFwdMainloop<
 
     CUTLASS_PRAGMA_UNROLL
     for (int D = 0; D < DTiles; D++) {
-      prepared_k[D] =
-          prepare_payloads(copy_k, tKgK(_, _, _, next_page_idx, D), tKrK);
+      prepared_k[D] = prepare_payloads(copy_k, tKgK(_, _, _, next_page_idx, D));
     }
     CUTLASS_PRAGMA_UNROLL
     for (int VV = 0; VV < VTiles; VV++) {
       prepared_v[VV] =
-          prepare_payloads(copy_v, tVgV(_, _, _, VV, next_page_idx), tVrV);
+          prepare_payloads(copy_v, tVgV(_, _, _, VV, next_page_idx));
     }
 
-    auto prepared_pk = prepare_payloads(
-        prefetch_k, pKgK(_, _, _, next_page_idx), pKgK(_, _, _, next_page_idx));
-    auto prepared_pv = prepare_payloads(
-        prefetch_v, pVgV(_, _, _, next_page_idx), pVgV(_, _, _, next_page_idx));
+    auto prepared_pk =
+        prepare_payloads(prefetch_k, pKgK(_, _, _, next_page_idx));
+    auto prepared_pv =
+        prepare_payloads(prefetch_v, pVgV(_, _, _, next_page_idx));
 
     // Large-surface mode: payloads address tiles relative to their sub-surface.
     // Payload deltas move the block Y offset, which is the token mode of both
@@ -655,17 +654,17 @@ struct FMHAFwdMainloop<
         int const rows = -kv_surf * kXeMaxSurfaceRows;
         CUTLASS_PRAGMA_UNROLL
         for (int D = 0; D < DTiles; D++) {
-          update_payloads(prepared_k[D], rows);
+          prepared_k[D] += k_seq_delta(rows);
           xe_kv_retarget_payloads<0>(prepared_k[D], K_2D, kv_surf);
         }
         CUTLASS_PRAGMA_UNROLL
         for (int VV = 0; VV < VTiles; VV++) {
-          update_payloads(prepared_v[VV], rows);
+          prepared_v[VV] += v_seq_delta(rows);
           xe_kv_retarget_payloads<1>(prepared_v[VV], V_2D, kv_surf);
         }
-        update_payloads(prepared_pk, rows);
+        prepared_pk += k_seq_delta(rows);
         xe_kv_retarget_payloads<0>(prepared_pk, K_2D, pf_surf);
-        update_payloads(prepared_pv, rows);
+        prepared_pv += v_seq_delta(rows);
         xe_kv_retarget_payloads<1>(prepared_pv, V_2D, pf_surf);
       }
     }
@@ -674,8 +673,8 @@ struct FMHAFwdMainloop<
                                  ? (prefetch_sg_active && blk_k0 < prefetch_k1)
                                  : prefetch_sg_active;
     if (do_prefetch) {
-      prefetch_with_payloads(prefetch_k, prepared_pk, shape(pKgK(_, _, _, 0)));
-      prefetch_with_payloads(prefetch_v, prepared_pv, shape(pVgV(_, _, _, 0)));
+      prefetch(prefetch_k, prepared_pk);
+      prefetch(prefetch_v, prepared_pv);
       if constexpr (kPrefetchDistance == 2) {
         /* Prime tile blk_k0+1 as well; the loop then advances to K+2. */
         int const prime_offset = PagedKV ? pf_page_offset : kv_stride;
@@ -693,12 +692,10 @@ struct FMHAFwdMainloop<
           pf_row = new_pf_row;
           pf_surf = new_pf_surf;
         }
-        update_payloads(prepared_pk, prime_delta);
-        update_payloads(prepared_pv, prime_delta);
-        prefetch_with_payloads(
-            prefetch_k, prepared_pk, shape(pKgK(_, _, _, 0)));
-        prefetch_with_payloads(
-            prefetch_v, prepared_pv, shape(pVgV(_, _, _, 0)));
+        prepared_pk += k_seq_delta(prime_delta);
+        prepared_pv += v_seq_delta(prime_delta);
+        prefetch(prefetch_k, prepared_pk);
+        prefetch(prefetch_v, prepared_pv);
       }
     }
     if (prefetch_only) return;
@@ -780,21 +777,20 @@ struct FMHAFwdMainloop<
 
       /* V prefetch for tile K+kPrefetchDistance */
       if (prefetch_sg_active) {
-        update_payloads(prepared_pv, pf_delta);
+        prepared_pv += v_seq_delta(pf_delta);
         if constexpr (has_large_surface) {
           if (new_pf_surf != pf_surf) {
             xe_kv_retarget_payloads<1>(prepared_pv, V_2D, new_pf_surf);
           }
         }
-        prefetch_with_payloads(
-            prefetch_v, prepared_pv, shape(pVgV(_, _, _, 0)));
+        prefetch(prefetch_v, prepared_pv);
       }
 
       /* GEMM 1: S = Q * K^T */
       CUTLASS_PRAGMA_UNROLL
       for (int D = 0; D < DTiles; D++) {
-        copy_with_multi_payloads(copy_k, prepared_k[D], tKrK);
-        update_payloads(prepared_k[D], kv_delta);
+        copy(copy_k, prepared_k[D], tKrK);
+        prepared_k[D] += k_seq_delta(kv_delta);
         if constexpr (has_large_surface) {
           if (new_kv_surf != kv_surf) {
             xe_kv_retarget_payloads<0>(prepared_k[D], K_2D, new_kv_surf);
@@ -806,7 +802,8 @@ struct FMHAFwdMainloop<
         if (D == 0) {
           // Null-src0 DPAS on the first K atom initializes tSrS without
           // clear().
-          cute::gemm<true>(mma_qk, tSrQ_d(_, _, 0), tSrK(_, _, 0), tSrS);
+          cute::gemm(
+              mma_qk.without_acc(), tSrQ_d(_, _, 0), tSrK(_, _, 0), tSrS);
           CUTLASS_PRAGMA_UNROLL
           for (int k = 1; k < kAtomsPerD; k++) {
             cute::gemm(mma_qk, tSrQ_d(_, _, k), tSrK(_, _, k), tSrS);
@@ -818,19 +815,18 @@ struct FMHAFwdMainloop<
 
       /* K prefetch for tile K+kPrefetchDistance */
       if (prefetch_sg_active) {
-        update_payloads(prepared_pk, pf_delta);
+        prepared_pk += k_seq_delta(pf_delta);
         if constexpr (has_large_surface) {
           if (new_pf_surf != pf_surf) {
             xe_kv_retarget_payloads<0>(prepared_pk, K_2D, new_pf_surf);
           }
         }
-        prefetch_with_payloads(
-            prefetch_k, prepared_pk, shape(pKgK(_, _, _, 0)));
+        prefetch(prefetch_k, prepared_pk);
       }
 
       auto load_v_tile = [&](int idx_vv, auto& tVrV_dst, auto& tArV_dst) {
-        copy_with_multi_payloads(copy_v, prepared_v[idx_vv], tVrV_dst);
-        update_payloads(prepared_v[idx_vv], kv_delta);
+        copy(copy_v, prepared_v[idx_vv], tVrV_dst);
+        prepared_v[idx_vv] += v_seq_delta(kv_delta);
         if constexpr (has_large_surface) {
           if (new_kv_surf != kv_surf) {
             xe_kv_retarget_payloads<1>(prepared_v[idx_vv], V_2D, new_kv_surf);
@@ -1015,12 +1011,10 @@ struct FMHAFwdMainloop<
           pf_surf = new_pf_surf;
         }
         if (prefetch_sg_active) {
-          update_payloads(prepared_pv, pf_delta);
-          prefetch_with_payloads(
-              prefetch_v, prepared_pv, shape(pVgV(_, _, _, 0)));
-          update_payloads(prepared_pk, pf_delta);
-          prefetch_with_payloads(
-              prefetch_k, prepared_pk, shape(pKgK(_, _, _, 0)));
+          prepared_pv += v_seq_delta(pf_delta);
+          prefetch(prefetch_v, prepared_pv);
+          prepared_pk += k_seq_delta(pf_delta);
+          prefetch(prefetch_k, prepared_pk);
         }
       }
     }

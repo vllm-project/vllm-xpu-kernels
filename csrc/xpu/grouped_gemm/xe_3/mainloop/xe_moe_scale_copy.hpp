@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "cutlass/gemm/collective/xe_common_blockscaled_mxfp.hpp"
+#include "cutlass/gemm/collective/xe_mma_blockscaled_scale_traits.hpp"
 
 namespace cute {
 
