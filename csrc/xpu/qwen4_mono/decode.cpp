@@ -511,7 +511,7 @@ inline bool wait_moe_route_m1(const Step& p, Item item, uint32_t epoch) {
   auto group = item.get_group();
   bool ready = false;
   if (group.leader()) {
-    const auto start = sx::clock<sx::clock_scope::sub_group>();
+    WaitClock clock{sx::clock<sx::clock_scope::sub_group>()};
     uint32_t polls = 0;
     while (true) {
       if (poll_uncached(&p.control->moe_route_epoch) == epoch) {
@@ -521,7 +521,7 @@ inline bool wait_moe_route_m1(const Step& p, Item item, uint32_t epoch) {
       }
       if ((++polls & 255u) == 0 &&
           (failed(p) ||
-           sx::clock<sx::clock_scope::sub_group>() - start > WaitCycles)) {
+           clock.expired(sx::clock<sx::clock_scope::sub_group>()))) {
         record_failure(p, 120);
         break;
       }

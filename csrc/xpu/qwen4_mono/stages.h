@@ -2,6 +2,7 @@
 #pragma once
 
 #include "decode.h"
+#include "wait_clock.h"
 
 namespace vllm::xpu::qwen4_mono {
 
@@ -28,7 +29,6 @@ using Mailbox = sycl::atomic_ref<
     sycl::memory_order::relaxed,
     sycl::memory_scope::system,
     sycl::access::address_space::global_space>;
-constexpr uint64_t WaitCycles = 1ull << 31;
 
 inline float sigmoid(float x) { return 1.f / (1.f + sycl::exp(-x)); }
 
@@ -83,12 +83,12 @@ struct Grid {
     }
     before_wait();
     if (group.leader()) {
-      const uint64_t start = sx::clock<sx::clock_scope::sub_group>();
+      WaitClock clock{sx::clock<sx::clock_scope::sub_group>()};
       uint32_t polls = 0;
       while (int32_t(poll_uncached(&step.control->arrivals) - target) < 0) {
         if ((++polls & 255u) == 0 &&
             (failed(step) ||
-             sx::clock<sx::clock_scope::sub_group>() - start > WaitCycles)) {
+             clock.expired(sx::clock<sx::clock_scope::sub_group>()))) {
           record_failure(step, phase);
           break;
         }
@@ -128,7 +128,7 @@ inline bool await_hc_m1(Item item, const Step& p, uint32_t& arrivals,
   bool ready = false;
   if (group.leader()) {
     const uint32_t target = tags[1] * producers;
-    const auto start = sx::clock<sx::clock_scope::sub_group>();
+    WaitClock clock{sx::clock<sx::clock_scope::sub_group>()};
     uint32_t polls = 0;
     while (true) {
       if (int32_t(poll_uncached(&arrivals) - target) >= 0) {
@@ -138,7 +138,7 @@ inline bool await_hc_m1(Item item, const Step& p, uint32_t& arrivals,
       }
       if ((++polls & 255u) == 0 &&
           (failed(p) ||
-           sx::clock<sx::clock_scope::sub_group>() - start > WaitCycles)) {
+           clock.expired(sx::clock<sx::clock_scope::sub_group>()))) {
         record_failure(p, code);
         break;
       }
@@ -218,12 +218,12 @@ inline void all_reduce(
     auto word = Mailbox(p.own[base + i]);
     uint64_t value = word.load();
     if (!matches(value, tag)) {
-      const auto start = sx::clock<sx::clock_scope::sub_group>();
+      WaitClock clock{sx::clock<sx::clock_scope::sub_group>()};
       uint32_t polls = 0;
       do {
         if ((++polls & 255u) == 0 &&
             (failed(p) ||
-             sx::clock<sx::clock_scope::sub_group>() - start > WaitCycles)) {
+             clock.expired(sx::clock<sx::clock_scope::sub_group>()))) {
           record_failure(p, 100 + phase);
           break;
         }
