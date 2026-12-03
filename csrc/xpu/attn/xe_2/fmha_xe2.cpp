@@ -124,14 +124,19 @@ void cutlass_chunk_prefill_impl(
     total_seqlen_k = num_blocks * block_size;
   }
 
+  // Causal attention with ranges runs on the local-mask kernels: the causal
+  // fold below sets window_size_right = 0 and the ranges widen each row.
   const bool is_bidir = bidir_range.has_value();
   if (is_bidir) {
     TORCH_CHECK(
         is_varlen && is_causal,
         "chunk prefill bidir_range requires varlen causal attention");
+    TORCH_CHECK(
+        !dynamic_causal.has_value(),
+        "chunk prefill bidir_range does not support dynamic_causal");
     if (!is_local) {
       is_local = true;
-      window_size_left = -1;
+      window_size_left = -1;  // unbounded
       window_size_right = -1;
     }
   }
@@ -202,10 +207,8 @@ void cutlass_chunk_prefill_impl(
   args.dynamic_causal = dynamic_causal.has_value()
                             ? dynamic_causal.value().data_ptr<int>()
                             : nullptr;
-  args.bidir_range =
-      is_bidir ? bidir_range.value().data_ptr<int>() : nullptr;
+  args.bidir_range = is_bidir ? bidir_range.value().data_ptr<int>() : nullptr;
   args.bidir_clamp = bidir_clamp;
-  args.cu_seqlens_q = cu_seqlens_q.data_ptr<int>();
   // Extract Q, K, V, O strides from tensors
   if (is_varlen) {
     // Q/O: [total_seq, num_heads, head_size]

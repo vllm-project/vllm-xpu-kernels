@@ -512,8 +512,12 @@ def flash_attn_varlen_func(
     assert block_table is not None or cu_seqlens_k is not None, \
         "when block_table is disabled, cu_seqlens_k is needed"
 
-    if bidir_range is not None and not causal:
-        raise ValueError("bidir_range requires causal=True")
+    if bidir_range is not None:
+        if not causal:
+            raise ValueError("bidir_range requires causal=True")
+        if dynamic_causal is not None:
+            raise ValueError(
+                "bidir_range cannot be combined with dynamic_causal")
 
     if softmax_scale is None:
         softmax_scale = q.shape[-1]**(-0.5)
@@ -642,7 +646,6 @@ def flash_attn_varlen_func(
                 splits_per_seq_dev,
                 work_list_dev,
                 dynamic_causal,
-                1,
                 bidir_range,
                 bidir_clamp,
             )

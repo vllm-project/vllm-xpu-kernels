@@ -182,7 +182,6 @@ std::vector<at::Tensor> mha_varlen_fwd(
     std::optional<at::Tensor>& splits_per_seq,
     std::optional<at::Tensor>& work_list,
     std::optional<const at::Tensor>& dynamic_causal,
-    int64_t spec_q_len,
     std::optional<const at::Tensor>& bidir_range,
     bool bidir_clamp) {
   auto q_type = q.scalar_type();
@@ -235,7 +234,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
         range.dim() == 2 && range.size(1) == 2 && range.size(0) >= q.size(0),
         "bidir_range must be [num_query_tokens, 2]");
     TORCH_CHECK(is_causal, "bidir_range requires is_causal=true");
-    TORCH_CHECK(spec_q_len == 1, "bidir_range requires spec_q_len=1");
+    TORCH_CHECK(
+        !dynamic_causal.has_value(),
+        "bidir_range cannot be combined with dynamic_causal");
   }
 
   at::Tensor block_table;
@@ -568,7 +569,6 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "softcap, bool return_softmax, "
       "Generator? gen, int? num_splits, bool mix_batch, Tensor? "
       "splits_per_seq, Tensor? work_list, Tensor? dynamic_causal=None, "
-      "int spec_q_len=1, "
       "Tensor? bidir_range=None, bool bidir_clamp=False) -> Tensor[]");
   ops.impl(
       "varlen_fwd",

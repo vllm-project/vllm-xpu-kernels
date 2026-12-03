@@ -214,9 +214,6 @@ struct FMHAFwdMainloop<
     int local_left, local_right;
     // Physical stride between paged blocks in seq-position units.
     int page_stride_elements;
-    const int* bidir_range;
-    bool bidir_clamp;
-    const int* cu_seqlens_q;
   };
 
   // Kernel-facing parameters
@@ -247,10 +244,7 @@ struct FMHAFwdMainloop<
         args.total_seqlen_kv,
         args.local_left,
         args.local_right,
-        args.page_stride_elements,
-        args.bidir_range,
-        args.bidir_clamp,
-        args.cu_seqlens_q};
+        args.page_stride_elements};
   }
 
   CUTLASS_HOST_DEVICE static bool can_implement(Arguments const&) {
@@ -289,7 +283,9 @@ struct FMHAFwdMainloop<
       int seq_len,
       int full_tile_offset,
       int blk_local_l_safe,
-      int blk_local_r_safe) {
+      int blk_local_r_safe,
+      int row_lo,    // LocalMask: lane r holds the key interval
+      int row_hi) {  // [row_lo, row_hi] of subgroup row r
     using namespace sycl::ext::oneapi::this_work_item;
 
     // Short dimension names:
@@ -654,40 +650,25 @@ struct FMHAFwdMainloop<
           tSrS(i) = sycl::fmin(tSrS(i), broadcast<1>(k_rem_mask, tSrS, i));
         }
       }
-      /* Local masking */
+      /* Local masking: row j keeps keys [lo_j, hi_j] */
       if constexpr (LocalMask) {
         const bool need_left = (K < blk_local_l_safe);
         const bool need_right = (K > blk_local_r_safe);
         if (need_left || need_right) {
-          Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
-          Tensor gP = local_tile(
-              cPgP, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), K));
-          auto cS_thread = thr_mma_qk.partition_C(gP);
+          constexpr int n_reps = tile_k / intel::sg_size;
+          constexpr int elems_per_n = tSrS.size() / n_reps;
+          auto sg = get_sub_group();
+          int const k_base = K * tile_k + lane_id;
           CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < tSrS.size(); ++i) {
-            int row_idx = get<0>(cS_thread(i));
-            int col_idx = get<1>(cS_thread(i)) - full_tile_offset;
-            bool left_mask = col_idx < row_idx - params.local_left;
-            bool right_mask = col_idx > row_idx + params.local_right;
-            if (params.bidir_range != nullptr) {
-              int row_abs =
-                  params.cu_seqlens_q[idx_b] + row_idx;
-              int start = params.bidir_range[2 * row_abs];
-              int end = params.bidir_range[2 * row_abs + 1];
-              if (start <= row_abs && row_abs <= end) {
-                int lo = row_abs - params.local_left;
-                int hi = row_abs + params.local_right;
-                hi = cute::max(hi, end);
-                if (!params.bidir_clamp) {
-                  lo = cute::min(lo, start);
-                }
-                int key_abs = col_idx + full_tile_offset;
-                left_mask = key_abs < lo;
-                right_mask = key_abs > hi;
+          for (int j = 0; j < elems_per_n; j++) {
+            int const lo_j = group_broadcast(sg, row_lo, j);
+            int const hi_j = group_broadcast(sg, row_hi, j);
+            CUTLASS_PRAGMA_UNROLL
+            for (int n = 0; n < n_reps; n++) {
+              int const col = k_base + n * intel::sg_size;
+              if (col < lo_j || col > hi_j) {
+                tSrS(n * elems_per_n + j) = ElementS(-INFINITY);
               }
-            }
-            if (left_mask || right_mask) {
-              tSrS(i) = ElementS(-INFINITY);
             }
           }
         }
@@ -915,9 +896,6 @@ struct DecodeFwdMainloop<
     int window_size_right;
     // Physical stride between paged blocks in seq-position units
     int page_stride_elements;
-    const int* bidir_range;
-    bool bidir_clamp;
-    const int* cu_seqlens_q;
   };
 
   // Kernel-facing parameters
@@ -948,10 +926,7 @@ struct DecodeFwdMainloop<
         args.total_seqlen_kv,
         args.window_size_left,
         args.window_size_right,
-        args.page_stride_elements,
-        args.bidir_range,
-        args.bidir_clamp,
-        args.cu_seqlens_q};
+        args.page_stride_elements};
   }
 
   CUTLASS_HOST_DEVICE static bool can_implement(Arguments const&) {
