@@ -141,6 +141,80 @@ struct chunk_policy_head512 {
   using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
 };
 
+// -----------------------------------------------------------------------------
+// Isolated full-fp8 (fp8 Q/K/V) chunk_prefill policies.
+// Used exclusively by the full-fp8 dispatch branch in
+// xe_3/chunk_prefill_fp8.hpp so fp8 tiles can be tuned independently of the
+// half/bf16 policies above.
+// -----------------------------------------------------------------------------
+struct fp8_chunk_policy_head128 {
+#if defined(VLLM_GRF_SIZE) && (VLLM_GRF_SIZE >= 512)
+  using ShapeQK = Shape<_512, _64, _128>;
+  using ShapePV = Shape<_512, _64, _64>;
+  using ShapeOut = Shape<_512, _128>;
+  using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
+
+  using ShapeQK_Causal = Shape<_256, _64, _128>;
+  using ShapePV_Causal = Shape<_256, _64, _64>;
+  using ShapeOut_Causal = Shape<_256, _128>;
+  using SubgroupLayoutQK_Causal = Layout<Shape<_16, _1, _1>>;
+#else
+  // 256-GRF tile shapes: 8 rows/SG (SGTileQ = 8) with 32-wide KV blocks keeps
+  // peak register usage well under 256 GRFs (zero spills) and supports any
+  // paged block_size that is a multiple of 32.
+  using ShapeQK = Shape<_256, _32, _64>;
+  using ShapePV = Shape<_256, _64, _32>;
+  using ShapeOut = Shape<_256, _128>;
+  using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
+
+  using ShapeQK_Causal = Shape<_128, _32, _64>;
+  using ShapePV_Causal = Shape<_128, _64, _32>;
+  using ShapeOut_Causal = Shape<_128, _128>;
+  using SubgroupLayoutQK_Causal = Layout<Shape<_16, _1, _1>>;
+#endif
+};
+
+struct fp8_chunk_policy_head256 {
+#if defined(VLLM_GRF_SIZE) && (VLLM_GRF_SIZE >= 512)
+  using ShapeQK = Shape<_256, _32, _128>;
+  using ShapePV = Shape<_256, _64, _32>;
+  using ShapeOut = Shape<_256, _256>;
+  using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
+
+  using ShapeQK_CausalSmallQ = Shape<_64, _32, _128>;
+  using ShapePV_CausalSmallQ = Shape<_64, _64, _32>;
+  using ShapeOut_CausalSmallQ = Shape<_64, _256>;
+  using SubgroupLayoutQK_CausalSmallQ = Layout<Shape<_4, _1, _1>>;
+#else
+  // 256-GRF tile shapes: 8 rows/SG (SGTileQ = 8) with 32-wide D/V sub-tiles
+  // keeps O accumulator to 128 GRFs and avoids register spills.
+  using ShapeQK = Shape<_256, _32, _32>;
+  using ShapePV = Shape<_256, _32, _32>;
+  using ShapeOut = Shape<_256, _256>;
+  using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
+
+  using ShapeQK_CausalSmallQ = Shape<_64, _32, _32>;
+  using ShapePV_CausalSmallQ = Shape<_64, _32, _32>;
+  using ShapeOut_CausalSmallQ = Shape<_64, _256>;
+  using SubgroupLayoutQK_CausalSmallQ = Layout<Shape<_8, _1, _1>>;
+#endif
+};
+
+template <typename StdPolicy>
+struct fp8_policy_of {
+  using type = StdPolicy;
+};
+template <>
+struct fp8_policy_of<chunk_policy_head128> {
+  using type = fp8_chunk_policy_head128;
+};
+template <>
+struct fp8_policy_of<chunk_policy_head256> {
+  using type = fp8_chunk_policy_head256;
+};
+template <typename StdPolicy>
+using fp8_policy_of_t = typename fp8_policy_of<StdPolicy>::type;
+
 // chunk_prefill policies with TileShapeQK[1] = 16 (for block_size = 16).
 // These mirror the head-size policies above but halve the K-dim sub-tile so
 // that page_size=16 satisfies tiles_per_page = page_size / TileShapeQK[1] = 1.

@@ -42,7 +42,7 @@
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/atom/mma_atom.hpp"
 #include "cute/util/sycl_vec.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
+#include "csrc/xpu/attn/fmha_fusion.hpp"
 #include "csrc/xpu/attn/paged_decode_tuning.h"
 
 #ifndef VLLM_GRF_SIZE
@@ -141,9 +141,9 @@ xe_kv_retarget_payload(int* payload, Tensor2D const& t, int surf) {
 }
 
 // Re-point every payload of a prepared K/V copy at sub-surface `surf`.
-template <int RowMode, int N, class Tensor2D>
+template <int RowMode, int N, class BaseT, class Tensor2D>
 CUTLASS_DEVICE void xe_kv_retarget_payloads(
-    Xe2DPreparedPayloads<N>& prepared, Tensor2D const& t, int surf) {
+    Xe2DPreparedPayloads<N, BaseT>& prepared, Tensor2D const& t, int surf) {
   CUTLASS_PRAGMA_UNROLL
   for (int i = 0; i < N; ++i) {
     xe_kv_retarget_payload<RowMode>(prepared.payloads[i], t, surf);
@@ -716,12 +716,12 @@ struct FMHAFwdMainloop<
     // ------
 
     /* Initialization steps for first block: Q/K prefetch, O init */
-    using PreparedK_t =
-        decltype(prepare_payloads(copy_k, tKgK(_, _, _, 0, 0), tKrK));
-    using PreparedV_t =
-        decltype(prepare_payloads(copy_v, tVgV(_, _, _, 0, 0), tVrV));
+    using PreparedK_t = decltype(prepare_payloads(copy_k, tKgK(_, _, _, 0, 0)));
+    using PreparedV_t = decltype(prepare_payloads(copy_v, tVgV(_, _, _, 0, 0)));
     std::array<PreparedK_t, DTiles> prepared_k;
     std::array<PreparedV_t, VTiles> prepared_v;
+    auto k_seq_delta = [](auto rows) { return make_coord(rows, _0{}); };
+    auto v_seq_delta = [](auto rows) { return make_coord(_0{}, rows); };
 
     /* Preload + reorder Q once; reused across all K iterations. */
     [[maybe_unused]] float q_amax = 0.f;
@@ -779,19 +779,18 @@ struct FMHAFwdMainloop<
 
     CUTLASS_PRAGMA_UNROLL
     for (int D = 0; D < DTiles; D++) {
-      prepared_k[D] =
-          prepare_payloads(copy_k, tKgK(_, _, _, next_page_idx, D), tKrK);
+      prepared_k[D] = prepare_payloads(copy_k, tKgK(_, _, _, next_page_idx, D));
     }
     CUTLASS_PRAGMA_UNROLL
     for (int VV = 0; VV < VTiles; VV++) {
       prepared_v[VV] =
-          prepare_payloads(copy_v, tVgV(_, _, _, VV, next_page_idx), tVrV);
+          prepare_payloads(copy_v, tVgV(_, _, _, VV, next_page_idx));
     }
 
-    auto prepared_pk = prepare_payloads(
-        prefetch_k, pKgK(_, _, _, next_page_idx), pKgK(_, _, _, next_page_idx));
-    auto prepared_pv = prepare_payloads(
-        prefetch_v, pVgV(_, _, _, next_page_idx), pVgV(_, _, _, next_page_idx));
+    auto prepared_pk =
+        prepare_payloads(prefetch_k, pKgK(_, _, _, next_page_idx));
+    auto prepared_pv =
+        prepare_payloads(prefetch_v, pVgV(_, _, _, next_page_idx));
 
     // Large-surface mode: payloads address tiles relative to their sub-surface.
     // Payload deltas move the block Y offset, which is the token mode of both
@@ -804,24 +803,24 @@ struct FMHAFwdMainloop<
         int const rows = -kv_surf * kXeMaxSurfaceRows;
         CUTLASS_PRAGMA_UNROLL
         for (int D = 0; D < DTiles; D++) {
-          update_payloads(prepared_k[D], rows);
+          prepared_k[D] += k_seq_delta(rows);
           xe_kv_retarget_payloads<0>(prepared_k[D], K_2D, kv_surf);
         }
         CUTLASS_PRAGMA_UNROLL
         for (int VV = 0; VV < VTiles; VV++) {
-          update_payloads(prepared_v[VV], rows);
+          prepared_v[VV] += v_seq_delta(rows);
           xe_kv_retarget_payloads<1>(prepared_v[VV], V_2D, kv_surf);
         }
-        update_payloads(prepared_pk, rows);
+        prepared_pk += k_seq_delta(rows);
         xe_kv_retarget_payloads<0>(prepared_pk, K_2D, kv_surf);
-        update_payloads(prepared_pv, rows);
+        prepared_pv += v_seq_delta(rows);
         xe_kv_retarget_payloads<1>(prepared_pv, V_2D, kv_surf);
       }
     }
 
     if (prefetch_sg_active) {
-      prefetch_with_payloads(prefetch_k, prepared_pk, shape(pKgK(_, _, _, 0)));
-      prefetch_with_payloads(prefetch_v, prepared_pv, shape(pVgV(_, _, _, 0)));
+      prefetch(prefetch_k, prepared_pk);
+      prefetch(prefetch_v, prepared_pv);
     }
 
     clear(tArA);
@@ -880,23 +879,23 @@ struct FMHAFwdMainloop<
 
       /* V prefetch for next iter */
       if (prefetch_sg_active) {
-        update_payloads(prepared_pv, page_offset);
-        prefetch_with_payloads(
-            prefetch_v, prepared_pv, shape(pVgV(_, _, _, 0)));
+        prepared_pv += v_seq_delta(page_offset);
+        prefetch(prefetch_v, prepared_pv);
       }
 
       /* GEMM 1: S = Q * K^T */
       CUTLASS_PRAGMA_UNROLL
       for (int D = 0; D < DTiles; D++) {
-        copy_with_multi_payloads(copy_k, prepared_k[D], tKrK);
-        update_payloads(prepared_k[D], page_offset);
+        copy(copy_k, prepared_k[D], tKrK);
+        prepared_k[D] += k_seq_delta(page_offset);
         reorder(tKrK, tSrK);
 
         auto const& tSrQ_d = tSrQ_arr[D];
         if (D == 0) {
           // Null-src0 DPAS on the first K atom initializes tSrS without a
           // clear().
-          cute::gemm<true>(mma_qk, tSrQ_d(_, _, 0), tSrK(_, _, 0), tSrS);
+          cute::gemm(
+              mma_qk.without_acc(), tSrQ_d(_, _, 0), tSrK(_, _, 0), tSrS);
           CUTLASS_PRAGMA_UNROLL
           for (int k = 1; k < kAtomsPerD; k++) {
             cute::gemm(mma_qk, tSrQ_d(_, _, k), tSrK(_, _, k), tSrS);
@@ -908,15 +907,14 @@ struct FMHAFwdMainloop<
 
       /* K prefetch for next iteration */
       if (prefetch_sg_active) {
-        update_payloads(prepared_pk, page_offset);
-        prefetch_with_payloads(
-            prefetch_k, prepared_pk, shape(pKgK(_, _, _, 0)));
+        prepared_pk += k_seq_delta(page_offset);
+        prefetch(prefetch_k, prepared_pk);
       }
 
       /* Early V-load for VV=0: overlap memory latency with softmax scalar work
        */
-      copy_with_multi_payloads(copy_v, prepared_v[0], tVrV);
-      update_payloads(prepared_v[0], page_offset);
+      copy(copy_v, prepared_v[0], tVrV);
+      prepared_v[0] += v_seq_delta(page_offset);
 
       /* Causal masking and k remainder masking */
       if constexpr (CausalMask) {
@@ -991,8 +989,8 @@ struct FMHAFwdMainloop<
       CUTLASS_PRAGMA_UNROLL
       for (int VV = 0; VV < VTiles; VV++) {
         if (VV > 0) {
-          copy_with_multi_payloads(copy_v, prepared_v[VV], tVrV);
-          update_payloads(prepared_v[VV], page_offset);
+          copy(copy_v, prepared_v[VV], tVrV);
+          prepared_v[VV] += v_seq_delta(page_offset);
         }
         reorder(tVrV, tArV);
 
