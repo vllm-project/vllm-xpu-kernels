@@ -34,7 +34,9 @@ void cutlass_chunk_prefill_xe2(
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
     std::optional<const at::Tensor>& is_prefill,
-    std::optional<const at::Tensor>& dynamic_causal) {
+    std::optional<const at::Tensor>& dynamic_causal,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   cutlass_chunk_prefill_impl(
       queue,
       query,
@@ -59,7 +61,9 @@ void cutlass_chunk_prefill_xe2(
       is_sink,
       softmax_lse,
       is_prefill,
-      dynamic_causal);
+      dynamic_causal,
+      bidir_range,
+      bidir_clamp);
 }
 
 void cutlass_chunk_prefill_impl(
@@ -86,7 +90,9 @@ void cutlass_chunk_prefill_impl(
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
     std::optional<const at::Tensor>& is_prefill,
-    std::optional<const at::Tensor>& dynamic_causal) {
+    std::optional<const at::Tensor>& dynamic_causal,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   // general params
   int batch_size, num_heads_q, num_heads_kv, head_size;
   // additional params
@@ -116,6 +122,18 @@ void cutlass_chunk_prefill_impl(
     num_heads_kv = key_cache.size(2);
     max_blocks_per_seq = block_table.size(1);
     total_seqlen_k = num_blocks * block_size;
+  }
+
+  const bool is_bidir = bidir_range.has_value();
+  if (is_bidir) {
+    TORCH_CHECK(
+        is_varlen && is_causal,
+        "chunk prefill bidir_range requires varlen causal attention");
+    if (!is_local) {
+      is_local = true;
+      window_size_left = -1;
+      window_size_right = -1;
+    }
   }
 
   if (is_local) {
@@ -184,6 +202,10 @@ void cutlass_chunk_prefill_impl(
   args.dynamic_causal = dynamic_causal.has_value()
                             ? dynamic_causal.value().data_ptr<int>()
                             : nullptr;
+  args.bidir_range =
+      is_bidir ? bidir_range.value().data_ptr<int>() : nullptr;
+  args.bidir_clamp = bidir_clamp;
+  args.cu_seqlens_q = cu_seqlens_q.data_ptr<int>();
   // Extract Q, K, V, O strides from tensors
   if (is_varlen) {
     // Q/O: [total_seq, num_heads, head_size]

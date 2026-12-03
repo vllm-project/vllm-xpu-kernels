@@ -214,6 +214,9 @@ struct FMHAFwdMainloop<
     int local_left, local_right;
     // Physical stride between paged blocks in seq-position units.
     int page_stride_elements;
+    const int* bidir_range;
+    bool bidir_clamp;
+    const int* cu_seqlens_q;
   };
 
   // Kernel-facing parameters
@@ -244,7 +247,10 @@ struct FMHAFwdMainloop<
         args.total_seqlen_kv,
         args.local_left,
         args.local_right,
-        args.page_stride_elements};
+        args.page_stride_elements,
+        args.bidir_range,
+        args.bidir_clamp,
+        args.cu_seqlens_q};
   }
 
   CUTLASS_HOST_DEVICE static bool can_implement(Arguments const&) {
@@ -663,6 +669,23 @@ struct FMHAFwdMainloop<
             int col_idx = get<1>(cS_thread(i)) - full_tile_offset;
             bool left_mask = col_idx < row_idx - params.local_left;
             bool right_mask = col_idx > row_idx + params.local_right;
+            if (params.bidir_range != nullptr) {
+              int row_abs =
+                  params.cu_seqlens_q[idx_b] + row_idx;
+              int start = params.bidir_range[2 * row_abs];
+              int end = params.bidir_range[2 * row_abs + 1];
+              if (start <= row_abs && row_abs <= end) {
+                int lo = row_abs - params.local_left;
+                int hi = row_abs + params.local_right;
+                hi = cute::max(hi, end);
+                if (!params.bidir_clamp) {
+                  lo = cute::min(lo, start);
+                }
+                int key_abs = col_idx + full_tile_offset;
+                left_mask = key_abs < lo;
+                right_mask = key_abs > hi;
+              }
+            }
             if (left_mask || right_mask) {
               tSrS(i) = ElementS(-INFINITY);
             }
@@ -892,6 +915,9 @@ struct DecodeFwdMainloop<
     int window_size_right;
     // Physical stride between paged blocks in seq-position units
     int page_stride_elements;
+    const int* bidir_range;
+    bool bidir_clamp;
+    const int* cu_seqlens_q;
   };
 
   // Kernel-facing parameters
@@ -922,7 +948,10 @@ struct DecodeFwdMainloop<
         args.total_seqlen_kv,
         args.window_size_left,
         args.window_size_right,
-        args.page_stride_elements};
+        args.page_stride_elements,
+        args.bidir_range,
+        args.bidir_clamp,
+        args.cu_seqlens_q};
   }
 
   CUTLASS_HOST_DEVICE static bool can_implement(Arguments const&) {

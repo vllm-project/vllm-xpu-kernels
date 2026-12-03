@@ -94,6 +94,9 @@ struct chunk_prefill_args_t {
   int page_stride_elements = 0;
   // Per-sequence mask: nonzero = causal, zero = bidirectional.
   const int* dynamic_causal = nullptr;
+  // Local-mask range per absolute query token: [start, end], or (-1, -1).
+  const int* bidir_range = nullptr;
+  bool bidir_clamp = false;
 };
 
 template <class FMHAKernel, bool isVarLen>
@@ -205,7 +208,10 @@ struct KernelLauncher {
          args.total_seqlen_k,
          args.window_size_left,
          args.window_size_right,
-         args.page_stride_elements},
+         args.page_stride_elements,
+         args.bidir_range,
+         args.bidir_clamp,
+         static_cast<const int*>(args.cu_seqlens_q)},
         {},
         hw_info};
 

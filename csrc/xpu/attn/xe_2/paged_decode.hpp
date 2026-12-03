@@ -351,7 +351,10 @@ struct DecodeKernelLauncher {
          args.window_size_right,
          // page_stride_elements: physical stride between paged blocks in
          // seq-position units. It includes interleaved and cross-layer gaps.
-         args.page_stride_elements},
+         args.page_stride_elements,
+         nullptr,
+         false,
+         nullptr},
         {},
         hw_info,
         args.num_kv_splits};
