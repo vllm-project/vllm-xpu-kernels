@@ -133,6 +133,9 @@ struct TopKStreamingHC : TopKRadixBase<12> {
 
 using TopKStreaming = TopKStreamingHC<1>;
 using TopKStreamingDecode = TopKStreamingHC<8>;
+// Four copies keep decode streaming within 128 KB of SLM (e.g. BMG); the eight
+// copy variant needs about 146 KB.
+using TopKStreamingDecodeSlm128K = TopKStreamingHC<4>;
 
 }  // namespace DSA_TOPK_NS
 }  // namespace vllm

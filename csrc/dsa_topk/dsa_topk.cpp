@@ -52,17 +52,26 @@ struct PageTransform {
   }
 };
 
-// SLM bytes a level needs (level 3 adds the histogram copies).
+// Decode streaming levels (histogram copies, see TopKStreamingHC): 3 uses
+// eight copies, 4 uses four for devices with at most 128 KB of SLM.
+template <int kLevel>
+inline constexpr bool is_decode_level = kLevel == 3 || kLevel == 4;
+
+template <int kLevel>
+using DecodeStreaming = std::
+    conditional_t<kLevel == 3, TopKStreamingDecode, TopKStreamingDecodeSlm128K>;
+
+// SLM bytes a level needs (levels 3/4 add the histogram copies).
 template <int kLevel>
 inline constexpr size_t smem_bytes() {
-  if constexpr (kLevel == 3)
-    return sizeof(TopKStreamingDecode::SmemT);
+  if constexpr (is_decode_level<kLevel>)
+    return sizeof(typename DecodeStreaming<kLevel>::SmemT);
   else
     return sizeof(AllSmem);
 }
 
 // Dispatch one row's selection by level (0/1=register, 2=streaming,
-// 3=decode streaming: histogram copies, see TopKStreamingHC).
+// 3/4=decode streaming: histogram copies, see TopKStreamingHC).
 template <int kLevel>
 inline void run_forward(
     const sycl::nd_item<1>& item, const TopKProblem& problem, void* sm) {
@@ -70,8 +79,8 @@ inline void run_forward(
     Register2::forward(item, problem, sm);
   } else if constexpr (kLevel == 1) {
     Register4::forward(item, problem, sm);
-  } else if constexpr (kLevel == 3) {
-    TopKStreamingDecode::forward(item, problem, sm);
+  } else if constexpr (is_decode_level<kLevel>) {
+    DecodeStreaming<kLevel>::forward(item, problem, sm);
   } else {
     TopKStreaming::forward(item, problem, sm);
   }
@@ -82,9 +91,12 @@ inline void run_forward(
 // ===========================================================================
 template <int kLevel, bool kPaged>
 struct PagedKernel : vllm::xpu::SyclKernelScratchConvention {
-  static_assert(kLevel != 2, "paged long rows use level 3 (decode streaming)");
-  using Smem =
-      std::conditional_t<kLevel == 3, TopKStreamingDecode::SmemT, AllSmem>;
+  static_assert(
+      kLevel != 2, "paged long rows use level 3/4 (decode streaming)");
+  using Smem = std::conditional_t<
+      is_decode_level<kLevel>,
+      typename DecodeStreaming<kLevel>::SmemT,
+      AllSmem>;
   static_assert(sizeof(Smem) == smem_bytes<kLevel>());
   const float* scores_;
   const int32_t* seq_lens_;
@@ -149,7 +161,8 @@ struct PagedKernel : vllm::xpu::SyclKernelScratchConvention {
     // row. Rows are 512 KB apart at 128K; reading the same offsets in
     // lockstep cost DRAM efficiency once phase 1 was fast (32 rows x 128K,
     // cold: 45.6 -> 35.6 us).
-    if constexpr (kLevel == 3) problem.rot = (bx % 16) * (seq_len / 4 / 16);
+    if constexpr (is_decode_level<kLevel>)
+      problem.rot = (bx % 16) * (seq_len / 4 / 16);
 
     run_forward<kLevel>(item, problem, vllm::xpu::scratch_ptr<char>());
 
@@ -737,6 +750,18 @@ static bool launch_coop(
   return true;
 }
 
+// Whether PagedKernel<kLevel> fits the device's SLM. Level 3 needs about
+// 146 KB, more than devices such as BMG (128 KB) provide.
+template <int kLevel>
+static bool decode_fits_slm(const sycl::queue& queue, bool paged) {
+  const size_t need = paged
+                          ? PagedKernel<kLevel, true>::scratch_layout().total
+                          : PagedKernel<kLevel, false>::scratch_layout().total;
+  // Keep 4 KB back: BMG (128 KB) rejects requests close to the full size.
+  return need + 4096 <=
+         queue.get_device().get_info<sycl::info::device::local_mem_size>();
+}
+
 }  // namespace dsa_topk
 }  // namespace vllm
 
@@ -798,9 +823,14 @@ void dsa_topk_paged(
             topk,
             page_bits,
             paged,
-            scores.device()))
-      launch_paged<3>(
-          queue, s, sl, pt, o, B, sstride, pt_stride, topk, page_bits, paged);
+            scores.device())) {
+      if (decode_fits_slm<3>(queue, paged))
+        launch_paged<3>(
+            queue, s, sl, pt, o, B, sstride, pt_stride, topk, page_bits, paged);
+      else
+        launch_paged<4>(
+            queue, s, sl, pt, o, B, sstride, pt_stride, topk, page_bits, paged);
+    }
   }
 }
 
