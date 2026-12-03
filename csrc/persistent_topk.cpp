@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 #include "dispatch_utils.h"
 #include "utils.h"
@@ -47,7 +48,7 @@ static constexpr int kPersistentTopKSubgroupSize = 32;
 //      bounded tie collection is what keeps latency flat when ~100k candidates
 //      tie at the threshold.
 // ===========================================================================
-template <int kThreads>
+template <int kThreads, int kMaxBuf = 16384>
 struct PersistentTopKKernel : vllm::xpu::SyclKernelScratchConvention {
   static constexpr int kRadix = 256;
   // Padded width per histogram buffer (two ping-pong buffers for the scan).
@@ -57,8 +58,10 @@ struct PersistentTopKKernel : vllm::xpu::SyclKernelScratchConvention {
   // SMEM_INPUT_SIZE (16K indices per buffer) -- the kernel b>32 actually runs.
   // With only 4096 here, top_last/dups/bins4 overflow the buffer (~25k-51k
   // candidates land in one coarse bin), dropping k-th boundary elements (wrong)
-  // and forcing extra work (slow). 16384 ints * 2 buffers = 128 KB SLM.
-  static constexpr int kMaxBuffered = 16384;
+  // and forcing extra work (slow). 16384 ints * 2 buffers = 128 KB SLM, which
+  // together with the histograms exceeds devices with 128 KB of SLM (e.g.
+  // BMG); the launcher picks a smaller instance there.
+  static constexpr int kMaxBuffered = kMaxBuf;
 
   size_t slm_ints_;  // SLM footprint in ints, sized by the launcher
   const float* logits_;
@@ -1314,6 +1317,10 @@ void persistent_topk(
   if (numRows == 0 || topK == 0) return;
 
   constexpr int kNumThreadsPerBlock = 1024;
+  // SLM bytes kept back from local_mem_size when sizing launches: on BMG
+  // (128 KB) a 127 KB request still fails with OUT_OF_RESOURCES while 123 KB
+  // launches.
+  constexpr size_t kSlmReserve = 4096;
   // Establish the device guard BEFORE resolving the queue: vllmGetQueue()
   // binds to the current device's stream, so without the guard first a kernel
   // for tensors on another XPU would be submitted to the wrong GPU while the
@@ -1359,8 +1366,14 @@ void persistent_topk(
 
     int ctasPerGroup = xeCores / numGroups;
     if (ctasPerGroup < 1) ctasPerGroup = 1;
-    // Cap chunks so each WG's ordered chunk fits comfortably in SLM.
-    constexpr int kMaxChunk = 1 << 15;  // 32768 ints = 128 KB
+    // Cap chunks so each WG's ordered chunk plus its histograms fits in SLM:
+    // 32768 ints = 128 KB, less on devices with 128 KB of SLM (e.g. BMG).
+    const size_t devSlmInts =
+        (queue.get_device().get_info<sycl::info::device::local_mem_size>() -
+         kSlmReserve) /
+        sizeof(int);
+    const int kMaxChunk = static_cast<int>(
+        std::min<size_t>(size_t{1} << 15, devSlmInts - 2 * Coop::kRadix - 8));
     const int minCtas =
         static_cast<int>((numColumns + kMaxChunk - 1) / kMaxChunk);
     if (ctasPerGroup < minCtas) ctasPerGroup = minCtas;
@@ -1425,30 +1438,48 @@ void persistent_topk(
   //   medium   : 2*hist[kHistW] + 5 + 2*buf[kMaxBuffered]
   //   decode   : hist[kDecodeBins] + 6 + 2*buf[kDecodeBuf]
   //   filtered : 8 + hist[kFilteredBins] + 64 + 2*hist[kHistW] + 4 (tieRefine)
-  using Kernel = vllm::PersistentTopKKernel<kNumThreadsPerBlock>;
-  const size_t slm_medium = 2 * static_cast<size_t>(Kernel::kHistW) + 5 +
-                            2 * static_cast<size_t>(Kernel::kMaxBuffered);
-  const size_t slm_decode = static_cast<size_t>(Kernel::kDecodeBins) + 6 +
-                            2 * static_cast<size_t>(Kernel::kDecodeBuf);
-  const size_t slm_filtered = 8 + static_cast<size_t>(Kernel::kFilteredBins) +
-                              64 + 2 * static_cast<size_t>(Kernel::kHistW) + 4;
-  const size_t slm_ints =
-      std::max(slm_medium, std::max(slm_decode, slm_filtered));
+  auto launch = [&](auto kernel_tag) -> bool {
+    using Kernel = typename decltype(kernel_tag)::type;
+    const size_t slm_medium = 2 * static_cast<size_t>(Kernel::kHistW) + 5 +
+                              2 * static_cast<size_t>(Kernel::kMaxBuffered);
+    const size_t slm_decode = static_cast<size_t>(Kernel::kDecodeBins) + 6 +
+                              2 * static_cast<size_t>(Kernel::kDecodeBuf);
+    const size_t slm_filtered = 8 + static_cast<size_t>(Kernel::kFilteredBins) +
+                                64 + 2 * static_cast<size_t>(Kernel::kHistW) +
+                                4;
+    const size_t slm_ints =
+        std::max(slm_medium, std::max(slm_decode, slm_filtered));
+    if (slm_ints * sizeof(int) + kSlmReserve >
+        queue.get_device().get_info<sycl::info::device::local_mem_size>())
+      return false;
 
-  sycl::range<3> grid(numRows, 1, 1);
-  sycl::range<3> block(kNumThreadsPerBlock, 1, 1);
-  vllm::xpu::sycl_kernel_submit(
-      queue,
-      sycl::nd_range<3>(grid * block, block),
-      vllm::PersistentTopKKernel<kNumThreadsPerBlock>{
-          {},
-          slm_ints,
-          logits.data_ptr<float>(),
-          lengths.data_ptr<int>(),
-          output.data_ptr<int>(),
-          stride0,
-          stride1,
-          topK,
-          maxSeqLen});
+    sycl::range<3> grid(numRows, 1, 1);
+    sycl::range<3> block(kNumThreadsPerBlock, 1, 1);
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid * block, block),
+        Kernel{
+            {},
+            slm_ints,
+            logits.data_ptr<float>(),
+            lengths.data_ptr<int>(),
+            output.data_ptr<int>(),
+            stride0,
+            stride1,
+            topK,
+            maxSeqLen});
+    return true;
+  };
+  // Default instance (16K-candidate buffers); devices with 128 KB of SLM (e.g.
+  // BMG) take the 15360-candidate instance, which leaves room for histograms.
+  if (launch(
+          std::type_identity<
+              vllm::PersistentTopKKernel<kNumThreadsPerBlock>>{}))
+    return;
+  TORCH_CHECK(
+      launch(
+          std::type_identity<
+              vllm::PersistentTopKKernel<kNumThreadsPerBlock, 15360>>{}),
+      "persistent_topk: device local memory too small");
   return;
 }
