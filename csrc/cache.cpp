@@ -720,7 +720,7 @@ class indexer_k_quant_and_cache_kernel {
       const int head_dim,
       const int quant_block_size,
       const int cache_block_size,
-      const int cache_stride,
+      const int64_t cache_block_stride,
       bool use_ue8m0)
       : k_(k),
         kv_cache_(kv_cache),
@@ -728,7 +728,7 @@ class indexer_k_quant_and_cache_kernel {
         head_dim_(head_dim),
         quant_block_size_(quant_block_size),
         cache_block_size_(cache_block_size),
-        cache_stride_(cache_stride),
+        cache_block_stride_(cache_block_stride),
         use_ue8m0_(use_ue8m0) {}
 
   void operator()(const sycl::nd_item<2>& item_id) const {
@@ -765,9 +765,12 @@ class indexer_k_quant_and_cache_kernel {
     if (use_ue8m0_) {
       scale = sycl::exp2(sycl::ceil(sycl::log2(scale)));
     }
-    // Put scale in the back of quanted values for the sake of data contiuity
-    const int64_t dst_offset = block_idx * cache_block_size_ * cache_stride_ +
-                               block_offset * head_dim_ + head_dim_idx;
+    // Put scale in the back of quanted values for the sake of data contiuity.
+    // Blocks may be strided (e.g. a per-layer view into a KV pool shared by
+    // several layers), so address blocks with the cache's block stride.
+    const int64_t block_base = block_idx * cache_block_stride_;
+    const int64_t dst_offset =
+        block_base + block_offset * head_dim_ + head_dim_idx;
 
     fp8::CopyWithScaleOp<cache_t, scalar_t, kv_dt> op{scale};
     for (int i = 0; i < VEC_SIZE; i++) {
@@ -776,10 +779,9 @@ class indexer_k_quant_and_cache_kernel {
 
     if (local_y == 0) {
       const int64_t dst_scale_idx =
-          block_idx * cache_block_size_ * cache_stride_ +
-          cache_block_size_ * head_dim_ +
+          block_base + cache_block_size_ * head_dim_ +
           (block_offset * head_dim_ + head_dim_idx) * 4 / quant_block_size_;
-      reinterpret_cast<float*>(kv_cache_)[dst_scale_idx / 4] = scale;
+      *reinterpret_cast<float*>(kv_cache_ + dst_scale_idx) = scale;
     }
   }
 
@@ -790,7 +792,7 @@ class indexer_k_quant_and_cache_kernel {
   const int64_t head_dim_;
   const int64_t quant_block_size_;
   const int64_t cache_block_size_;
-  const int64_t cache_stride_;
+  const int64_t cache_block_stride_;  // in cache_t (byte) elements
   const bool use_ue8m0_;
 };
 
@@ -2526,7 +2528,7 @@ void convert_fp8(
             head_dim,                                                    \
             quant_block_size,                                            \
             cache_block_size,                                            \
-            cache_stride,                                                \
+            cache_block_stride,                                          \
             use_ue8m0));
 
 void indexer_k_quant_and_cache(
@@ -2539,6 +2541,8 @@ void indexer_k_quant_and_cache(
   int head_dim = k.size(1);
   int cache_block_size = kv_cache.size(1);
   int cache_stride = kv_cache.size(2);
+  // Blocks may be strided, e.g. in a KV pool shared by several layers.
+  int64_t cache_block_stride = kv_cache.stride(0);
   bool use_ue8m0 = scale_fmt == "ue8m0";
 
   TORCH_CHECK(
@@ -2550,6 +2554,13 @@ void indexer_k_quant_and_cache(
   TORCH_CHECK(
       head_dim % quant_block_size == 0,
       "head_dim must be divisible by quant_block_size");
+  TORCH_CHECK(
+      kv_cache.stride(2) == 1 && kv_cache.stride(1) == cache_stride,
+      "kv_cache blocks must be contiguous");
+  TORCH_CHECK(
+      cache_block_stride >=
+          static_cast<int64_t>(cache_block_size) * cache_stride,
+      "kv_cache block stride must cover one block");
 
   constexpr int vec_size = 4;
   sycl::range<2> grid(
