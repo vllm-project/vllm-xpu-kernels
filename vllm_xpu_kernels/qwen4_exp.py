@@ -133,3 +133,34 @@ def qsa_compress_groups(
         compress_ratio,
         rope_cache,
     )
+
+
+def qsa_sparse_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_ids: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    output_gate: torch.Tensor,
+    *,
+    compress_ratio: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Sparse paged attention over a BF16 KV cache.
+
+    q, output_gate: [rows, heads, head_dim]; k_cache, v_cache: [blocks,
+    page_size, kv_heads, head_dim]; block_ids: [rows, block_topk] int32
+    compressed block IDs (-1 = unused); positions: [rows] int64 query
+    positions; block_table: [requests, pages] int32; token_to_req: [rows]
+    int32. Each row attends the tokens of its selected blocks plus the causal
+    tail of its open block; the result is multiplied by sigmoid(output_gate).
+    """
+    if out is None:
+        out = torch.empty_like(q)
+    torch.ops._xpu_C.qwen4_exp_qsa_sparse_attention(
+        q, k_cache, v_cache, block_ids, positions, block_table, token_to_req,
+        output_gate, out, compress_ratio)
+    return out
+
