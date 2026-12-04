@@ -101,23 +101,37 @@ static inline bool is_cri(at::DeviceIndex device_index = -1) {
 #endif
 }
 
+// intel_gpu_nvl_p landed in oneAPI ~2026; trellis/omix 2025.3 lacks it.
+// CMake sets VLLM_XPU_HAS_INTEL_GPU_NVL_P when the toolchain enumerates it.
 static inline bool is_nvl_p(at::DeviceIndex device_index = -1) {
+#ifdef VLLM_XPU_HAS_INTEL_GPU_NVL_P
   return get_device_architecture(device_index) ==
          syclex::architecture::intel_gpu_nvl_p;
+#else
+  (void)device_index;
+  return false;
+#endif
 }
 
 // Xe3p (CRI / Nova Lake P) architecture check used to dispatch the XE3
-// attention kernels. The intel_gpu_cri architecture enumerator only exists on
-// CRI-enabled oneAPI toolchains, so it is referenced only when the build system
-// detects it (VLLM_XPU_HAS_INTEL_GPU_CRI). intel_gpu_nvl_p is available on the
-// baseline toolchain, so the check still compiles without CRI support.
+// attention kernels. Both intel_gpu_cri and intel_gpu_nvl_p are optional
+// enumerators — CMake probes the SYCL arch .def and sets
+// VLLM_XPU_HAS_INTEL_GPU_{CRI,NVL_P} when present.
 static inline bool is_xe3p_arch(at::DeviceIndex device_index = -1) {
+#if defined(VLLM_XPU_HAS_INTEL_GPU_CRI) || defined(VLLM_XPU_HAS_INTEL_GPU_NVL_P)
   auto arch = get_device_architecture(device_index);
   return
-#ifdef VLLM_XPU_HAS_INTEL_GPU_CRI
+  #ifdef VLLM_XPU_HAS_INTEL_GPU_CRI
       arch == syclex::architecture::intel_gpu_cri ||
+  #endif
+  #ifdef VLLM_XPU_HAS_INTEL_GPU_NVL_P
+      arch == syclex::architecture::intel_gpu_nvl_p ||
+  #endif
+      false;
+#else
+  (void)device_index;
+  return false;
 #endif
-      arch == syclex::architecture::intel_gpu_nvl_p;
 }
 
 // is_xe3p_arch cached per device, for host dispatch on every op call: the
@@ -165,6 +179,42 @@ static inline bool mhc_use_tf32() {
            env_val.value() != "FALSE";
   }
   return true;
+}
+
+/// Env flag: missing → ``default_on``; "0"/"false"/"off"/"no" → false; else
+/// true.
+static inline bool env_flag(const char* name, bool default_on) {
+  auto env_val = getEnv(name);
+  if (!env_val.has_value()) return default_on;
+  auto value = env_val.value();
+  return !(
+      value == "0" || value == "false" || value == "FALSE" || value == "off" ||
+      value == "OFF" || value == "no" || value == "NO");
+}
+
+/// R4/R5 Int4KV feature gates.
+/// TILE_FE: 0=scalar+hoist, 1=alias of 0 (default tip KEEP).
+/// 2=STOP_TILE_ROW (clamped→1); 3=STOP_PACKED_FE (JOB13b KEY −26%, clamped→1).
+/// PACKED_FE ignored (forces tip FE). LSC/SPLITK default OFF.
+static inline int fa_int4_tile_fe_level() {
+  auto env_val = getEnv("VLLM_XPU_FA_INT4_TILE_FE");
+  if (!env_val.has_value()) return 1;  // default tip = scalar alias
+  auto const& v = env_val.value();
+  if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" ||
+      v == "no" || v == "NO")
+    return 0;
+  // "2" STOP_TILE_ROW (JOB8); "3" STOP_PACKED_FE (JOB13b) → tip alias.
+  return 1;
+}
+/// True when level != 0 (legacy bool callers).
+static inline bool fa_int4_tile_fe() { return fa_int4_tile_fe_level() != 0; }
+/// R5 Phase A STOP_PACKED_FE: always tip FE (ignore env / TILE_FE=3).
+static inline bool fa_int4_packed_fe() { return false; }
+static inline bool fa_int4_lsc_prefetch() {
+  return env_flag("VLLM_XPU_FA_INT4_LSC_PREFETCH", /*default_on=*/false);
+}
+static inline bool fa_int4_splitk() {
+  return env_flag("VLLM_XPU_FA_INT4_SPLITK", /*default_on=*/false);
 }
 
 template <typename T>

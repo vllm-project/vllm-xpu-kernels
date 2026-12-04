@@ -18,6 +18,13 @@ except ImportError as e:
 
 DEFAULT_FA_VERSION = 2
 
+# Greenfield FA2 int4-KV in-kernel path (xe_2 paged_decode). True when the
+# wheel links paged_decode_int4 (hd=128 / block%64). vLLM still requires
+# VLLM_XPU_FA_INT4=1 to route; default remains Triton.
+FA_INT4_AVAILABLE = True
+FA_INT4_HEAD_SIZE = 128
+FA_INT4_BLOCK_SIZE = 64
+
 # Tracks configs we have already warned about so the
 # missing-kernel fallback notice is emitted once per config rather
 # than on every decode step.
@@ -444,6 +451,8 @@ def flash_attn_varlen_func(
     is_mix_batch: bool = True,
     host_kv_lens: Optional[torch.Tensor] = None,
     dynamic_causal: Optional[torch.Tensor] = None,
+    # Prod trellis _xpu_ops still forwards this name; alias to dynamic_causal.
+    per_seq_causal: Optional[torch.Tensor] = None,
 ):
     """
     FlashAttention interface for variable-length sequences, with optional
@@ -470,7 +479,13 @@ def flash_attn_varlen_func(
         dynamic_causal: Optional int32 tensor with one entry per sequence.
             Nonzero entries use causal masking and zero entries use
             bidirectional attention. When provided, it overrides ``causal``.
+        per_seq_causal: Alias for ``dynamic_causal`` (prod _xpu_ops name).
     """
+    if per_seq_causal is not None:
+        if dynamic_causal is not None:
+            raise ValueError(
+                "dynamic_causal and per_seq_causal cannot both be set")
+        dynamic_causal = per_seq_causal
     if host_kv_lens is not None:
         if seqused_k is not None:
             raise ValueError("Provide only one of host_kv_lens and seqused_k")
@@ -488,9 +503,29 @@ def flash_attn_varlen_func(
 
     if softmax_scale is None:
         softmax_scale = q.shape[-1]**(-0.5)
-    q_descale = _normalize_descale_tensor(q_descale, "q_descale")
-    k_descale = _normalize_descale_tensor(k_descale, "k_descale")
-    v_descale = _normalize_descale_tensor(v_descale, "v_descale")
+    # Int4-KV: per-token-head scale caches (numel > 1), not fp8 scalar views.
+    # Must skip _normalize_descale_tensor which asserts a single-scalar storage.
+    is_int4_kv = (
+        k.dtype == torch.uint8 and v.dtype == torch.uint8
+        and k_descale is not None and v_descale is not None
+        and k_descale.dtype == torch.float32
+        and v_descale.dtype == torch.float32
+        and k_descale.numel() > 1 and v_descale.numel() > 1)
+    if is_int4_kv:
+        if not FA_INT4_AVAILABLE:
+            raise RuntimeError(
+                "int4 KV passed to flash_attn_varlen_func but "
+                "FA_INT4_AVAILABLE is False")
+        if q_descale is not None:
+            raise NotImplementedError("int4 KV does not use q_descale")
+        if k.shape[-1] != q.shape[-1] // 2:
+            raise ValueError(
+                f"int4 KV packed last-dim must be head_size/2; "
+                f"got K={tuple(k.shape)} Q={tuple(q.shape)}")
+    else:
+        q_descale = _normalize_descale_tensor(q_descale, "q_descale")
+        k_descale = _normalize_descale_tensor(k_descale, "k_descale")
+        v_descale = _normalize_descale_tensor(v_descale, "v_descale")
     # custom op does not support non-tuple input
     real_window_size: tuple[int, int]
     if window_size is None:

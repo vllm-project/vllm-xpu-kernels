@@ -14,6 +14,8 @@
 #include "cutlass/util/reference/device/tensor_compare.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include "cute/util/compat/launch_policy.hpp"
+#include "cutlass/device_kernel.h"
 
 #ifndef VLLM_GRF_SIZE
   #define VLLM_GRF_SIZE 256
@@ -163,7 +165,25 @@ struct paged_decode_args_t {
   // pass), otherwise by the ReduceSplitK kernel.
   float* softmax_lse = nullptr;
   int lse_stride = 0;  // stride along the head dim (= total_seqlen_q)
+  // Int4 per-token-head scale strides (elements). Zero unless int4 KV.
+  int scale_stride_page = 0;
+  int scale_stride_seq = 0;
+  int scale_stride_heads = 0;
+  // R4/R5 Int4KV gates. TILE 0/1=scalar; 2 clamped; 3=R5 packed FE. LSC OFF.
+  int int4_tile_fe = 1;
+  bool int4_packed_fe = false;
+  bool int4_lsc_prefetch = false;
 };
+
+/// Graph-safe Cutlass entry: SLM via local_accessor (compat::local_mem_size),
+/// not sycl_ext_oneapi_work_group_scratch_memory (unsupported in SYCL Graph
+/// on oneAPI < 2026.0). Int4KV muse boot needs VLLM_XPU_ENABLE_XPU_GRAPH=1.
+template <typename Operator>
+void device_kernel_local_smem(
+    typename Operator::Params const& params, char* smem) {
+  Operator op;
+  op(params, smem);
+}
 
 template <class FMHAKernel, class ReductionSplitKernel, bool isVarLen>
 struct DecodeKernelLauncher {
@@ -351,7 +371,13 @@ struct DecodeKernelLauncher {
          args.window_size_right,
          // page_stride_elements: physical stride between paged blocks in
          // seq-position units. It includes interleaved and cross-layer gaps.
-         args.page_stride_elements},
+         args.page_stride_elements,
+         args.scale_stride_page,
+         args.scale_stride_seq,
+         args.scale_stride_heads,
+         args.int4_tile_fe,
+         args.int4_packed_fe,
+         args.int4_lsc_prefetch},
         {},
         hw_info,
         args.num_kv_splits};
@@ -421,13 +447,10 @@ struct DecodeKernelLauncher {
       bool need_reduce) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
+    using namespace compat::experimental;
 
     dim3 const block = FMHAKernel::get_block_shape();
     dim3 const grid = FMHAKernel::get_grid_shape(params);
-
-    // cute::print("Launching FMHAKernel with grid: "); cute::print("%d x %d x
-    // %d ", grid.x, grid.y, grid.z); cute::print("and block: ");
-    // cute::print("%d x %d x %d\n", block.x, block.y, block.z);
 
     // configure smem size and carveout
     int smem_size = FMHAKernel::SharedStorageSize;
@@ -435,20 +458,28 @@ struct DecodeKernelLauncher {
     const auto sycl_block = compat::dim3(block.x, block.y, block.z);
     const auto sycl_grid = compat::dim3(grid.x, grid.y, grid.z);
 
-    // Launch parameters depend on whether SYCL compiler supports work-group
-    // scratch memory extension
-    compat::experimental::launch_properties launch_props{
-        syclex::work_group_scratch_size(smem_size),
-    };
     compat::experimental::kernel_properties kernel_props{
         syclex::sub_group_size<cute::intel::sg_size>,
         intelex::grf_size<VLLM_GRF_SIZE>};
-    compat::experimental::launch_policy policy{
-        sycl_grid, sycl_block, launch_props, kernel_props};
-    compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(
-        policy, queue, params);
 
-    // event.wait();
+    // Int4KV: avoid work_group_scratch_memory so SYCL Graph capture works
+    // (same muse boot path as tip 9494265 with VLLM_XPU_ENABLE_XPU_GRAPH=1).
+    constexpr bool kInt4GraphSafe = FMHAKernel::CollectiveMainloop::Int4KV;
+
+    if constexpr (kInt4GraphSafe) {
+      launch_policy policy{
+          sycl_grid,
+          sycl_block,
+          local_mem_size{static_cast<std::size_t>(smem_size)},
+          kernel_props};
+      launch<device_kernel_local_smem<FMHAKernel>>(policy, queue, params);
+    } else {
+      launch_properties launch_props{
+          syclex::work_group_scratch_size(smem_size),
+      };
+      launch_policy policy{sycl_grid, sycl_block, launch_props, kernel_props};
+      launch<cutlass::device_kernel<FMHAKernel>>(policy, queue, params);
+    }
 
     if (need_reduce) {
       dim3 const reduce_grid =
@@ -457,19 +488,27 @@ struct DecodeKernelLauncher {
       const auto reduce_sycl_block = compat::dim3(block.x, block.y, block.z);
       const auto reduce_sycl_grid =
           compat::dim3(reduce_grid.x, reduce_grid.y, reduce_grid.z);
-      compat::experimental::launch_properties launch_props_reduce{
-          syclex::work_group_scratch_size(reduce_smem_size),
-      };
-      compat::experimental::launch_policy reduce_policy{
-          reduce_sycl_grid,
-          reduce_sycl_block,
-          launch_props_reduce,
-          kernel_props};
 
-      compat::experimental::launch<
-          cutlass::device_kernel<ReductionSplitKernel>>(
-          reduce_policy, queue, reduce_params);
-      // reduce_event.wait();
+      if constexpr (kInt4GraphSafe) {
+        launch_policy reduce_policy{
+            reduce_sycl_grid,
+            reduce_sycl_block,
+            local_mem_size{static_cast<std::size_t>(reduce_smem_size)},
+            kernel_props};
+        launch<device_kernel_local_smem<ReductionSplitKernel>>(
+            reduce_policy, queue, reduce_params);
+      } else {
+        launch_properties launch_props_reduce{
+            syclex::work_group_scratch_size(reduce_smem_size),
+        };
+        launch_policy reduce_policy{
+            reduce_sycl_grid,
+            reduce_sycl_block,
+            launch_props_reduce,
+            kernel_props};
+        launch<cutlass::device_kernel<ReductionSplitKernel>>(
+            reduce_policy, queue, reduce_params);
+      }
     }
   }
 };
@@ -704,6 +743,70 @@ void decode_policy_dispatch_impl(
       static_cast<int>(cuQKType.q_type),
       " k_type=",
       static_cast<int>(cuQKType.k_type));
+}
+
+/// Int4-KV Cute/DPAS launch (hd=128, page tile 64). Instantiates only the
+/// q8/q16 h128 p64 policies so general dtype dispatch stays lean.
+template <bool Causal, bool Local, bool Sink, typename ElementQ>
+inline void decode_int4_kernel_dispatch(
+    sycl::queue& queue, const paged_decode_args_t& args, int q_group) {
+  constexpr int PipelineStages = 1;
+  if (q_group <= 8) {
+    return PagedDecodeConfig<
+        typename decode_policy_q8_h128_p64::ShapeQK,
+        typename decode_policy_q8_h128_p64::ShapePV,
+        typename decode_policy_q8_h128_p64::ShapeOut,
+        typename decode_policy_q8_h128_p64::SubgroupLayoutQK,
+        void,
+        PipelineStages,
+        Causal,
+        Local,
+        Sink,
+        ElementQ,
+        uint8_t,
+        uint8_t,
+        ElementQ>::kernel_dispatch(queue, args);
+  }
+  return PagedDecodeConfig<
+      typename decode_policy_q16_h128_p64::ShapeQK,
+      typename decode_policy_q16_h128_p64::ShapePV,
+      typename decode_policy_q16_h128_p64::ShapeOut,
+      typename decode_policy_q16_h128_p64::SubgroupLayoutQK,
+      void,
+      PipelineStages,
+      Causal,
+      Local,
+      Sink,
+      ElementQ,
+      uint8_t,
+      uint8_t,
+      ElementQ>::kernel_dispatch(queue, args);
+}
+
+template <typename ElementQ>
+inline void
+decode_int4_dispatch_q(sycl::queue& queue, const paged_decode_args_t& args) {
+  const int q_group = args.num_heads_q / args.num_heads_k;
+  // Decode API forces is_causal=false; sink unsupported for int4. Keep local.
+  if (args.is_local) {
+    return decode_int4_kernel_dispatch<false, true, false, ElementQ>(
+        queue, args, q_group);
+  }
+  return decode_int4_kernel_dispatch<false, false, false, ElementQ>(
+      queue, args, q_group);
+}
+
+inline void decode_int4_dispatch(
+    sycl::queue& queue,
+    CutlassQKType& cuQKType,
+    const paged_decode_args_t& args) {
+  if (cuQKType.q_type == CutlassDType::half) {
+    return decode_int4_dispatch_q<half_t>(queue, args);
+  }
+  if (cuQKType.q_type == CutlassDType::bfloat16) {
+    return decode_int4_dispatch_q<bfloat16_t>(queue, args);
+  }
+  TORCH_CHECK(false, "int4 Cute paged_decode: Q must be fp16 or bf16");
 }
 
 }  // namespace vllm::xpu::xe2
