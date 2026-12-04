@@ -187,10 +187,19 @@ inline void compress_keys(Item item, float* slm, const Step& p) {
     compress_key(sg, local, p, row);
 }
 
+template <bool LongContext>
 inline int visible(const Qsa& q, int row) {
+  const int limit = LongContext ? q.score_stride * Compress : ShortContext;
   return row < q.active_rows
-             ? sycl::clamp(int(q.logical[row] + 1), 0, MaxContext)
+             ? sycl::clamp(int(q.logical[row] + 1), 0, limit)
              : 0;
+}
+
+template <bool LongContext>
+inline float* score_row(const Step& p, int row) {
+  if constexpr (LongContext)
+    return p.qsa.long_scores + row * p.qsa.score_stride;
+  return p.work->scores[row];
 }
 
 // Fuse the new key's write only when the destination is the last logical
@@ -208,6 +217,7 @@ inline int compress_score_group(const Qsa& q, int keys) {
   return (last / (Subgroup * Subgroups)) % Groups;
 }
 
+template <bool LongContext>
 inline void score_keys(Item item, const Step& p) {
   const auto sg = item.get_sub_group();
   const int lane = sg.get_local_linear_id();
@@ -218,9 +228,10 @@ inline void score_keys(Item item, const Step& p) {
   // Interleave rows so a short-context or padding row does not consume a
   // whole work-group. A DPAS tile scores sixteen keys against four Q heads.
   const int row = sub % p.rows;
-  const int total = visible(q, row) / Compress;
+  const int total = visible<LongContext>(q, row) / Compress;
   if (total <= BlocksSelected) return;
   const int req = q.requests[row];
+  auto* scores = score_row<LongContext>(p, row);
   for (int base = (sub / p.rows) * Subgroup; base < total;
        base += ((Groups * Subgroups - 1 - row) / p.rows + 1) * Subgroup) {
     const int col = base + lane;
@@ -268,7 +279,7 @@ inline void score_keys(Item item, const Step& p) {
 #pragma unroll
       for (int h = 0; h < IndexHeads; ++h)
         score += sycl::fmax(acc[h], 0.f);
-      w.scores[row][col] = score;
+      scores[col] = score;
     }
   }
 }
@@ -279,106 +290,130 @@ using LocalCount = sycl::atomic_ref<
     sycl::memory_scope::work_group,
     sycl::access::address_space::local_space>;
 
+// Nonnegative FP32 scores have the same order as their unsigned bits.
+// Refine the radix bucket containing the 512th score, then resolve ties by
+// increasing logical key index. Each subgroup owns a contiguous range.
+template <bool Streaming>
+inline void select_radix(
+    Item item, float* slm, const float* scores, int n, int32_t* selected) {
+  constexpr int CachedItems = (IndexColumns + Threads - 1) / Threads;
+  const int items = Streaming ? (n + Threads - 1) / Threads : CachedItems;
+  const int lid = item.get_local_linear_id();
+  const int lane = lid % Subgroup;
+  const int first = lid / Subgroup * items * Subgroup + lane;
+  const auto group = item.get_group();
+  const auto sg = item.get_sub_group();
+  const auto load = [=](int j) {
+    const int i = first + j * Subgroup;
+    return i < n ? sycl::bit_cast<uint32_t>(scores[i]) : 0u;
+  };
+  // The short path keeps its scores in registers. Reread the contiguous
+  // ranges for long rows so the register footprint is independent of length.
+  uint32_t cached[Streaming ? 1 : CachedItems];
+  if constexpr (!Streaming) {
+#pragma unroll
+    for (int j = 0; j < CachedItems; ++j) cached[j] = load(j);
+  }
+  const auto read = [&](int j) {
+    if constexpr (Streaming) return load(j);
+    return cached[j];
+  };
+  auto* histograms = reinterpret_cast<uint32_t*>(slm);
+  auto* chosen = histograms + Subgroups * 256;
+  auto* local_histogram = histograms + (lid / Subgroup) * 256;
+  uint32_t threshold = 0, mask = 0;
+  int rank = BlocksSelected;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int i = lid; i < Subgroups * 256; i += Threads)
+      histograms[i] = 0;
+    item.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+      const uint32_t score = read(j);
+      if (first + j * Subgroup < n && (score & mask) == threshold)
+        LocalCount(local_histogram[(score >> shift) & 255u]).fetch_add(1);
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    const int bin = 255 - lid;
+    int count = 0;
+    if (bin >= 0) {
+#pragma unroll 8
+      for (int s = 0; s < Subgroups; ++s)
+        count += histograms[256 * s + bin];
+    }
+    const int before =
+        sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
+    if (before < rank && before + count >= rank) {
+      chosen[0] = bin;
+      chosen[1] = before;
+      chosen[2] = count;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    rank -= chosen[1];
+    threshold |= chosen[0] << shift;
+    mask |= 255u << shift;
+    const bool done = rank == int(chosen[2]);
+    item.barrier(sycl::access::fence_space::local_space);
+    if (done) break;
+  }
+  // At most 511 scores can beat the threshold. Reserve enough low bits
+  // for every candidate to tie, including 262,144 keys at 1M tokens.
+  constexpr int TieBits = Streaming ? 19 : 16;
+  constexpr uint32_t TieMask = (1u << TieBits) - 1;
+  static_assert((Streaming ? MaxContext / Compress : IndexColumns) <= TieMask);
+  static_assert(BlocksSelected <= (1u << (32 - TieBits)));
+  uint32_t total = 0;
+#pragma unroll
+  for (int j = 0; j < items; ++j) {
+    const bool valid = first + j * Subgroup < n;
+    const uint32_t score = read(j) & mask;
+    total += (uint32_t(valid && score > threshold) << TieBits) |
+             uint32_t(valid && score == threshold);
+  }
+  total = sycl::reduce_over_group(sg, total, sycl::plus<uint32_t>());
+  const uint32_t prefix = sycl::exclusive_scan_over_group(
+      group, lane == 0 ? total : 0u, sycl::plus<uint32_t>());
+  uint32_t seen = sycl::select_from_group(sg, prefix, 0);
+  const uint32_t lower = (1u << lane) - 1u;
+#pragma unroll
+  for (int j = 0; j < items; ++j) {
+    const int i = first + j * Subgroup;
+    const uint32_t score = read(j) & mask;
+    const bool equal = i < n && score == threshold;
+    const bool better = i < n && score > threshold;
+    uint32_t equal_mask, better_mask;
+    sycl::ext::oneapi::group_ballot(sg, equal).extract_bits(equal_mask);
+    sycl::ext::oneapi::group_ballot(sg, better).extract_bits(better_mask);
+    const int ties = (seen & TieMask) + sycl::popcount(equal_mask & lower);
+    if (better || (equal && ties < rank)) {
+      const int offset = (seen >> TieBits) + sycl::popcount(better_mask & lower) +
+                         sycl::min(ties, rank);
+#pragma unroll
+      for (int k = 0; k < Compress; ++k)
+        selected[offset * Compress + k] = i * Compress + k;
+    }
+    seen += (sycl::popcount(better_mask) << TieBits) | sycl::popcount(equal_mask);
+  }
+}
+
+template <bool LongContext>
 inline void select_keys(Item item, float* slm, const Step& p) {
-  auto group = item.get_group();
   const int row = item.get_group_linear_id();
   if (row >= p.rows) return;
   const auto q = p.qsa;
   const int lid = item.get_local_linear_id();
-  const int length = visible(q, row), n = length / Compress;
+  const int length = visible<LongContext>(q, row), n = length / Compress;
   auto* selected = q.selection + row * q.selection_stride;
-  int kept = sycl::min(n, BlocksSelected);
+  const int kept = sycl::min(n, BlocksSelected);
   if (n <= BlocksSelected) {
     for (int i = lid; i < n * Compress; i += Threads)
       selected[i] = i;
   } else {
-    // Nonnegative FP32 scores have the same order as their unsigned bits.
-    // Refine the radix bucket containing the 512th score, then resolve ties
-    // by increasing logical key index.
-    constexpr int Items = (IndexColumns + Threads - 1) / Threads;
-    const int lane = lid % Subgroup;
-    const int first_index = lid / Subgroup * Items * Subgroup + lane;
-    const auto sg = item.get_sub_group();
-    // Keep each subgroup's contiguous range in registers for radix passes
-    // and the final stable scan. Loads across lanes stay contiguous.
-    uint32_t scores[Items];
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-      const int i = first_index + j * Subgroup;
-      scores[j] = i < n ? sycl::bit_cast<uint32_t>(p.work->scores[row][i]) : 0u;
-    }
-    auto* histograms = reinterpret_cast<uint32_t*>(slm);
-    auto* chosen = histograms + Subgroups * 256;
-    auto* local_histogram = histograms + (lid / Subgroup) * 256;
-    uint32_t threshold = 0, mask = 0;
-    int rank = BlocksSelected;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-      for (int i = lid; i < Subgroups * 256; i += Threads)
-        histograms[i] = 0;
-      item.barrier(sycl::access::fence_space::local_space);
-#pragma unroll
-      for (int j = 0; j < Items; ++j) {
-        const uint32_t score = scores[j];
-        if (first_index + j * Subgroup < n && (score & mask) == threshold)
-          LocalCount(local_histogram[(score >> shift) & 255u]).fetch_add(1);
-      }
-      item.barrier(sycl::access::fence_space::local_space);
-      const int bin = 255 - lid;
-      int count = 0;
-      if (bin >= 0) {
-#pragma unroll 8
-        for (int s = 0; s < Subgroups; ++s)
-          count += histograms[256 * s + bin];
-      }
-      const int before =
-          sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
-      if (before < rank && before + count >= rank) {
-        chosen[0] = bin;
-        chosen[1] = before;
-        chosen[2] = count;
-      }
-      item.barrier(sycl::access::fence_space::local_space);
-      rank -= chosen[1];
-      threshold |= chosen[0] << shift;
-      mask |= 255u << shift;
-      const bool done = rank == int(chosen[2]);
-      item.barrier(sycl::access::fence_space::local_space);
-      if (done) break;
-    }
-    // The packed prefix counts better scores in the high half and ties in
-    // the low half. One work-group scan covers subgroup ranges in order.
-    uint32_t total = 0;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-      const bool valid = first_index + j * Subgroup < n;
-      const uint32_t score = scores[j] & mask;
-      total += (uint32_t(valid && score > threshold) << 16) |
-               uint32_t(valid && score == threshold);
-    }
-    total = sycl::reduce_over_group(sg, total, sycl::plus<uint32_t>());
-    const uint32_t prefix = sycl::exclusive_scan_over_group(
-        group, lane == 0 ? total : 0u, sycl::plus<uint32_t>());
-    uint32_t seen = sycl::select_from_group(sg, prefix, 0);
-    const uint32_t lower = (1u << lane) - 1u;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-      const int i = first_index + j * Subgroup;
-      const uint32_t score = scores[j] & mask;
-      const bool equal = i < n && score == threshold;
-      const bool better = i < n && score > threshold;
-      uint32_t equal_mask, better_mask;
-      sycl::ext::oneapi::group_ballot(sg, equal).extract_bits(equal_mask);
-      sycl::ext::oneapi::group_ballot(sg, better).extract_bits(better_mask);
-      const int ties = (seen & 0xffffu) + sycl::popcount(equal_mask & lower);
-      if (better || (equal && ties < rank)) {
-        const int offset = (seen >> 16) + sycl::popcount(better_mask & lower) +
-                           sycl::min(ties, rank);
-#pragma unroll
-        for (int k = 0; k < Compress; ++k)
-          selected[offset * Compress + k] = i * Compress + k;
-      }
-      seen += (sycl::popcount(better_mask) << 16) | sycl::popcount(equal_mask);
-    }
+    const auto* scores = score_row<LongContext>(p, row);
+    if (LongContext && n > IndexColumns)
+      select_radix<true>(item, slm, scores, n, selected);
+    else
+      select_radix<false>(item, slm, scores, n, selected);
   }
   const int tail = length % Compress;
   if (lid < tail) selected[kept * Compress + lid] = n * Compress + lid;
@@ -456,7 +491,7 @@ inline void sparse_tiles(Item item, float* slm, const Step& p) {
     const int row = task / SparseTiles, tile = task % SparseTiles;
     const auto* selection = q.selection + row * q.selection_stride;
     const int count =
-        visible(q, row)
+        row < q.active_rows && q.logical[row] >= 0
             ? sycl::clamp(selection[SelectionWidth - 1], 0, SelectionWidth - 1)
             : 0;
     const int begin = tile * SparseTileWidth;
@@ -548,7 +583,7 @@ inline void sparse_tiles_m1(Item item, float* slm, const Step& p) {
   const auto& q = p.qsa;
   auto& w = *p.work;
   const auto* selection = q.selection;
-  const int count = visible(q, 0)
+  const int count = q.active_rows > 0 && q.logical[0] >= 0
       ? sycl::clamp(selection[SelectionWidth - 1], 0, SelectionWidth - 1)
       : 0;
   const int req = count ? q.requests[0] : 0;
@@ -659,7 +694,7 @@ inline void sparse_merge(Item item, float* slm, const Step& p) {
     const int row = i / Heads, head = i % Heads;
     const auto& q = p.qsa;
     const int count =
-        visible(q, row)
+        row < q.active_rows && q.logical[row] >= 0
             ? sycl::clamp(
                   q.selection[row * q.selection_stride + SelectionWidth - 1],
                   0,
@@ -696,7 +731,7 @@ inline void sparse_merge(Item item, float* slm, const Step& p) {
   }
 }
 
-template <bool SingleRow>
+template <bool SingleRow, bool LongContext = false>
 inline bool qsa(Grid& grid, float* slm,
                  const UInt8* front_prefix, UInt8* out_prefix) {
   const auto& p = grid.step;
@@ -720,12 +755,14 @@ inline bool qsa(Grid& grid, float* slm,
   if (!grid.sync()) return false;
   bool score = !p.qsa.skip_topk;
   if constexpr (SingleRow) {
-    const int keys = visible(p.qsa, 0) / Compress;
+    const int keys = visible<LongContext>(p.qsa, 0) / Compress;
     score &= keys > BlocksSelected;
     const bool write_key = p.qsa.active_rows &&
         slot_row(p.qsa.compressed, p.qsa.compressed_slots[0]);
     if (write_key) {
-      const int owner = score ? compress_score_group(p.qsa, keys) : -1;
+      const int owner = score && (!LongContext || keys <= IndexColumns)
+                            ? compress_score_group(p.qsa, keys)
+                            : -1;
       if (owner < 0) {
         compress_keys(item, slm, p);
         if (!grid.sync()) return false;
@@ -741,11 +778,11 @@ inline bool qsa(Grid& grid, float* slm,
     if (!grid.sync()) return false;
   }
   if (score) {
-    score_keys(item, p);
+    score_keys<LongContext>(item, p);
     if (!grid.sync()) return false;
   }
   if (!p.qsa.skip_topk) {
-    select_keys(item, slm, p);
+    select_keys<LongContext>(item, slm, p);
     if (!grid.sync()) return false;
   }
   if constexpr (SingleRow) sparse_tiles_m1(item, slm, p);

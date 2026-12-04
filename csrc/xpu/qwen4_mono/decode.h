@@ -19,7 +19,8 @@ constexpr int Experts = 256;
 constexpr int Choices = 8;
 constexpr int ExpertWidth = 256;
 constexpr int Rows = 32;
-constexpr int MaxContext = 33792;
+constexpr int ShortContext = 33792;
+constexpr int MaxContext = 1048576;
 constexpr int Groups = 32;
 constexpr int HcColumns = Streams / Groups;
 constexpr int Threads = 512;
@@ -37,7 +38,7 @@ constexpr int SelectionWidth = BlocksSelected * Compress + Compress;
 constexpr int SparseTileWidth = 32;
 constexpr int SparseTiles =
     (SelectionWidth + SparseTileWidth - 1) / SparseTileWidth;
-constexpr int IndexColumns = MaxContext / Compress;
+constexpr int IndexColumns = ShortContext / Compress;
 constexpr int MainQkv = (2 * Heads + 2) * HeadDim;
 constexpr int QkvIndex = MainQkv + (IndexHeads + 1) * IndexDim;
 constexpr int StateDim = 128;
@@ -118,6 +119,8 @@ struct Qsa {
   int active_rows;
   bool raw_has_rope;
   bool skip_topk;
+  float* long_scores;
+  int score_stride;
 };
 
 struct Workspace {
@@ -176,6 +179,7 @@ struct Step {
 };
 
 void launch(sycl::queue& queue, const Step& step, bool qsa);
-std::vector<int64_t> kernel_resources(sycl::queue& queue, bool qsa);
+std::vector<int64_t>
+kernel_resources(sycl::queue& queue, bool qsa, bool long_context = false);
 
 }  // namespace vllm::xpu::qwen4_mono

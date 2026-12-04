@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
+#include <type_traits>
 
 #include "gdn.h"
 #include "qsa.h"
@@ -623,12 +624,17 @@ combine_experts(const Workspace& w, const Bf16* slm, int row, int col) {
 template <bool QsaLayer, bool SingleRow>
 class Decode;
 
-template <bool QsaLayer, bool SingleRow>
+template <bool SingleRow>
+class DecodeLongQsa;
+
+template <bool QsaLayer, bool SingleRow, bool LongContext = false>
 void submit(sycl::queue& queue, Step step) {
+  using Kernel = std::conditional_t<
+      LongContext, DecodeLongQsa<SingleRow>, Decode<QsaLayer, SingleRow>>;
   queue.submit([&](sycl::handler& h) {
     sycl::local_accessor<float> local(SlmFloats, h);
     sycl::local_accessor<uint32_t> mailbox_tags(Rows, h);
-    h.parallel_for<Decode<QsaLayer, SingleRow>>(
+    h.parallel_for<Kernel>(
         sycl::nd_range<1>(Groups * Threads, Threads),
         sx::properties{ix::grf_size<256>},
         [=](Item item) [[sycl::reqd_sub_group_size(Subgroup)]] {
@@ -672,7 +678,8 @@ void submit(sycl::queue& queue, Step step) {
             return;
           UInt8 out_prefix[OutPrefetch];
           if constexpr (QsaLayer) {
-            if (!qsa<SingleRow>(grid, slm, front_prefix, out_prefix)) return;
+            if (!qsa<SingleRow, LongContext>(grid, slm, front_prefix, out_prefix))
+              return;
           } else {
             if (!gdn<SingleRow>(grid, slm, front_prefix, out_prefix)) return;
           }
@@ -755,7 +762,12 @@ std::vector<int64_t> resources(sycl::queue& queue) {
 }  // namespace
 
 void launch(sycl::queue& queue, const Step& step, bool qsa_layer) {
-  if (step.rows == 1) {
+  if (qsa_layer && step.qsa.long_scores) {
+    if (step.rows == 1)
+      submit<true, true, true>(queue, step);
+    else
+      submit<true, false, true>(queue, step);
+  } else if (step.rows == 1) {
     if (qsa_layer)
       submit<true, true>(queue, step);
     else
@@ -767,11 +779,19 @@ void launch(sycl::queue& queue, const Step& step, bool qsa_layer) {
   }
 }
 
-std::vector<int64_t> kernel_resources(sycl::queue& queue, bool qsa_layer) {
-  auto whole = qsa_layer ? resources<Decode<true, false>>(queue)
-                         : resources<Decode<false, false>>(queue);
-  auto single = qsa_layer ? resources<Decode<true, true>>(queue)
-                          : resources<Decode<false, true>>(queue);
+std::vector<int64_t>
+kernel_resources(sycl::queue& queue, bool qsa_layer, bool long_context) {
+  std::vector<int64_t> whole, single;
+  if (long_context) {
+    whole = resources<DecodeLongQsa<false>>(queue);
+    single = resources<DecodeLongQsa<true>>(queue);
+  } else if (qsa_layer) {
+    whole = resources<Decode<true, false>>(queue);
+    single = resources<Decode<true, true>>(queue);
+  } else {
+    whole = resources<Decode<false, false>>(queue);
+    single = resources<Decode<false, true>>(queue);
+  }
   if (whole.size() != 4 || single.size() != 4) return {};
   whole[0] = std::min(whole[0], single[0]);
   for (int i = 1; i < 4; ++i)

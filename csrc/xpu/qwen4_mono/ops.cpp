@@ -243,6 +243,19 @@ const Bf16* bf(const Tensor& t) {
 
 Bf16* mutable_bf(const Tensor& t) { return static_cast<Bf16*>(t.data_ptr()); }
 
+constexpr int64_t WorkspaceBytes = sizeof(Workspace);
+constexpr int64_t ScoreColumnBytes = Rows * sizeof(float);
+
+int64_t workspace_bytes_for_context(int64_t context) {
+  TORCH_CHECK(
+      context > 0 && context <= MaxContext,
+      "Qwen4 mono context must be between 1 and ",
+      MaxContext,
+      " tokens");
+  if (context <= ShortContext) return WorkspaceBytes;
+  return WorkspaceBytes + (context + Compress - 1) / Compress * ScoreColumnBytes;
+}
+
 class Layer : public torch::CustomClassHolder {
  public:
   Layer(
@@ -264,7 +277,16 @@ class Layer : public torch::CustomClassHolder {
     TORCH_CHECK(epsilon > 0, "Qwen4 mono requires a positive RMS epsilon");
     auto& t = storage_;
     TORCH_CHECK(t.size() == (qsa ? 25 : 26), "invalid Qwen4 mono weight count");
-    owned(scratch_, at::kByte, {sizeof(Workspace)});
+    on_device(scratch_, at::kByte);
+    const int64_t score_bytes = scratch_.numel() - WorkspaceBytes;
+    TORCH_CHECK(
+        scratch_.dim() == 1 && scratch_.is_contiguous() &&
+            (score_bytes == 0 ||
+             (score_bytes > IndexColumns * ScoreColumnBytes &&
+              score_bytes <= MaxContext / Compress * ScoreColumnBytes &&
+              score_bytes % ScoreColumnBytes == 0)),
+        "invalid Qwen4 mono workspace size");
+    score_stride_ = score_bytes / ScoreColumnBytes;
     owned(counters_, at::kInt, {sizeof(Control) / sizeof(int32_t)});
     own_ = region_->pointer(slot, false);
     peer_ = region_->pointer(slot, true);
@@ -428,6 +450,10 @@ class Layer : public torch::CustomClassHolder {
     q.selection_stride = selection.stride(0);
     q.active_rows = active_rows;
     q.skip_topk = skip_topk;
+    q.score_stride = score_stride_;
+    if (score_stride_)
+      q.long_scores = reinterpret_cast<float*>(
+          scratch_.data_ptr<uint8_t>() + WorkspaceBytes);
     launch(vllmGetQueue(device_), p, true);
   }
 
@@ -585,6 +611,7 @@ class Layer : public torch::CustomClassHolder {
   float epsilon_;
   int device_;
   uint32_t layer_slot_;
+  int score_stride_;
   uint64_t *own_, *peer_;
 };
 
@@ -597,8 +624,14 @@ TORCH_LIBRARY(qwen4_mono, m) {
         TORCH_CHECK(supported(), "Qwen4 mono requires an eligible Xe2 device");
         return kernel_resources(vllmGetQueue(), qsa);
       });
+  m.def(
+      "long_qsa_kernel_resources", +[]() {
+        TORCH_CHECK(supported(), "Qwen4 mono requires an eligible Xe2 device");
+        return kernel_resources(vllmGetQueue(), true, true);
+      });
   m.def("mailbox_bytes", +[]() -> int64_t { return MailboxBytes; });
-  m.def("workspace_bytes", +[]() -> int64_t { return sizeof(Workspace); });
+  m.def("workspace_bytes", +[]() -> int64_t { return WorkspaceBytes; });
+  m.def("workspace_bytes_for_context", &workspace_bytes_for_context);
   m.def(
       "control_words",
       +[]() -> int64_t { return sizeof(Control) / sizeof(int32_t); });
