@@ -152,7 +152,7 @@ def test_qsa_sparse_attention_strided_cache_views():
 
 def test_qsa_sparse_attention_rejects_bad_inputs():
     p = _problem(2, 1, 64, 16, 2, seed=7)
-    with pytest.raises(RuntimeError, match="bfloat16"):
+    with pytest.raises(RuntimeError, match="bfloat16 or int8"):
         qsa_sparse_attention(p["q"], p["k"].float(), p["v"].float(),
                              p["block_ids"], p["positions"],
                              p["block_table"], p["token_to_req"], p["gate"],
@@ -162,3 +162,88 @@ def test_qsa_sparse_attention_rejects_bad_inputs():
                              p["positions"], p["block_table"],
                              p["token_to_req"], p["gate"][:, :15],
                              compress_ratio=COMPRESS_RATIO)
+
+
+# --- INT8 per-token-head KV cache ---------------------------------------------
+
+INT8_ROW_PAD = 16  # vLLM int8_per_token_head: 4-byte scale padded to 16 bytes
+
+
+def _quantize_int8(x):
+    """Symmetric INT8 per (token, head): scale = absmax / 127."""
+    xf = x.float()
+    scale = xf.abs().amax(dim=-1) / 127.0
+    scale = torch.where(scale > 0, scale, torch.ones_like(scale))
+    codes = torch.round(xf / scale[..., None]).clamp(-128, 127).to(torch.int8)
+    return codes, scale
+
+
+def _int8_cache(k, v):
+    """Pack K/V into vLLM's int8_per_token_head layout,
+    [pages, kv_heads, page_size, 2 * (head_dim + 16)], and return the
+    kernel's strided views of it: K/V codes [pages, page_size, kv_heads,
+    head_dim] and K/V scales [pages, page_size, kv_heads], plus the
+    dequantized K/V for the reference."""
+    pages, page_size, kv_heads, dim = k.shape
+    side = dim + INT8_ROW_PAD
+    cache = torch.full((pages, kv_heads, page_size, 2 * side), 0x55,
+                       dtype=torch.int8, device=k.device)
+    k_rows, v_rows = cache.transpose(1, 2).split(side, dim=-1)
+    views = []
+    dequant = []
+    for src, rows in ((k, k_rows), (v, v_rows)):
+        codes, scale = _quantize_int8(src)
+        rows[..., :dim].copy_(codes)
+        scales = rows[..., dim:dim + 4].view(torch.float32).squeeze(-1)
+        scales.copy_(scale)
+        views.append((rows[..., :dim], scales))
+        dequant.append(codes.float() * scale[..., None])
+    (k8, ks), (v8, vs) = views
+    return k8, v8, ks, vs, dequant[0], dequant[1]
+
+
+@pytest.mark.parametrize("rows,requests,page_size,heads,kv_heads", CASES)
+def test_qsa_sparse_attention_int8_matches_reference(rows, requests,
+                                                     page_size, heads,
+                                                     kv_heads):
+    p = _problem(rows, requests, page_size, heads, kv_heads, seed=1)
+    p["v"][..., :8] *= 6.0  # outlier channels: per-token scales matter
+    k8, v8, ks, vs, k_deq, v_deq = _int8_cache(p["k"], p["v"])
+    assert not k8.is_contiguous() and not ks.is_contiguous()
+    out = qsa_sparse_attention(p["q"], k8, v8, p["block_ids"],
+                               p["positions"], p["block_table"],
+                               p["token_to_req"], p["gate"],
+                               compress_ratio=COMPRESS_RATIO,
+                               k_scale_cache=ks, v_scale_cache=vs)
+    # Same answer as attention over the dequantized cache: the kernel adds no
+    # error of its own beyond BF16 output rounding.
+    ref = _reference(p["q"], k_deq, v_deq, p["block_ids"], p["positions"],
+                     p["block_table"], p["token_to_req"], p["gate"],
+                     COMPRESS_RATIO)
+    torch.testing.assert_close(out.float().cpu(), ref, rtol=2e-2, atol=2e-2)
+    # Against BF16-cache attention it is off by INT8 quantization alone: no
+    # more than the dequantized reference itself, up to BF16 output rounding.
+    exact = _reference(p["q"], p["k"], p["v"], p["block_ids"],
+                       p["positions"], p["block_table"], p["token_to_req"],
+                       p["gate"], COMPRESS_RATIO)
+    quant_rel = (ref - exact).norm() / exact.norm()
+    rel = (out.float().cpu() - exact).norm() / exact.norm()
+    assert rel <= quant_rel * 1.05 + 1e-3, (rel, quant_rel)
+
+
+def test_qsa_sparse_attention_int8_rejects_bad_scales():
+    p = _problem(2, 1, 64, 16, 2, seed=7)
+    k8, v8, ks, vs, _, _ = _int8_cache(p["k"], p["v"])
+    args = (p["block_ids"], p["positions"], p["block_table"],
+            p["token_to_req"], p["gate"])
+    with pytest.raises(RuntimeError, match="needs k_scale_cache"):
+        qsa_sparse_attention(p["q"], k8, v8, *args,
+                             compress_ratio=COMPRESS_RATIO)
+    with pytest.raises(RuntimeError, match="float32"):
+        qsa_sparse_attention(p["q"], k8, v8, *args,
+                             compress_ratio=COMPRESS_RATIO,
+                             k_scale_cache=ks.half(), v_scale_cache=vs)
+    with pytest.raises(RuntimeError, match="only used with an int8"):
+        qsa_sparse_attention(p["q"], p["k"], p["v"], *args,
+                             compress_ratio=COMPRESS_RATIO,
+                             k_scale_cache=ks, v_scale_cache=vs)

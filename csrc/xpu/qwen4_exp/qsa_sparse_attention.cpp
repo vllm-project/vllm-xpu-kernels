@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Qwen4 (qwen4_exp) QSA sparse paged attention over a BF16 KV cache.
+// Qwen4 (qwen4_exp) QSA sparse paged attention over a BF16 or INT8 KV cache.
 //
 // Each query row attends the tokens of its selected compressed blocks plus the
 // causal tail of its open block:
@@ -20,6 +20,11 @@
 // softmax, and each lane accumulates 1/16 of the head dimension. With one
 // split the kernel writes the gated output directly; otherwise a combine
 // kernel merges the splits' partial results.
+//
+// An INT8 cache (vLLM's int8_per_token_head) holds symmetric int8 codes with
+// one float32 dequant scale per (block, slot, KV head) for K and for V. Tiles
+// stay int8 in SLM: K's scale multiplies the token's score and V's scale folds
+// into its softmax weight, so the codes are never rounded through BF16.
 
 #include "xpu/qwen4_exp/qwen4_exp_ops.h"
 
@@ -31,6 +36,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <type_traits>
 
 #include "sycl_launch.h"
 
@@ -42,11 +49,8 @@ constexpr int kSubgroup = 16;
 // Tokens per tile: one per lane of the scoring subgroup.
 constexpr int kTile = kSubgroup;
 constexpr int kMaxGroup = 16;
-// K rows in SLM are padded by 2 elements so the 16 lanes scoring 16 different
-// tokens read from different banks.
-constexpr int kKPad = 2;
-// BF16 elements per 16-byte vector load.
-constexpr int kVec = 8;
+// Bytes per K/V vector load.
+constexpr int kVecBytes = 16;
 
 struct QsaAttentionParams {
   const bf16* q;
@@ -58,14 +62,23 @@ struct QsaAttentionParams {
   bf16* out;
   int64_t out_row_stride;
   int64_t out_head_stride;
-  const bf16* k;
-  const bf16* v;
+  const void* k;  // bf16 or int8 codes
+  const void* v;
   int64_t k_block_stride;
   int64_t k_slot_stride;
   int64_t k_head_stride;
   int64_t v_block_stride;
   int64_t v_slot_stride;
   int64_t v_head_stride;
+  // INT8 dequant scales, [blocks, page_size, kv_heads] float32 (else null).
+  const float* k_scale;
+  const float* v_scale;
+  int64_t k_scale_block_stride;
+  int64_t k_scale_slot_stride;
+  int64_t k_scale_head_stride;
+  int64_t v_scale_block_stride;
+  int64_t v_scale_slot_stride;
+  int64_t v_scale_head_stride;
   const int32_t* block_ids;
   int64_t block_ids_row_stride;
   int32_t block_topk;
@@ -126,19 +139,25 @@ inline int64_t slot_token(
 
 inline float sigmoid(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 
-template <int HeadDim>
+template <int HeadDim, typename CacheT>
 class QsaSparseAttentionKernel : public vllm::xpu::SyclKernelConfigConvention {
  public:
+  static constexpr bool kInt8 = std::is_same_v<CacheT, int8_t>;
   static constexpr int kDimsPerLane = HeadDim / kSubgroup;
-  static constexpr int kKRow = HeadDim + kKPad;
+  static constexpr int kVecElems = kVecBytes / sizeof(CacheT);
+  // K rows in SLM are padded by 4 bytes so the 16 lanes scoring 16 different
+  // tokens read from different banks.
+  static constexpr int kKRow = HeadDim + 4 / sizeof(CacheT);
 
   explicit QsaSparseAttentionKernel(QsaAttentionParams params)
       : params_(params) {}
 
   void sycl_ker_config_convention(sycl::handler& cgh) {
     q_slm_ = sycl::local_accessor<float, 1>(kMaxGroup * HeadDim, cgh);
-    k_slm_ = sycl::local_accessor<bf16, 1>(kTile * kKRow, cgh);
-    v_slm_ = sycl::local_accessor<bf16, 1>(kTile * HeadDim, cgh);
+    k_slm_ = sycl::local_accessor<CacheT, 1>(kTile * kKRow, cgh);
+    v_slm_ = sycl::local_accessor<CacheT, 1>(kTile * HeadDim, cgh);
+    k_scale_slm_ = sycl::local_accessor<float, 1>(kTile, cgh);
+    v_scale_slm_ = sycl::local_accessor<float, 1>(kTile, cgh);
     // Element offsets of each tile slot's K and V rows; -1 = masked slot.
     k_off_slm_ = sycl::local_accessor<int64_t, 1>(kTile, cgh);
     v_off_slm_ = sycl::local_accessor<int64_t, 1>(kTile, cgh);
@@ -203,24 +222,45 @@ class QsaSparseAttentionKernel : public vllm::xpu::SyclKernelConfigConvention {
         }
         k_off_slm_[tid] = k_off;
         v_off_slm_[tid] = v_off;
+        if constexpr (kInt8) {
+          float k_scale = 0.0f;
+          float v_scale = 0.0f;
+          if (k_off >= 0) {
+            const int64_t token = slot_token(p, r, row_block_ids, slot);
+            const int64_t page = row_pages[token / p.page_size];
+            const int64_t in_page = token % p.page_size;
+            k_scale = p.k_scale
+                          [page * p.k_scale_block_stride +
+                           in_page * p.k_scale_slot_stride +
+                           int64_t{kv_head} * p.k_scale_head_stride];
+            v_scale = p.v_scale
+                          [page * p.v_scale_block_stride +
+                           in_page * p.v_scale_slot_stride +
+                           int64_t{kv_head} * p.v_scale_head_stride];
+          }
+          k_scale_slm_[tid] = k_scale;
+          v_scale_slm_[tid] = v_scale;
+        }
       }
       item.barrier(sycl::access::fence_space::local_space);
 
       // Gather the tile's K and V rows, 16 bytes at a time; masked slots read
       // as zero so the arithmetic below needs no special cases.
-      constexpr int kVecsPerRow = HeadDim / kVec;
+      constexpr int kVecsPerRow = HeadDim / kVecElems;
+      const CacheT* k_base = static_cast<const CacheT*>(p.k);
+      const CacheT* v_base = static_cast<const CacheT*>(p.v);
       for (int i = tid; i < kTile * kVecsPerRow; i += threads) {
         const int t = i / kVecsPerRow;
-        const int c = (i % kVecsPerRow) * kVec;
+        const int c = (i % kVecsPerRow) * kVecElems;
         const int64_t k_off = k_off_slm_[t];
         const int64_t v_off = v_off_slm_[t];
         sycl::vec<uint32_t, 4> kv{0u};
         sycl::vec<uint32_t, 4> vv{0u};
         if (k_off >= 0) {
-          kv =
-              *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(p.k + k_off + c);
-          vv =
-              *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(p.v + v_off + c);
+          kv = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(
+              k_base + k_off + c);
+          vv = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(
+              v_base + v_off + c);
         }
         // K rows are padded (kKRow), so they are only 4-byte aligned in SLM.
         uint32_t* k_dst = reinterpret_cast<uint32_t*>(&k_slm_[t * kKRow + c]);
@@ -237,13 +277,26 @@ class QsaSparseAttentionKernel : public vllm::xpu::SyclKernelConfigConvention {
       const bool valid = k_off_slm_[lane] >= 0;
       float score = 0.0f;
       const float* qh = &q_slm_[head_in_group * HeadDim];
-      const bf16* kr = &k_slm_[lane * kKRow];
+      const CacheT* kr = &k_slm_[lane * kKRow];
+      if constexpr (kInt8) {
 #pragma unroll 8
-      for (int d = 0; d < HeadDim; d += 2) {
-        const sycl::vec<bf16, 2> k2 =
-            *reinterpret_cast<const sycl::vec<bf16, 2>*>(kr + d);
-        score += qh[d] * static_cast<float>(k2[0]) +
-                 qh[d + 1] * static_cast<float>(k2[1]);
+        for (int d = 0; d < HeadDim; d += 4) {
+          const auto k4 = sycl::bit_cast<sycl::vec<int8_t, 4>>(
+              *reinterpret_cast<const uint32_t*>(kr + d));
+          score += qh[d] * static_cast<float>(k4[0]) +
+                   qh[d + 1] * static_cast<float>(k4[1]) +
+                   qh[d + 2] * static_cast<float>(k4[2]) +
+                   qh[d + 3] * static_cast<float>(k4[3]);
+        }
+        score *= k_scale_slm_[lane];
+      } else {
+#pragma unroll 8
+        for (int d = 0; d < HeadDim; d += 2) {
+          const sycl::vec<bf16, 2> k2 =
+              *reinterpret_cast<const sycl::vec<bf16, 2>*>(kr + d);
+          score += qh[d] * static_cast<float>(k2[0]) +
+                   qh[d + 1] * static_cast<float>(k2[1]);
+        }
       }
       if (!valid) {
         score = -std::numeric_limits<float>::infinity();
@@ -269,8 +322,11 @@ class QsaSparseAttentionKernel : public vllm::xpu::SyclKernelConfigConvention {
       }
 #pragma unroll
       for (int t = 0; t < kTile; ++t) {
-        const float pt = sycl::select_from_group(sg, prob, t);
-        const bf16* vr = &v_slm_[t * HeadDim + lane];
+        float pt = sycl::select_from_group(sg, prob, t);
+        if constexpr (kInt8) {
+          pt *= v_scale_slm_[t];
+        }
+        const CacheT* vr = &v_slm_[t * HeadDim + lane];
 #pragma unroll
         for (int j = 0; j < kDimsPerLane; ++j) {
           acc[j] += pt * static_cast<float>(vr[j * kSubgroup]);
@@ -307,8 +363,10 @@ class QsaSparseAttentionKernel : public vllm::xpu::SyclKernelConfigConvention {
  private:
   QsaAttentionParams params_;
   sycl::local_accessor<float, 1> q_slm_;
-  sycl::local_accessor<bf16, 1> k_slm_;
-  sycl::local_accessor<bf16, 1> v_slm_;
+  sycl::local_accessor<CacheT, 1> k_slm_;
+  sycl::local_accessor<CacheT, 1> v_slm_;
+  sycl::local_accessor<float, 1> k_scale_slm_;
+  sycl::local_accessor<float, 1> v_scale_slm_;
   sycl::local_accessor<int64_t, 1> k_off_slm_;
   sycl::local_accessor<int64_t, 1> v_off_slm_;
 };
@@ -373,7 +431,7 @@ class QsaCombineSplitsKernel {
   QsaAttentionParams params_;
 };
 
-template <int HeadDim>
+template <int HeadDim, typename CacheT>
 void launch(
     sycl::queue& queue,
     QsaAttentionParams params,
@@ -396,7 +454,7 @@ void launch(
   vllm::xpu::sycl_kernel_submit(
       queue,
       sycl::nd_range<1>(sycl::range<1>(groups * local), sycl::range<1>(local)),
-      QsaSparseAttentionKernel<HeadDim>(params));
+      QsaSparseAttentionKernel<HeadDim, CacheT>(params));
   if (params.num_splits > 1) {
     const int64_t row_heads = num_rows * params.num_heads;
     vllm::xpu::sycl_kernel_submit(
@@ -423,7 +481,9 @@ void qwen4_exp_qsa_sparse_attention(
     const torch::Tensor& token_to_req,
     const torch::Tensor& output_gate,
     torch::Tensor& out,
-    int64_t compress_ratio) {
+    int64_t compress_ratio,
+    const std::optional<torch::Tensor>& k_scale_cache,
+    const std::optional<torch::Tensor>& v_scale_cache) {
   const auto check_input = [&q](const torch::Tensor& t, const char* name) {
     check_xpu(t, name);
     TORCH_CHECK(t.device() == q.device(), name, " must be on ", q.device());
@@ -450,9 +510,27 @@ void qwen4_exp_qsa_sparse_attention(
       k_cache.dim() == 4 && v_cache.sizes() == k_cache.sizes(),
       "k_cache and v_cache must be [blocks, page_size, kv_heads, head_dim]");
   TORCH_CHECK(
-      k_cache.scalar_type() == at::kBFloat16 &&
-          v_cache.scalar_type() == at::kBFloat16,
-      "this kernel takes a bfloat16 KV cache");
+      k_cache.scalar_type() == v_cache.scalar_type() &&
+          (k_cache.scalar_type() == at::kBFloat16 ||
+           k_cache.scalar_type() == at::kChar),
+      "the KV cache must be bfloat16 or int8");
+  const bool is_int8 = k_cache.scalar_type() == at::kChar;
+  if (is_int8) {
+    TORCH_CHECK(
+        k_scale_cache.has_value() && v_scale_cache.has_value(),
+        "an int8 KV cache needs k_scale_cache and v_scale_cache");
+    for (const auto* t : {&*k_scale_cache, &*v_scale_cache}) {
+      check_input(*t, "the KV scale caches");
+      TORCH_CHECK(
+          t->scalar_type() == at::kFloat && t->dim() == 3 &&
+              t->sizes() == k_cache.sizes().slice(0, 3),
+          "KV scale caches must be float32 [blocks, page_size, kv_heads]");
+    }
+  } else {
+    TORCH_CHECK(
+        !k_scale_cache.has_value() && !v_scale_cache.has_value(),
+        "KV scale caches are only used with an int8 KV cache");
+  }
   TORCH_CHECK(
       block_ids.dim() == 2 && block_ids.size(0) == q.size(0) &&
           block_ids.size(1) > 0 && block_ids.scalar_type() == at::kInt &&
@@ -492,8 +570,9 @@ void qwen4_exp_qsa_sparse_attention(
   for (const torch::Tensor* t : caches) {
     TORCH_CHECK(
         reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0 &&
-            t->stride(0) % kVec == 0 && t->stride(1) % kVec == 0 &&
-            t->stride(2) % kVec == 0,
+            (t->stride(0) * t->element_size()) % kVecBytes == 0 &&
+            (t->stride(1) * t->element_size()) % kVecBytes == 0 &&
+            (t->stride(2) * t->element_size()) % kVecBytes == 0,
         "KV cache rows must be 16-byte aligned");
   }
   if (rows == 0) {
@@ -510,8 +589,18 @@ void qwen4_exp_qsa_sparse_attention(
   p.out = reinterpret_cast<bf16*>(out.data_ptr());
   p.out_row_stride = out.stride(0);
   p.out_head_stride = out.stride(1);
-  p.k = reinterpret_cast<const bf16*>(k_cache.data_ptr());
-  p.v = reinterpret_cast<const bf16*>(v_cache.data_ptr());
+  p.k = k_cache.data_ptr();
+  p.v = v_cache.data_ptr();
+  if (is_int8) {
+    p.k_scale = k_scale_cache->data_ptr<float>();
+    p.v_scale = v_scale_cache->data_ptr<float>();
+    p.k_scale_block_stride = k_scale_cache->stride(0);
+    p.k_scale_slot_stride = k_scale_cache->stride(1);
+    p.k_scale_head_stride = k_scale_cache->stride(2);
+    p.v_scale_block_stride = v_scale_cache->stride(0);
+    p.v_scale_slot_stride = v_scale_cache->stride(1);
+    p.v_scale_head_stride = v_scale_cache->stride(2);
+  }
   p.k_block_stride = k_cache.stride(0);
   p.k_slot_stride = k_cache.stride(1);
   p.k_head_stride = k_cache.stride(2);
@@ -551,17 +640,25 @@ void qwen4_exp_qsa_sparse_attention(
   p.tiles_per_split = static_cast<int32_t>(tiles_per_split);
 
   const auto float_options = q.options().dtype(at::kFloat);
-  switch (head_dim) {
-    case 64:
-      launch<64>(queue, p, rows, float_options);
-      break;
-    case 128:
-      launch<128>(queue, p, rows, float_options);
-      break;
-    case 256:
-      launch<256>(queue, p, rows, float_options);
-      break;
-    default:
-      TORCH_CHECK(false, "unsupported head_dim ", head_dim);
+  const auto dispatch = [&](auto cache_tag) {
+    using CacheT = decltype(cache_tag);
+    switch (head_dim) {
+      case 64:
+        launch<64, CacheT>(queue, p, rows, float_options);
+        break;
+      case 128:
+        launch<128, CacheT>(queue, p, rows, float_options);
+        break;
+      case 256:
+        launch<256, CacheT>(queue, p, rows, float_options);
+        break;
+      default:
+        TORCH_CHECK(false, "unsupported head_dim ", head_dim);
+    }
+  };
+  if (is_int8) {
+    dispatch(int8_t{});
+  } else {
+    dispatch(bf16{});
   }
 }

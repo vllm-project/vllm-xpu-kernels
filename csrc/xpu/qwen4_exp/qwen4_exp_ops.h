@@ -63,9 +63,10 @@ std::tuple<torch::Tensor, torch::Tensor> qwen4_exp_qsa_compress_groups(
     int64_t compress_ratio,
     const std::optional<torch::Tensor>& rope_cache);
 
-// Sparse paged attention over a BF16 KV cache: each row attends its selected
-// compressed blocks plus the causal tail of its open block, scaled by
-// sigmoid(output_gate). See qsa_sparse_attention.cpp.
+// Sparse paged attention over a BF16 or INT8 KV cache: each row attends its
+// selected compressed blocks plus the causal tail of its open block, scaled by
+// sigmoid(output_gate). An INT8 cache passes per-(block, slot, KV head) float32
+// dequant scales. See qsa_sparse_attention.cpp.
 void qwen4_exp_qsa_sparse_attention(
     const torch::Tensor& q,
     const torch::Tensor& k_cache,
@@ -76,4 +77,6 @@ void qwen4_exp_qsa_sparse_attention(
     const torch::Tensor& token_to_req,
     const torch::Tensor& output_gate,
     torch::Tensor& out,
-    int64_t compress_ratio);
+    int64_t compress_ratio,
+    const std::optional<torch::Tensor>& k_scale_cache,
+    const std::optional<torch::Tensor>& v_scale_cache);

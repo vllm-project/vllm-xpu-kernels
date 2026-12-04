@@ -147,8 +147,10 @@ def qsa_sparse_attention(
     *,
     compress_ratio: int,
     out: Optional[torch.Tensor] = None,
+    k_scale_cache: Optional[torch.Tensor] = None,
+    v_scale_cache: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Sparse paged attention over a BF16 KV cache.
+    """Sparse paged attention over a BF16 or INT8 KV cache.
 
     q, output_gate: [rows, heads, head_dim]; k_cache, v_cache: [blocks,
     page_size, kv_heads, head_dim]; block_ids: [rows, block_topk] int32
@@ -156,11 +158,16 @@ def qsa_sparse_attention(
     positions; block_table: [requests, pages] int32; token_to_req: [rows]
     int32. Each row attends the tokens of its selected blocks plus the causal
     tail of its open block; the result is multiplied by sigmoid(output_gate).
+
+    An INT8 cache (symmetric codes, one scale per token and KV head) also
+    takes k_scale_cache and v_scale_cache: float32 [blocks, page_size,
+    kv_heads] dequant scales. Every argument may be a strided view, e.g. of
+    vLLM's int8_per_token_head cache.
     """
     if out is None:
         out = torch.empty_like(q)
     torch.ops._xpu_C.qwen4_exp_qsa_sparse_attention(
         q, k_cache, v_cache, block_ids, positions, block_table, token_to_req,
-        output_gate, out, compress_ratio)
+        output_gate, out, compress_ratio, k_scale_cache, v_scale_cache)
     return out
 

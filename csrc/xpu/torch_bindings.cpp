@@ -457,7 +457,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "qwen4_exp_qsa_sparse_attention(Tensor q, Tensor k_cache, "
       "Tensor v_cache, Tensor block_ids, Tensor positions, "
       "Tensor block_table, Tensor token_to_req, Tensor output_gate, "
-      "Tensor! out, int compress_ratio) -> ()");
+      "Tensor! out, int compress_ratio, Tensor? k_scale_cache=None, "
+      "Tensor? v_scale_cache=None) -> ()");
   xpu_ops.impl(
       "qwen4_exp_qsa_sparse_attention",
       torch::kXPU,
