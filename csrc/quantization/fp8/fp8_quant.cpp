@@ -345,7 +345,10 @@ class scaled_fp8_quant_kernel_strided_dynamic {
     fp8_type* token_out = out + token_idx * out_row_stride;
     // Invert the scale so that we can use multiplications to avoid expensive
     // division.
-    const float inverted_scale = 1.0f / (*scale);
+    // An all-zero input has a zero scale; 0 * (1 / 0) is NaN, which converts to
+    // the fp8 max instead of 0.
+    const float s = *scale;
+    const float inverted_scale = s == 0.0f ? 0.0f : 1.0f / s;
     fp8::ConvertWithScaleOp<true, fp8_type> op{inverted_scale};
     constexpr int VEC_SIZE = 4;
     vectorize_with_alignment<VEC_SIZE>(
