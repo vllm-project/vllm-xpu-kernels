@@ -19,7 +19,7 @@
 
 #include "cutlass/cutlass.h"
 #include "cutlass/fp8_to_fp16.h"
-#include "cutlass/gemm/collective/xe_common_blockscaled_mxfp.hpp"
+#include "cutlass/gemm/collective/xe_mma_blockscaled_scale_traits.hpp"
 
 #include "../runner/moe_types.hpp"
 #include "xe_moe_scale_copy.hpp"

@@ -39,7 +39,7 @@
 #include "cute/algorithm/gemm.hpp"
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/atom/mma_atom.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
+#include "csrc/xpu/attn/fmha_fusion.hpp"
 
 #include "block_2d_align.hpp"
 

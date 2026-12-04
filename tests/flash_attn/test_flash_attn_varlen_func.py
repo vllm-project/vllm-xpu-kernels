@@ -2697,6 +2697,129 @@ def test_decode_sink_sliding_window_no_nan(dtype, seed, use_graph):
     torch.xpu.empty_cache()
 
 
+@pytest.mark.parametrize(
+    "head_size,block_size,num_heads,window_size,sink_mode,num_splits_kv",
+    [
+        # Local + Sink (gpt-oss-20b shape) with distinct per-head sinks.
+        pytest.param(64, 64, (64, 8), (127, 0), "distinct", 1,
+                     id="local-sink-h64-b64-s1"),
+        pytest.param(64, 64, (64, 8), (127, 0), "distinct", 4,
+                     id="local-sink-h64-b64-s4"),
+        # Huge positive sink >> logits (tests fmax(rA_max, sink_log2) rescale).
+        pytest.param(64, 64, (16, 2), (127, 0), "dominant", 1,
+                     id="dominant-sink-h64-b64-s1"),
+        pytest.param(64, 64, (16, 2), (127, 0), "dominant", 4,
+                     id="dominant-sink-h64-b64-s4"),
+        # -inf sink must not emit NaN and must match the no-sink reference.
+        pytest.param(64, 64, (16, 2), (127, 0), "neg_inf", 1,
+                     id="neginf-sink-h64-b64-s1"),
+        # ReduceK == 1 (block_size=16) with distinct per-head sinks.
+        pytest.param(128, 16, (8, 1), (-1, -1), "distinct", 1,
+                     id="reducek1-sink-h128-b16-s1"),
+        # Partial-tail qgroup=16 (12 < 16) with ReduceSGQ > 1 SLM row padding.
+        pytest.param(256, 64, (12, 1), (-1, -1), "distinct", 1,
+                     id="q16-tail-sink-h256-b64-s1"),
+        pytest.param(256, 64, (12, 1), (-1, -1), "distinct", 4,
+                     id="q16-tail-sink-h256-b64-s4"),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.half], ids=format_tc)
+@torch.inference_mode()
+def test_decode_sink_post_reduce_edge_cases(
+    head_size: int,
+    block_size: int,
+    num_heads: tuple[int, int],
+    window_size: tuple[int, int],
+    sink_mode: str,
+    num_splits_kv: int,
+    dtype: torch.dtype,
+) -> None:
+    """Verify post-reduce sink folding, LSE, and SLM padding edge cases."""
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(1234)
+
+    num_q_heads, num_kv_heads = num_heads
+    kv_len = 2560 if num_splits_kv > 1 else 256
+    num_blocks = (kv_len + block_size - 1) // block_size + 4
+    scale = head_size**-0.5
+
+    q = torch.randn(1, num_q_heads, head_size, dtype=dtype)
+    k = torch.randn(num_blocks, block_size, num_kv_heads, head_size,
+                    dtype=dtype) * 0.5
+    v = torch.randn(num_blocks, block_size, num_kv_heads, head_size,
+                    dtype=dtype)
+    cu_q = torch.tensor([0, 1], dtype=torch.int32)
+    seqused_k = torch.tensor([kv_len], dtype=torch.int32)
+    block_table = torch.arange(
+        (kv_len + block_size - 1) // block_size, dtype=torch.int32).view(1, -1)
+
+    if sink_mode == "distinct":
+        sink = torch.linspace(-2.0, 3.0, num_q_heads, dtype=dtype)
+    elif sink_mode == "dominant":
+        sink = torch.full((num_q_heads, ), 40.0, dtype=dtype)
+    else:
+        assert sink_mode == "neg_inf"
+        sink = torch.full((num_q_heads, ), float("-inf"), dtype=dtype)
+
+    out, lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        1,
+        cu_q,
+        kv_len,
+        seqused_k=seqused_k,
+        softmax_scale=scale,
+        causal=True,
+        block_table=block_table,
+        window_size=window_size,
+        s_aux=sink,
+        return_softmax_lse=True,
+        num_splits_kv=num_splits_kv,
+    )
+
+    assert not torch.isnan(out).any(), "output contains NaN"
+    assert not torch.isinf(out).any(), "output contains Inf"
+    assert not torch.isnan(lse).any(), "lse contains NaN"
+    assert not torch.isinf(lse).any(), "lse contains Inf"
+
+    ref_sink = None if sink_mode == "neg_inf" else sink
+    ref_out = ref_paged_attn(
+        query=q,
+        key_cache=k,
+        value_cache=v,
+        query_lens=[1],
+        kv_lens=[kv_len],
+        block_tables=block_table,
+        scale=scale,
+        casual=True,
+        is_paged=True,
+        sink=ref_sink,
+        window_size_left=window_size[0],
+        window_size_right=window_size[1],
+        dtype=dtype,
+    )
+    ref_lse = ref_paged_decode_softmax_lse(
+        query=q,
+        key_cache=k,
+        kv_lens=[kv_len],
+        block_tables=block_table,
+        scale=scale,
+        window_size_left=window_size[0],
+        window_size_right=window_size[1],
+        sink=ref_sink,
+    )
+
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-2
+    rtol = 1e-2
+    torch.testing.assert_close(out.float(), ref_out.float(),
+                               atol=atol, rtol=rtol)
+    torch.testing.assert_close(lse.float(), ref_lse.float(),
+                               atol=2e-2, rtol=1e-2)
+    torch.xpu.empty_cache()
+
+
 def _dynamic_causal_inputs(dtype,
                            head_size,
                            paged,
