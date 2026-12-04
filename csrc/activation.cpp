@@ -191,8 +191,7 @@ template <
     typename scalar_t,
     scalar_t (*ACT_FN)(const scalar_t&),
     typename fp8_type,
-    int VEC_SIZE,
-    bool kBounded>
+    int VEC_SIZE>
 class act_and_mul_quant_vec_kernel {
  public:
   act_and_mul_quant_vec_kernel(
@@ -210,16 +209,17 @@ class act_and_mul_quant_vec_kernel {
         num_valid_tokens_ptr_(num_valid_tokens_ptr) {}
 
   void operator()(sycl::nd_item<1> item) const {
-    // A separate instantiation keeps the unbounded kernel's codegen as is.
-    if constexpr (!kBounded) {
-      quant_row(item, item.get_group(0));
-    } else {
-      const int64_t row_bound =
-          std::min<int64_t>(std::max(*num_valid_tokens_ptr_, 0), num_tokens_);
-      for (int64_t token_idx = item.get_group(0); token_idx < row_bound;
-           token_idx += item.get_group_range(0)) {
-        quant_row(item, token_idx);
-      }
+    // A null num_valid_tokens_ptr bounds the rows by num_tokens; that launch
+    // has one work-group per row, so the loop runs once. One instantiation
+    // serves both (binary size).
+    const int64_t row_bound =
+        num_valid_tokens_ptr_ == nullptr
+            ? num_tokens_
+            : std::min<int64_t>(
+                  std::max(*num_valid_tokens_ptr_, 0), num_tokens_);
+    for (int64_t token_idx = item.get_group(0); token_idx < row_bound;
+         token_idx += item.get_group_range(0)) {
+      quant_row(item, token_idx);
     }
   }
 
@@ -802,36 +802,24 @@ void silu_and_mul(
 // Fused SiLU + Mul + FP8 Quantization
 // Input: [..., 2*d] in FP16/BF16, Output: [..., d] in FP8
 // Dispatches to the vectorized kernel (VEC_SIZE=1..8) based on alignment.
-#define LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, N)                            \
-  case N: {                                                                \
-    int64_t wg_size = vllm::fused_quant_block_size(d / N, 2, false);       \
-    VLLM_DISPATCH_FP8_TYPES(                                               \
-        out.scalar_type(), "act_and_mul_quant_vec_kernel_fp8", [&] {       \
-          auto out_ptr = out.data_ptr<fp8_t>();                            \
-          auto submit = [&](auto bounded) {                                \
-            vllm::xpu::sycl_kernel_submit(                                 \
-                queue,                                                     \
-                sycl::nd_range<1>(launch_wgs(wg_size) * wg_size, wg_size), \
-                vllm::act_and_mul_quant_vec_kernel<                        \
-                    sycl_t,                                                \
-                    KERNEL,                                                \
-                    fp8_t,                                                 \
-                    N,                                                     \
-                    decltype(bounded)::value>(                             \
-                    out_ptr,                                               \
-                    (sycl_t*)input_ptr,                                    \
-                    scale_ptr,                                             \
-                    d,                                                     \
-                    num_tokens,                                            \
-                    num_valid_tokens_ptr));                                \
-          };                                                               \
-          if (num_valid_tokens_ptr != nullptr) {                           \
-            submit(std::true_type{});                                      \
-          } else {                                                         \
-            submit(std::false_type{});                                     \
-          }                                                                \
-        });                                                                \
-    break;                                                                 \
+#define LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, N)                             \
+  case N: {                                                                 \
+    int64_t wg_size = vllm::fused_quant_block_size(d / N, 2, false);        \
+    VLLM_DISPATCH_FP8_TYPES(                                                \
+        out.scalar_type(), "act_and_mul_quant_vec_kernel_fp8", [&] {        \
+          auto out_ptr = out.data_ptr<fp8_t>();                             \
+          vllm::xpu::sycl_kernel_submit(                                    \
+              queue,                                                        \
+              sycl::nd_range<1>(launch_wgs(wg_size) * wg_size, wg_size),    \
+              vllm::act_and_mul_quant_vec_kernel<sycl_t, KERNEL, fp8_t, N>( \
+                  out_ptr,                                                  \
+                  (sycl_t*)input_ptr,                                       \
+                  scale_ptr,                                                \
+                  d,                                                        \
+                  num_tokens,                                               \
+                  num_valid_tokens_ptr));                                   \
+        });                                                                 \
+    break;                                                                  \
   }
 
 #define LAUNCH_ACTIVATION_GATE_QUANT_KERNEL(KERNEL)                            \
