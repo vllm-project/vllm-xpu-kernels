@@ -110,15 +110,27 @@ def _to_xe2_layout(weight, scales):
 
     4-bit weights stay packed as [E, N, K // 2] alongside their [E, N,
     K // group] scales; every wider dtype is read as a contiguous [E, K, N]
-    buffer. mx block scales are taken as loaded (the kernel normalizes either
-    orientation on the host), but block-fp8 scales have to be K-major.
+    buffer. MXFP8 block scales are normalized once to [E, N, K // 32] so
+    cutlass_grouped_gemm_xe2 does not transpose them on every forward call;
+    block-fp8 scales have to be K-major [E, K // 128, N // 128].
     """
     if _is_packed_4bit(weight):
         return weight.contiguous(), scales
-    if scales is not None and scales.ndim == 3 \
-            and scales.dtype == torch.float32:
-        # Block-FP8: [E, ceil(N/128), ceil(K/128)] -> [E, K/128, N/128].
-        scales = scales.transpose(-1, -2).contiguous()
+    if scales is not None and scales.ndim == 3:
+        if scales.dtype == torch.float32:
+            # Block-FP8: [E, ceil(N/128), ceil(K/128)] -> [E, K/128, N/128].
+            scales = scales.transpose(-1, -2).contiguous()
+        elif scales.dtype in (torch.uint8, torch.float8_e8m0fnu):
+            # MXFP8: canonical Xe2 kernel layout is [E, N, K // 32]. If loaded
+            # as [E, K // 32, N] (non-square), transpose once here instead of
+            # per GEMM call. Leave square N == K // 32 untouched so the C++
+            # check does not transpose it a second time.
+            n_dim, k_dim = weight.shape[1], weight.shape[2]
+            if (n_dim != k_dim // 32 and scales.shape[1] == k_dim // 32
+                    and scales.shape[2] == n_dim):
+                scales = scales.transpose(-1, -2).contiguous()
+            else:
+                scales = scales.contiguous()
     return weight.transpose(-1, -2).contiguous(), scales
 
 
