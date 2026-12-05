@@ -452,6 +452,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "qwen4_exp_qsa_compress_groups",
       torch::kXPU,
       &qwen4_exp_qsa_compress_groups);
+
+  xpu_ops.def(
+      "qwen4_exp_qsa_sparse_attention(Tensor q, Tensor k_cache, "
+      "Tensor v_cache, Tensor block_ids, Tensor positions, "
+      "Tensor block_table, Tensor token_to_req, Tensor output_gate, "
+      "Tensor! out, int compress_ratio) -> ()");
+  xpu_ops.impl(
+      "qwen4_exp_qsa_sparse_attention",
+      torch::kXPU,
+      &qwen4_exp_qsa_sparse_attention);
   // Virtual memory management on PyTorch's SYCL context, mirroring cuMem*:
   // reserve an address range, then map physical memory into it on demand.
   xpu_ops.def("vmm_granularity(int device_index) -> int");
