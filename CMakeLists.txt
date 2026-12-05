@@ -768,6 +768,7 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
       "csrc/xpu/sycl/multimodal_rope.cpp"
       "csrc/xpu/sycl/apply_rotary_emb.cpp"
       "csrc/xpu/qwen4_exp/qwen4_exp_ops.cpp"
+      "csrc/xpu/qwen4_exp/qsa_sparse_attention.cpp"
       "csrc/xpu/rand/exponential.cpp"
       "csrc/xpu/utils.cpp"
       "csrc/xpu/vmm.cpp")
