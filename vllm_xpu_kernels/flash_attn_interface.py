@@ -321,7 +321,9 @@ def ref_paged_attn(query: torch.Tensor,
                    is_fp8kv: bool = False,
                    is_fp8_query: bool = False,
                    dtype: torch.dtype = torch.bfloat16,
-                   return_softmax_lse: bool = False):
+                   return_softmax_lse: bool = False,
+                   bidir_range: Optional[torch.Tensor] = None,
+                   bidir_clamp: bool = False):
     num_seqs = len(query_lens)
     block_tables = block_tables.cpu().numpy()
     if is_paged:
@@ -367,6 +369,18 @@ def ref_paged_attn(query: torch.Tensor,
         attn = torch.einsum("qhd,khd->hqk", q, k).float()
         empty_mask = torch.ones(query_len, kv_len).to(attn.device)
         mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
+        bidir_keep = None
+        if bidir_range is not None:
+            ranges = bidir_range[start_idx:start_idx + query_len].to(
+                attn.device)
+            q_pos = torch.arange(kv_len - query_len,
+                                 kv_len,
+                                 device=attn.device)
+            k_pos = torch.arange(kv_len, device=attn.device)
+            in_range = (ranges[:, 0] <= q_pos) & (q_pos <= ranges[:, 1])
+            bidir_keep = (in_range[:, None] & (k_pos >= ranges[:, :1]) &
+                          (k_pos <= ranges[:, 1:]))
+            mask &= ~bidir_keep
         if window_size_right > 0 or window_size_left > 0:
             if window_size_right < 0:
                 window_size_right = max(kv_lens)
@@ -379,7 +393,12 @@ def ref_paged_attn(query: torch.Tensor,
             mask_left = torch.triu(empty_mask,
                                    diagonal=kv_len - query_len -
                                    window_size_left).bool().logical_not()
-            mask_local = mask_right | mask_left
+            if bidir_keep is None:
+                mask_local = mask_right | mask_left
+            elif bidir_clamp:
+                mask_local = (mask_right & ~bidir_keep) | mask_left
+            else:
+                mask_local = (mask_right | mask_left) & ~bidir_keep
             attn.masked_fill_(mask_local, float("-inf"))
         if soft_cap is not None:
             attn = soft_cap * torch.tanh(attn / soft_cap)
@@ -444,6 +463,8 @@ def flash_attn_varlen_func(
     is_mix_batch: bool = True,
     host_kv_lens: Optional[torch.Tensor] = None,
     dynamic_causal: Optional[torch.Tensor] = None,
+    bidir_range: Optional[torch.Tensor] = None,
+    bidir_clamp: bool = False,
 ):
     """
     FlashAttention interface for variable-length sequences, with optional
@@ -470,6 +491,11 @@ def flash_attn_varlen_func(
         dynamic_causal: Optional int32 tensor with one entry per sequence.
             Nonzero entries use causal masking and zero entries use
             bidirectional attention. When provided, it overrides ``causal``.
+        bidir_range: Optional int32 ``[num_query_tokens, 2]`` tensor.
+            Row i holds the absolute inclusive key range containing query
+            token i, or ``(-1, -1)``. Queries in a range attend to every
+            key in that range.
+        bidir_clamp: Keep ranges inside the sliding window.
     """
     if host_kv_lens is not None:
         if seqused_k is not None:
@@ -485,6 +511,13 @@ def flash_attn_varlen_func(
         "when enable block_table, seqused_k is needed"
     assert block_table is not None or cu_seqlens_k is not None, \
         "when block_table is disabled, cu_seqlens_k is needed"
+
+    if bidir_range is not None:
+        if not causal:
+            raise ValueError("bidir_range requires causal=True")
+        if dynamic_causal is not None:
+            raise ValueError(
+                "bidir_range cannot be combined with dynamic_causal")
 
     if softmax_scale is None:
         softmax_scale = q.shape[-1]**(-0.5)
@@ -556,6 +589,7 @@ def flash_attn_varlen_func(
             batch = cu_seqlens_q.numel() - 1
             # TODO: We could also support the case where q_descale is not None.
             if (block_table is not None and causal and dynamic_causal is None
+                    and bidir_range is None
                     and not return_softmax_lse and softcap == 0.0
                     and alibi_slopes is None and q_v is None
                     and q_descale is None and scheduler_metadata is None
@@ -612,6 +646,8 @@ def flash_attn_varlen_func(
                 splits_per_seq_dev,
                 work_list_dev,
                 dynamic_causal,
+                bidir_range,
+                bidir_clamp,
             )
         except RuntimeError as e:
             if "not compiled" not in str(e) or dynamic_causal is not None:
@@ -642,6 +678,8 @@ def flash_attn_varlen_func(
                 v_descale=v_descale,
                 s_aux=s_aux,
                 return_softmax_lse=return_softmax_lse,
+                bidir_range=bidir_range,
+                bidir_clamp=bidir_clamp,
             )
             if out is None and fallback_out.shape[0] == q.shape[0]:
                 out = fallback_out
@@ -674,6 +712,8 @@ def _fallback_varlen_attn(
     v_descale: Optional[torch.Tensor] = None,
     s_aux: Optional[torch.Tensor] = None,
     return_softmax_lse: bool = False,
+    bidir_range: Optional[torch.Tensor] = None,
+    bidir_clamp: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """PyTorch reference fallback when XPU kernel is not compiled."""
     cu_q = cu_seqlens_q.cpu().tolist()
@@ -725,6 +765,8 @@ def _fallback_varlen_attn(
             is_fp8_query=is_fp8_query,
             dtype=compute_dtype,
             return_softmax_lse=return_softmax_lse,
+            bidir_range=bidir_range,
+            bidir_clamp=bidir_clamp,
         )
     else:
         cu_k = cu_seqlens_k.cpu().tolist()
@@ -751,6 +793,8 @@ def _fallback_varlen_attn(
             is_fp8_query=is_fp8_query,
             dtype=compute_dtype,
             return_softmax_lse=return_softmax_lse,
+            bidir_range=bidir_range,
+            bidir_clamp=bidir_clamp,
         )
 
     if return_softmax_lse:
