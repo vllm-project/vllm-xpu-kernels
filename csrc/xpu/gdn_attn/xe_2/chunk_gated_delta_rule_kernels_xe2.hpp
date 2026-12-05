@@ -1322,7 +1322,7 @@ void kernel_launcher(
 
   syclex::properties kernel_props{
       syclex::sub_group_size<cute::detail::subgroup_size>,
-      intelex::grf_size<256>};
+      intelex::maximum_registers<256>};
 
   // prepare data for A, W, U compute
   sycl::range<3> local_prepare(1, 1, MaxThreadsPerSM);

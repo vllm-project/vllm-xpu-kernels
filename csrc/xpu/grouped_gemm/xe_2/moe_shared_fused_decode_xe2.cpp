@@ -41,7 +41,7 @@
 #include <cute/tensor.hpp>
 #include <cute/util/compat.hpp>
 #include <sycl/sycl.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #include "cutlass/kernel_hardware_info.h"
 #include "cutlass/platform/platform.h"
@@ -313,7 +313,8 @@ void launch_sp_gemm_merged(
         sycl::nd_range<3>(
             sycl::range<3>(1, total_wgs, GEMM_WG),
             sycl::range<3>(1, 1, GEMM_WG)),
-        syclex::properties{syclex::sub_group_size<16>, intelex::grf_size<256>},
+        syclex::properties{
+            syclex::sub_group_size<16>, intelex::maximum_registers<256>},
         [=](sycl::nd_item<3> item) {
           const int tid = item.get_group_linear_id();
           // Grid layout: [routed upper-bound umt*n_tiles | shared n_tiles].

@@ -281,7 +281,7 @@ struct chunk_policy_head512_b16 {
 // (q_packed x ShapeOut[1]) floats, and the epilogue's cross-SG reduction
 // buffer is q_packed * ShapeOut[1] * SGPerWG * sizeof(float) of SLM. At
 // head_dim 512/576 that accumulator needs the entire Xe2 register file (256
-// GRF at -cl-intel-256-GRF-per-thread), so the kernel spills it to memory on
+// GRF with maximum_registers<256>), so the kernel spills it to memory on
 // *every* KV tile: measured ~65 GB/s at head 512 and ~30 GB/s at head 576
 // (MLA) versus ~440 GB/s at head 256 on the same card. With q_packed 16 the
 // kernel does not even launch (UR_RESULT_ERROR_OUT_OF_RESOURCES at head 512,
