@@ -152,8 +152,8 @@ inline void recurrence(Item item, float* slm, const Step& p) {
         decay = w.gdn_decay[head];
       } else {
         beta = sigmoid(float(w.ba[row][head]));
-        const float a =
-            float(w.ba[row][ValueHeads + head]) + float(p.weights.dt_bias[head]);
+        const float a = float(w.ba[row][ValueHeads + head]) +
+                        float(p.weights.dt_bias[head]);
         const float softplus = a < 20.f ? sycl::log1p(sycl::exp(a)) : a;
         decay = sycl::exp(-sycl::exp(p.weights.a_log[head]) * softplus);
       }
@@ -221,18 +221,21 @@ inline void pack_gdn_out_m1(Item item, const Step& p, uint32_t* packed) {
   for (int i = 0; i < StateDim / Subgroup; ++i) {
     const int d = i * Subgroup + lane;
     const float gate = w.gdn_output_gate[offset + d];
-    const Bf16 value(values[i] * inv * float(p.weights.projection_norm[0][d]) * gate);
+    const Bf16 value(
+        values[i] * inv * float(p.weights.projection_norm[0][d]) * gate);
     const auto bits = sycl::bit_cast<uint16_t>(value);
     const uint16_t next = sycl::select_from_group(sg, uint32_t(bits), lane ^ 1);
     if ((lane & 1) == 0) {
-      packed[offset + i * Subgroup + lane / 2] = uint32_t(bits) | uint32_t(next) << 16;
+      packed[offset + i * Subgroup + lane / 2] = uint32_t(bits) | uint32_t(next)
+                                                                      << 16;
       packed[offset + i * Subgroup + lane / 2 + Subgroup / 2] = 0;
     }
   }
 }
 
 template <bool SingleRow>
-inline bool gdn(Grid& grid, float* slm, const UInt8* front_prefix, UInt8* out_prefix) {
+inline bool
+gdn(Grid& grid, float* slm, const UInt8* front_prefix, UInt8* out_prefix) {
   const auto& p = grid.step;
   const auto item = grid.item;
   auto& w = *p.work;
@@ -240,7 +243,12 @@ inline bool gdn(Grid& grid, float* slm, const UInt8* front_prefix, UInt8* out_pr
     constexpr int Columns = GdnProjection / Groups;
     const int first = item.get_group_linear_id() * Columns;
     project_rows<1, Hidden, 2, true, true, true>(
-        item, slm, p.weights.projection, first, Columns, 1,
+        item,
+        slm,
+        p.weights.projection,
+        first,
+        Columns,
+        1,
         [&](int row) { return w.mixed[row]; },
         [&](int row, int col, float value) {
           const auto rounded = Bf16(value);
@@ -250,10 +258,16 @@ inline bool gdn(Grid& grid, float* slm, const UInt8* front_prefix, UInt8* out_pr
             w.gdn_output_gate[col - ConvChannels] =
                 sigmoid(z) * (p.gdn.sigmoid_gate ? 1.f : z);
           }
-        }, front_prefix);
+        },
+        front_prefix);
   } else {
     dense<Hidden, GdnProjection, 2, true>(
-        item, slm, p.weights.projection, &w.mixed[0][0], &w.projection[0][0], p.rows);
+        item,
+        slm,
+        p.weights.projection,
+        &w.mixed[0][0],
+        &w.projection[0][0],
+        p.rows);
   }
   // The ordinary convolution uses only columns produced by this group.
   // Put the two BA tiles on groups that have no convolution columns.
@@ -279,7 +293,8 @@ inline bool gdn(Grid& grid, float* slm, const UInt8* front_prefix, UInt8* out_pr
               const int head = col - ValueHeads;
               const float a = float(rounded) + float(p.weights.dt_bias[head]);
               const float softplus = a < 20.f ? sycl::log1p(sycl::exp(a)) : a;
-              w.gdn_decay[head] = sycl::exp(-sycl::exp(p.weights.a_log[head]) * softplus);
+              w.gdn_decay[head] =
+                  sycl::exp(-sycl::exp(p.weights.a_log[head]) * softplus);
             }
           }
         });
@@ -290,7 +305,8 @@ inline bool gdn(Grid& grid, float* slm, const UInt8* front_prefix, UInt8* out_pr
           const auto& cache = p.gdn;
           const auto* ids = state_ids(cache, 0);
           const int slot = ids ? ids[0] : 0;
-          if (slot <= 0 || slot >= cache.conv_pages || slot >= cache.state_pages)
+          if (slot <= 0 || slot >= cache.conv_pages ||
+              slot >= cache.state_pages)
             return;
           constexpr int Line = 64;
           constexpr int Elements = StateDim * StateDim / 2;
@@ -298,7 +314,8 @@ inline bool gdn(Grid& grid, float* slm, const UInt8* front_prefix, UInt8* out_pr
           const int lid = item.get_local_linear_id();
           const int offset = lid * Line;
           if (offset < Elements * size) {
-            const auto* state = static_cast<const uint8_t*>(cache.state) +
+            const auto* state =
+                static_cast<const uint8_t*>(cache.state) +
                 (int64_t(slot) * cache.state_stride + gid * Elements) * size;
             const auto global = sycl::address_space_cast<
                 sycl::access::address_space::global_space,

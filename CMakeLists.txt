@@ -772,8 +772,7 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
       "csrc/xpu/utils.cpp"
       "csrc/xpu/vmm.cpp")
   if(VLLM_XPU_ENABLE_XE2)
-    list(APPEND VLLM_EXT_XPU_SRC
-         "csrc/xpu/qwen4_mono/decode.cpp"
+    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_mono/decode.cpp"
          "csrc/xpu/qwen4_mono/ops.cpp")
   endif()
   if(MOE_KERNELS_ENABLED)

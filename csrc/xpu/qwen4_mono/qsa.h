@@ -147,8 +147,8 @@ inline void prepare_qsa(Item item, const Step& p) {
   }
 }
 
-inline void compress_key(
-    sycl::sub_group sg, Bf16* local, const Step& p, int row) {
+inline void
+compress_key(sycl::sub_group sg, Bf16* local, const Step& p, int row) {
   const int lane = sg.get_local_linear_id();
   const auto& q = p.qsa;
   const int end = q.logical[row], request = q.requests[row];
@@ -182,7 +182,8 @@ inline void compress_keys(Item item, float* slm, const Step& p) {
   const auto sg = item.get_sub_group();
   const int sub = sg.get_group_linear_id();
   auto* local = reinterpret_cast<Bf16*>(slm) + sub * IndexDim;
-  for (int row = sub * Groups + item.get_group_linear_id(); row < p.qsa.active_rows;
+  for (int row = sub * Groups + item.get_group_linear_id();
+       row < p.qsa.active_rows;
        row += Groups * Subgroups)
     compress_key(sg, local, p, row);
 }
@@ -190,9 +191,8 @@ inline void compress_keys(Item item, float* slm, const Step& p) {
 template <bool LongContext>
 inline int visible(const Qsa& q, int row) {
   const int limit = LongContext ? q.score_stride * Compress : ShortContext;
-  return row < q.active_rows
-             ? sycl::clamp(int(q.logical[row] + 1), 0, limit)
-             : 0;
+  return row < q.active_rows ? sycl::clamp(int(q.logical[row] + 1), 0, limit)
+                             : 0;
 }
 
 template <bool LongContext>
@@ -207,7 +207,8 @@ inline float* score_row(const Step& p, int row) {
 inline int compress_score_group(const Qsa& q, int keys) {
   const int last = keys - 1;
   const int req = q.requests[0];
-  const auto* address = logical_row(q.compressed, q.compressed_pages, req, last);
+  const auto* address =
+      logical_row(q.compressed, q.compressed_pages, req, last);
   if (!address || address != slot_row(q.compressed, q.compressed_slots[0]))
     return -1;
   const int page = last / q.compressed.page_size;
@@ -312,7 +313,8 @@ inline void select_radix(
   uint32_t cached[Streaming ? 1 : CachedItems];
   if constexpr (!Streaming) {
 #pragma unroll
-    for (int j = 0; j < CachedItems; ++j) cached[j] = load(j);
+    for (int j = 0; j < CachedItems; ++j)
+      cached[j] = load(j);
   }
   const auto read = [&](int j) {
     if constexpr (Streaming) return load(j);
@@ -386,13 +388,15 @@ inline void select_radix(
     sycl::ext::oneapi::group_ballot(sg, better).extract_bits(better_mask);
     const int ties = (seen & TieMask) + sycl::popcount(equal_mask & lower);
     if (better || (equal && ties < rank)) {
-      const int offset = (seen >> TieBits) + sycl::popcount(better_mask & lower) +
+      const int offset = (seen >> TieBits) +
+                         sycl::popcount(better_mask & lower) +
                          sycl::min(ties, rank);
 #pragma unroll
       for (int k = 0; k < Compress; ++k)
         selected[offset * Compress + k] = i * Compress + k;
     }
-    seen += (sycl::popcount(better_mask) << TieBits) | sycl::popcount(equal_mask);
+    seen +=
+        (sycl::popcount(better_mask) << TieBits) | sycl::popcount(equal_mask);
   }
 }
 
@@ -583,9 +587,10 @@ inline void sparse_tiles_m1(Item item, float* slm, const Step& p) {
   const auto& q = p.qsa;
   auto& w = *p.work;
   const auto* selection = q.selection;
-  const int count = q.active_rows > 0 && q.logical[0] >= 0
-      ? sycl::clamp(selection[SelectionWidth - 1], 0, SelectionWidth - 1)
-      : 0;
+  const int count =
+      q.active_rows > 0 && q.logical[0] >= 0
+          ? sycl::clamp(selection[SelectionWidth - 1], 0, SelectionWidth - 1)
+          : 0;
   const int req = count ? q.requests[0] : 0;
   auto* probability = reinterpret_cast<UInt4*>(slm + ValueFloats);
   const auto read_key = [&](int i) -> const Bf16* {
@@ -593,7 +598,8 @@ inline void sparse_tiles_m1(Item item, float* slm, const Step& p) {
                      : nullptr;
   };
   const auto keys = [&](int begin) {
-    return std::array{read_key(begin + lane), read_key(begin + lane + Subgroup)};
+    return std::array{
+        read_key(begin + lane), read_key(begin + lane + Subgroup)};
   };
   const int score_tile = sub * Groups + gid;
   if (score_tile * SparseTileWidth < count) {
@@ -732,8 +738,8 @@ inline void sparse_merge(Item item, float* slm, const Step& p) {
 }
 
 template <bool SingleRow, bool LongContext = false>
-inline bool qsa(Grid& grid, float* slm,
-                 const UInt8* front_prefix, UInt8* out_prefix) {
+inline bool
+qsa(Grid& grid, float* slm, const UInt8* front_prefix, UInt8* out_prefix) {
   const auto& p = grid.step;
   const auto item = grid.item;
   auto& w = *p.work;
@@ -757,7 +763,8 @@ inline bool qsa(Grid& grid, float* slm,
   if constexpr (SingleRow) {
     const int keys = visible<LongContext>(p.qsa, 0) / Compress;
     score &= keys > BlocksSelected;
-    const bool write_key = p.qsa.active_rows &&
+    const bool write_key =
+        p.qsa.active_rows &&
         slot_row(p.qsa.compressed, p.qsa.compressed_slots[0]);
     if (write_key) {
       const int owner = score && (!LongContext || keys <= IndexColumns)
@@ -785,12 +792,16 @@ inline bool qsa(Grid& grid, float* slm,
     select_keys<LongContext>(item, slm, p);
     if (!grid.sync()) return false;
   }
-  if constexpr (SingleRow) sparse_tiles_m1(item, slm, p);
-  else sparse_tiles(item, slm, p);
+  if constexpr (SingleRow)
+    sparse_tiles_m1(item, slm, p);
+  else
+    sparse_tiles(item, slm, p);
   if (!grid.sync()) return false;
   sparse_merge(item, slm, p);
   if constexpr (SingleRow)
-    return grid.sync([&] { preload_dense_m1<Hidden, OutSplit>(item, p.weights.out, out_prefix); });
+    return grid.sync([&] {
+      preload_dense_m1<Hidden, OutSplit>(item, p.weights.out, out_prefix);
+    });
   return grid.sync();
 }
 

@@ -37,23 +37,30 @@ void check_selection(sycl::queue& queue, int length, Scores pattern) {
   step.qsa.score_stride = stride;
   step.qsa.selection = selected;
   step.qsa.selection_stride = SelectionWidth;
-  queue.submit([&](sycl::handler& handler) {
-    sycl::local_accessor<float> slm(SlmFloats, handler);
-    handler.parallel_for(
-        sycl::nd_range<1>(Threads, Threads),
-        [=](Item item) [[sycl::reqd_sub_group_size(Subgroup)]] {
-          select_keys<true>(
-              item, slm.get_multi_ptr<sycl::access::decorated::no>().get(), step);
-        });
-  }).wait_and_throw();
+  queue
+      .submit([&](sycl::handler& handler) {
+        sycl::local_accessor<float> slm(SlmFloats, handler);
+        handler.parallel_for(
+            sycl::nd_range<1>(Threads, Threads),
+            [=](Item item) [[sycl::reqd_sub_group_size(Subgroup)]] {
+              select_keys<true>(
+                  item,
+                  slm.get_multi_ptr<sycl::access::decorated::no>().get(),
+                  step);
+            });
+      })
+      .wait_and_throw();
 
   std::vector<int32_t> blocks(count);
   std::iota(blocks.begin(), blocks.end(), 0);
   const int keep = std::min(count, BlocksSelected);
   std::partial_sort(
-      blocks.begin(), blocks.begin() + keep, blocks.end(),
+      blocks.begin(),
+      blocks.begin() + keep,
+      blocks.end(),
       [=](int lhs, int rhs) {
-        return scores[lhs] == scores[rhs] ? lhs < rhs : scores[lhs] > scores[rhs];
+        return scores[lhs] == scores[rhs] ? lhs < rhs
+                                          : scores[lhs] > scores[rhs];
       });
   blocks.resize(keep);
   std::sort(blocks.begin(), blocks.end());
@@ -62,28 +69,39 @@ void check_selection(sycl::queue& queue, int length, Scores pattern) {
   for (int block : blocks)
     for (int i = 0; i < Compress; ++i)
       expected.push_back(block * Compress + i);
-  for (int i = count * Compress; i < length; ++i) expected.push_back(i);
+  for (int i = count * Compress; i < length; ++i)
+    expected.push_back(i);
   const int size = expected.size();
   expected.resize(SelectionWidth - 1, -1);
   expected.push_back(size);
   expected.resize(SelectionWidth + 16, Unwritten);
-  const auto mismatch = std::mismatch(expected.begin(), expected.end(), selected);
+  const auto mismatch =
+      std::mismatch(expected.begin(), expected.end(), selected);
   const auto offset = mismatch.first - expected.begin();
   sycl::free(selected, queue);
   sycl::free(logical, queue);
   sycl::free(scores, queue);
   if (offset != SelectionWidth + 16)
     throw std::runtime_error(
-        "QSA selection mismatch at context " + std::to_string(length) + " index " +
-        std::to_string(offset));
-  std::cout << "PASS length=" << length << " pattern=" << static_cast<int>(pattern)
-            << " topk=" << keep << " tail=" << length % Compress << std::endl;
+        "QSA selection mismatch at context " + std::to_string(length) +
+        " index " + std::to_string(offset));
+  std::cout << "PASS length=" << length
+            << " pattern=" << static_cast<int>(pattern) << " topk=" << keep
+            << " tail=" << length % Compress << std::endl;
 }
 
 int main() {
   sycl::queue queue(sycl::gpu_selector_v);
-  for (int length : {2047, 2051, 32768, ShortContext, ShortContext + 4,
-                     65539, 262147, MaxContext - 1, MaxContext}) {
+  for (int length :
+       {2047,
+        2051,
+        32768,
+        ShortContext,
+        ShortContext + 4,
+        65539,
+        262147,
+        MaxContext - 1,
+        MaxContext}) {
     check_selection(queue, length, Scores::Distinct);
     check_selection(queue, length, Scores::EqualWithHigher);
   }

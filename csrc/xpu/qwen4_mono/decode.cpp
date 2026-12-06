@@ -12,8 +12,11 @@ namespace vllm::xpu::qwen4_mono {
 namespace {
 
 template <bool SingleRow>
-inline void route(Item item, const Step& p,
-                  const Bf16* m1_logits = nullptr, uint32_t epoch = 0) {
+inline void route(
+    Item item,
+    const Step& p,
+    const Bf16* m1_logits = nullptr,
+    uint32_t epoch = 0) {
   auto& w = *p.work;
   const auto sg = item.get_sub_group();
   if (sg.get_group_linear_id() != 0) return;
@@ -54,7 +57,8 @@ inline void route(Item item, const Step& p,
   }
   if (lane == 0) {
     if constexpr (SingleRow)
-      Arrival(p.control->moe_route_epoch).store(epoch, sycl::memory_order::release);
+      Arrival(p.control->moe_route_epoch)
+          .store(epoch, sycl::memory_order::release);
     const float first = selected[0];
     float sum = 0.f;
 #pragma unroll
@@ -113,7 +117,8 @@ inline void expert_tile(
     int count,
     Input input,
     DpasAccumulator<Repeat>& lower,
-    DpasAccumulator<Repeat>& upper, const uint32_t* packed = nullptr) {
+    DpasAccumulator<Repeat>& upper,
+    const uint32_t* packed = nullptr) {
   const int lane = sg.get_local_linear_id();
   const Bf16* rows[(Repeat + 1) / 2];
 #pragma unroll
@@ -148,8 +153,13 @@ inline void expert_tile(
 }
 
 template <int K, int SliceK, bool PairColumns, typename Operand>
-inline void expert_fp16_dot(Matrix weight, int first, int column, Operand input,
-                            DpasAccumulator<1>& lo, DpasAccumulator<1>& hi) {
+inline void expert_fp16_dot(
+    Matrix weight,
+    int first,
+    int column,
+    Operand input,
+    DpasAccumulator<1>& lo,
+    DpasAccumulator<1>& hi) {
   for (int k = first; k < first + SliceK; k += 32) {
     const auto a0 = input(k), a1 = input(k + 16);
     if constexpr (PairColumns) {
@@ -181,7 +191,8 @@ inline void gate_up_tile(
     Assignment assignment,
     int count,
     int column,
-    const uint32_t* packed = nullptr, float restore_input = 1.f) {
+    const uint32_t* packed = nullptr,
+    float restore_input = 1.f) {
   constexpr int Panels = GateUpColumns / GateUpPanel;
   constexpr int Slices = Subgroups / (2 * Panels);
   constexpr int SliceK = Hidden / Slices;
@@ -199,7 +210,8 @@ inline void gate_up_tile(
     const auto input = [&](int k) {
       return UInt4{packed[k / 2 + lane % 8], 0, 0, 0};
     };
-    expert_fp16_dot<Hidden, SliceK, true>(matrix, slice * SliceK, n, input, lower, upper);
+    expert_fp16_dot<Hidden, SliceK, true>(
+        matrix, slice * SliceK, n, input, lower, upper);
   } else {
     expert_tile<Repeat, Hidden, SliceK>(
         sg,
@@ -209,7 +221,8 @@ inline void gate_up_tile(
         count,
         [&](int r) { return p.work->mixed[assignment(r) / (Choices + 1)]; },
         lower,
-        upper, packed);
+        upper,
+        packed);
   }
 #pragma unroll
   for (int r = 0; r < Repeat; ++r) {
@@ -317,8 +330,11 @@ inline void down_tile(
   }
 }
 
-inline void pack_down_fp16(sycl::sub_group sg, const Bf16* input,
-                            uint32_t* packed, float* restore_scale) {
+inline void pack_down_fp16(
+    sycl::sub_group sg,
+    const Bf16* input,
+    uint32_t* packed,
+    float* restore_scale) {
   const int lane = sg.get_local_linear_id();
   float maximum = 0;
 #pragma unroll
@@ -335,15 +351,22 @@ inline void pack_down_fp16(sycl::sub_group sg, const Bf16* input,
   if (lane == 0) *restore_scale = 1.f / scale;
 }
 
-inline void down_tile_fp16(sycl::sub_group sg, Bf16* slm, Matrix matrix,
-                            int slot, int column, int local_column,
-                            const uint32_t* packed, float restore_input) {
+inline void down_tile_fp16(
+    sycl::sub_group sg,
+    Bf16* slm,
+    Matrix matrix,
+    int slot,
+    int column,
+    int local_column,
+    const uint32_t* packed,
+    float restore_input) {
   const int lane = sg.get_local_linear_id();
   const auto input = [&](int k) {
     return UInt4{packed[k / 2 + lane % 8], 0, 0, 0};
   };
   DpasAccumulator<1> lo{}, hi{};
-  expert_fp16_dot<ExpertWidth, ExpertWidth, true>(matrix, 0, column, input, lo, hi);
+  expert_fp16_dot<ExpertWidth, ExpertWidth, true>(
+      matrix, 0, column, input, lo, hi);
   auto* out = slm + slot * TailColumns + local_column + lane;
   const float scale = *matrix.scale;
   out[0] = Bf16(fp8_dot_result(lo[0] * restore_input, scale));
@@ -391,8 +414,12 @@ inline void down_experts(Item item, Bf16* slm, const Step& p) {
 }
 
 template <bool Half = false>
-inline void gate_up_experts_m1(Item item, float* slm, const Step& p,
-                               const uint32_t* packed = nullptr, float restore_input = 1.f) {
+inline void gate_up_experts_m1(
+    Item item,
+    float* slm,
+    const Step& p,
+    const uint32_t* packed = nullptr,
+    float restore_input = 1.f) {
   static_assert(Choices * GateUpTiles == Groups);
   const int gid = item.get_group_linear_id();
   const int slot = gid / GateUpTiles;
@@ -401,8 +428,16 @@ inline void gate_up_experts_m1(Item item, float* slm, const Step& p,
   matrix.data = static_cast<const uint8_t*>(matrix.data) +
                 expert * 2 * ExpertWidth * Hidden;
   matrix.scale += expert;
-  gate_up_tile<1, Half>(item, slm, p, matrix, [slot](int) { return slot; }, 1,
-                        gid % GateUpTiles * GateUpColumns, packed, restore_input);
+  gate_up_tile<1, Half>(
+      item,
+      slm,
+      p,
+      matrix,
+      [slot](int) { return slot; },
+      1,
+      gid % GateUpTiles * GateUpColumns,
+      packed,
+      restore_input);
 }
 
 inline void down_experts_m1(Item item, Bf16* slm, const Step& p) {
@@ -416,12 +451,16 @@ inline void down_experts_m1(Item item, Bf16* slm, const Step& p) {
   constexpr int OutputBytes = Slots * TailColumns * sizeof(Bf16);
   constexpr int PackedWords = Slots * ExpertWidth / 2;
   static_assert(OutputBytes % alignof(uint32_t) == 0);
-  static_assert(OutputBytes + (PackedWords + Slots) * 4 <= SlmFloats * sizeof(float));
+  static_assert(
+      OutputBytes + (PackedWords + Slots) * 4 <= SlmFloats * sizeof(float));
   auto* packed = reinterpret_cast<uint32_t*>(slm + Slots * TailColumns);
   auto* scale = reinterpret_cast<float*>(packed + PackedWords);
   if (task < Slots)
-    pack_down_fp16(sg, p.work->intermediate[task],
-                   packed + task * (ExpertWidth / 2), scale + task);
+    pack_down_fp16(
+        sg,
+        p.work->intermediate[task],
+        packed + task * (ExpertWidth / 2),
+        scale + task);
   item.barrier(sycl::access::fence_space::local_space);
   if (slot <= Choices) {
     Matrix matrix = p.weights.shared_down;
@@ -434,21 +473,29 @@ inline void down_experts_m1(Item item, Bf16* slm, const Step& p) {
     }
     const int local = task % Tiles * Width;
     const int column = item.get_group_linear_id() * TailColumns + local;
-    down_tile_fp16(sg, slm, matrix, slot, column, local,
-                   packed + slot * (ExpertWidth / 2), scale[slot]);
+    down_tile_fp16(
+        sg,
+        slm,
+        matrix,
+        slot,
+        column,
+        local,
+        packed + slot * (ExpertWidth / 2),
+        scale[slot]);
   }
   item.barrier(sycl::access::fence_space::local_space);
 }
 
-inline void finish_route_m1(Item item, float* slm, const Step& p,
-                            uint32_t epoch) {
+inline void
+finish_route_m1(Item item, float* slm, const Step& p, uint32_t epoch) {
   auto& w = *p.work;
   const int lid = item.get_local_linear_id();
   auto* logits = reinterpret_cast<Bf16*>(slm);
   if (lid < Experts) {
     float logit = 0.f;
 #pragma unroll 8
-    for (int g = 0; g < Groups; ++g) logit += w.router_partial[g][lid];
+    for (int g = 0; g < Groups; ++g)
+      logit += w.router_partial[g][lid];
     logits[lid] = Bf16(logit);
   }
   item.barrier(sycl::access::fence_space::local_space);
@@ -469,8 +516,13 @@ inline void finish_route_m1(Item item, float* slm, const Step& p,
 }
 
 template <int Columns>
-inline void shared_gate_up_m1(Item item, float* slm, const Step& p, int first,
-                              const uint32_t* packed, float restore_input) {
+inline void shared_gate_up_m1(
+    Item item,
+    float* slm,
+    const Step& p,
+    int first,
+    const uint32_t* packed,
+    float restore_input) {
   constexpr int RoutedPanels = GateUpColumns / GateUpPanel;
   constexpr int Slices = Subgroups / (2 * RoutedPanels);
   constexpr int SliceK = Hidden / Slices;
@@ -487,9 +539,11 @@ inline void shared_gate_up_m1(Item item, float* slm, const Step& p, int first,
     const auto input = [&](int k) {
       return UInt4{packed[k / 2 + lane % 8], 0, 0, 0};
     };
-    expert_fp16_dot<Hidden, SliceK, Columns != Subgroup>(weight, start, column, input, lo, hi);
+    expert_fp16_dot<Hidden, SliceK, Columns != Subgroup>(
+        weight, start, column, input, lo, hi);
     slm[sub * Columns + lane] = lo[0];
-    if constexpr (Columns > Subgroup) slm[sub * Columns + Subgroup + lane] = hi[0];
+    if constexpr (Columns > Subgroup)
+      slm[sub * Columns + Subgroup + lane] = hi[0];
   }
   item.barrier(sycl::access::fence_space::local_space);
   const int lid = item.get_local_linear_id();
@@ -501,8 +555,10 @@ inline void shared_gate_up_m1(Item item, float* slm, const Step& p, int first,
       up += slm[(Slices + slice) * Columns + lid];
     }
     const float scale = *weight.scale;
-    const float rounded_gate = float(Bf16(fp8_dot_result(gate * restore_input, scale)));
-    const float rounded_up = float(Bf16(fp8_dot_result(up * restore_input, scale)));
+    const float rounded_gate =
+        float(Bf16(fp8_dot_result(gate * restore_input, scale)));
+    const float rounded_up =
+        float(Bf16(fp8_dot_result(up * restore_input, scale)));
     w.intermediate[Choices][first + lid] =
         Bf16(rounded_gate * sigmoid(rounded_gate) * rounded_up);
   }
@@ -516,7 +572,8 @@ inline bool wait_moe_route_m1(const Step& p, Item item, uint32_t epoch) {
     uint32_t polls = 0;
     while (true) {
       if (poll_uncached(&p.control->moe_route_epoch) == epoch) {
-        sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+        sycl::atomic_fence(
+            sycl::memory_order::acquire, sycl::memory_scope::device);
         ready = true;
         break;
       }
@@ -542,11 +599,16 @@ inline bool moe_m1(Grid& grid, float* slm, const uint32_t* tags) {
   if (gid == 0) finish_route_m1(item, slm, p, epoch);
   auto* packed = reinterpret_cast<uint32_t*>(slm + SlmReductionFloats);
   const auto* input = reinterpret_cast<const uint32_t*>(p.work->mixed[0]);
-  const float restore_input = pack_fp16_row_m1(
-      item, reinterpret_cast<const Bf16*>(input), packed);
+  const float restore_input =
+      pack_fp16_row_m1(item, reinterpret_cast<const Bf16*>(input), packed);
   if (gid >= FirstSharedUpGroup)
-    shared_gate_up_m1<Columns>(item, slm, p, (gid - FirstSharedUpGroup) * Columns,
-                                packed, restore_input);
+    shared_gate_up_m1<Columns>(
+        item,
+        slm,
+        p,
+        (gid - FirstSharedUpGroup) * Columns,
+        packed,
+        restore_input);
   if (!wait_moe_route_m1(p, item, epoch)) return false;
   gate_up_experts_m1<true>(item, slm, p, packed, restore_input);
   return grid.sync();
@@ -630,7 +692,9 @@ class DecodeLongQsa;
 template <bool QsaLayer, bool SingleRow, bool LongContext = false>
 void submit(sycl::queue& queue, Step step) {
   using Kernel = std::conditional_t<
-      LongContext, DecodeLongQsa<SingleRow>, Decode<QsaLayer, SingleRow>>;
+      LongContext,
+      DecodeLongQsa<SingleRow>,
+      Decode<QsaLayer, SingleRow>>;
   queue.submit([&](sycl::handler& h) {
     sycl::local_accessor<float> local(SlmFloats, h);
     sycl::local_accessor<uint32_t> mailbox_tags(Rows, h);
@@ -653,7 +717,8 @@ void submit(sycl::queue& queue, Step step) {
           // Every group snapshots the current row tags before the first grid
           // hand-off. The final collective can then retire without a grid join.
           if (lid < p.rows) {
-            tags[lid] = (load_uncached(p.control->launches + lid) + 1) & 0xffffu;
+            tags[lid] =
+                (load_uncached(p.control->launches + lid) + 1) & 0xffffu;
             // Only M1 updates the route epoch. All groups read the previous
             // value before the first HC hand-off, including after a wrap.
             if constexpr (SingleRow)
@@ -662,7 +727,8 @@ void submit(sycl::queue& queue, Step step) {
           HcM1NormInputs local_hc;
           if constexpr (SingleRow) preload_hc_m1(item, p, local_hc);
           UInt8 front_prefix[OutPrefetch];
-          if (!hc<SingleRow>(grid,
+          if (!hc<SingleRow>(
+                  grid,
                   slm,
                   0,
                   p.input,
@@ -674,11 +740,14 @@ void submit(sycl::queue& queue, Step step) {
                     if constexpr (SingleRow && !QsaLayer)
                       preload_dense_m1<GdnProjection, 2>(
                           item, p.weights.projection, front_prefix);
-                  }, tags, &local_hc))
+                  },
+                  tags,
+                  &local_hc))
             return;
           UInt8 out_prefix[OutPrefetch];
           if constexpr (QsaLayer) {
-            if (!qsa<SingleRow, LongContext>(grid, slm, front_prefix, out_prefix))
+            if (!qsa<SingleRow, LongContext>(
+                    grid, slm, front_prefix, out_prefix))
               return;
           } else {
             if (!gdn<SingleRow>(grid, slm, front_prefix, out_prefix)) return;
@@ -687,8 +756,9 @@ void submit(sycl::queue& queue, Step step) {
             if constexpr (QsaLayer) {
               project_out_m1(item, slm, p, out_prefix);
             } else {
-              project_out_m1(item, slm, p, out_prefix,
-                  [&](uint32_t* packed) { pack_gdn_out_m1(item, p, packed); });
+              project_out_m1(item, slm, p, out_prefix, [&](uint32_t* packed) {
+                pack_gdn_out_m1(item, p, packed);
+              });
             }
           } else {
             dense<Hidden, Hidden, 8, true>(
@@ -709,7 +779,8 @@ void submit(sycl::queue& queue, Step step) {
               &w.mixer[0][0],
               0);
           if (!grid.sync()) return;
-          if (!hc<SingleRow>(grid,
+          if (!hc<SingleRow>(
+                  grid,
                   slm,
                   1,
                   &w.combined[0][0],
@@ -717,7 +788,9 @@ void submit(sycl::queue& queue, Step step) {
                   &w.lowrank[0][Rank],
                   MergeWidth,
                   p.hidden,
-                  [] {}, tags, &local_hc))
+                  [] {},
+                  tags,
+                  &local_hc))
             return;
           if (!moe<SingleRow>(grid, slm, tags)) return;
           auto* expert_values = reinterpret_cast<Bf16*>(slm);

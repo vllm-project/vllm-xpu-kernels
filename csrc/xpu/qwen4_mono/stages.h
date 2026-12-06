@@ -96,14 +96,17 @@ struct Grid {
     }
     bool healthy = false;
     if (group.leader()) {
-      sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+      sycl::atomic_fence(
+          sycl::memory_order::acquire, sycl::memory_scope::device);
       healthy = !failed(step);
     }
     item.barrier(sycl::access::fence_space::global_and_local);
     return sycl::group_broadcast(group, healthy);
   }
 
-  bool sync() { return sync([] {}); }
+  bool sync() {
+    return sync([] {});
+  }
 
   void finish() {
     if (item.get_group_linear_id() == 0) {
@@ -114,7 +117,6 @@ struct Grid {
   }
 };
 
-
 inline void publish_hc_m1(Item item, uint32_t& arrivals) {
   sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
   item.barrier(sycl::access::fence_space::local_space);
@@ -122,8 +124,13 @@ inline void publish_hc_m1(Item item, uint32_t& arrivals) {
     Arrival(arrivals).fetch_add(1, sycl::memory_order::acq_rel);
 }
 
-inline bool await_hc_m1(Item item, const Step& p, uint32_t& arrivals,
-                        const uint32_t* tags, uint32_t producers, int code) {
+inline bool await_hc_m1(
+    Item item,
+    const Step& p,
+    uint32_t& arrivals,
+    const uint32_t* tags,
+    uint32_t producers,
+    int code) {
   const auto group = item.get_group();
   bool ready = false;
   if (group.leader()) {
@@ -132,7 +139,8 @@ inline bool await_hc_m1(Item item, const Step& p, uint32_t& arrivals,
     uint32_t polls = 0;
     while (true) {
       if (int32_t(poll_uncached(&arrivals) - target) >= 0) {
-        sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+        sycl::atomic_fence(
+            sycl::memory_order::acquire, sycl::memory_scope::device);
         ready = true;
         break;
       }
@@ -290,7 +298,9 @@ inline void mma_fp16(DpasAccumulator<1>& product, UInt4 a, UInt8 b) {
       ".decl B v_type=G type=UD num_elts=128 alias=<%2,0>\n"
       ".decl A v_type=G type=UD num_elts=64 alias=<%1,0>\n"
       "dpas.hf.hf.8.1 (M1, 16) DST.0 DST.0 B.0 A(0,0)\n"
-      "}\n" : "+rw"(product) : "rw"(a), "rw"(b));
+      "}\n"
+      : "+rw"(product)
+      : "rw"(a), "rw"(b));
 #else
   (void)product;
   (void)a;
@@ -316,7 +326,8 @@ inline UInt8 expand_fp8_permuted_half(Tile words) {
 
 inline float fp16_input_scale(float largest, int target_exponent = 13) {
   if (!(largest > 0.f && sycl::isfinite(largest))) return 1.f;
-  const int shift = sycl::clamp(target_exponent - sycl::ilogb(largest), -110, 110);
+  const int shift =
+      sycl::clamp(target_exponent - sycl::ilogb(largest), -110, 110);
   return sycl::ldexp(1.f, shift);
 }
 
@@ -331,10 +342,12 @@ inline float pack_fp16_row_m1(Item item, const Bf16* input, uint32_t* packed) {
   const auto* values = input + 4 * thread;
   const float a = float(values[0]), b = float(values[1]);
   const float c = float(values[2]), d = float(values[3]);
-  const float largest = sycl::fmax(sycl::fmax(sycl::fabs(a), sycl::fabs(b)),
-                                    sycl::fmax(sycl::fabs(c), sycl::fabs(d)));
+  const float largest = sycl::fmax(
+      sycl::fmax(sycl::fabs(a), sycl::fabs(b)),
+      sycl::fmax(sycl::fabs(c), sycl::fabs(d)));
   const float scale = fp16_input_scale(
-      sycl::reduce_over_group(item.get_group(), largest, sycl::maximum<float>()));
+      sycl::reduce_over_group(
+          item.get_group(), largest, sycl::maximum<float>()));
   packed[2 * thread] = scaled_half_pair(a, c, scale);
   packed[2 * thread + 1] = scaled_half_pair(b, d, scale);
   item.barrier(sycl::access::fence_space::local_space);
@@ -342,9 +355,9 @@ inline float pack_fp16_row_m1(Item item, const Bf16* input, uint32_t* packed) {
 }
 
 #ifdef __SYCL_DEVICE_ONLY__
-extern "C" SYCL_EXTERNAL
-    UInt8 __builtin_IB_subgroup_block_read_flat_transform_u8_k32(
-        intptr_t base, int width_m1, int height_m1, int pitch_m1, Int2 xy);
+extern "C" SYCL_EXTERNAL UInt8
+__builtin_IB_subgroup_block_read_flat_transform_u8_k32(
+    intptr_t base, int width_m1, int height_m1, int pitch_m1, Int2 xy);
 extern "C" SYCL_EXTERNAL UInt16
 __builtin_IB_subgroup_block_read_flat_transform_u8_k32v2(
     intptr_t base, int width_m1, int height_m1, int pitch_m1, Int2 xy);
@@ -521,8 +534,12 @@ inline void project_rows(
           for (int t = 0; t < Prefetch; ++t) {
             const int k = first + Depth * t;
             if constexpr (HalfInput) {
-              mma_fp16(acc, input_tile(k), expand_fp8_permuted_half<0>(tiles[t]));
-              mma_fp16(acc, input_tile(k + 16), expand_fp8_permuted_half<4>(tiles[t]));
+              mma_fp16(
+                  acc, input_tile(k), expand_fp8_permuted_half<0>(tiles[t]));
+              mma_fp16(
+                  acc,
+                  input_tile(k + 16),
+                  expand_fp8_permuted_half<4>(tiles[t]));
             } else if constexpr (Fp8) {
               mma<Repeat>(acc, input_tile(k), expand_fp8<0>(tiles[t]));
               mma<Repeat>(acc, input_tile(k + 16), expand_fp8<4>(tiles[t]));
@@ -621,7 +638,8 @@ inline void route_partial_m1(Item item, const Step& p, const Bf16* mixed) {
   UInt8 blocks[Slice / 16];
 #pragma unroll
   for (int i = 0; i < Slice / 16; ++i)
-    blocks[i] = kn_tile<false>(p.weights.router, Hidden, expert, group * Slice + 16 * i);
+    blocks[i] = kn_tile<false>(
+        p.weights.router, Hidden, expert, group * Slice + 16 * i);
   DpasAccumulator<1> accum{};
 #pragma unroll
   for (int i = 0; i < Slice / 16; ++i) {
@@ -658,25 +676,42 @@ inline void preload_dense_m1(Item item, Matrix weight, UInt8* prefix) {
 }
 
 template <int N>
-inline void project_front_m1(Item item, float* slm, const Step& p, const UInt8*) {
+inline void
+project_front_m1(Item item, float* slm, const Step& p, const UInt8*) {
   auto& w = *p.work;
   constexpr int Split = 2;
   constexpr int Columns = dense_columns<N>();
   const int col = item.get_group_linear_id() * Columns;
   project_rows<1, Hidden, Split, true, false, true>(
-      item, slm, p.weights.projection, col, sycl::min(Columns, N - col), 1,
+      item,
+      slm,
+      p.weights.projection,
+      col,
+      sycl::min(Columns, N - col),
+      1,
       [&](int row) { return w.mixed[row]; },
       [&](int row, int n, float x) { w.projection[row][n] = Bf16(x); });
 }
 
 template <typename PackInput = std::nullptr_t>
-inline void project_out_m1(Item item, float* slm, const Step& p, const UInt8* prefix,
-                           PackInput pack_input = nullptr) {
+inline void project_out_m1(
+    Item item,
+    float* slm,
+    const Step& p,
+    const UInt8* prefix,
+    PackInput pack_input = nullptr) {
   auto& w = *p.work;
   project_rows<1, Hidden, OutSplit, true, true>(
-      item, slm, p.weights.out, item.get_group_linear_id() * OutColumns,
-      OutColumns, 1, [&](int row) { return w.mixer[row]; },
-      [&](int row, int col, float x) { w.reduced[row][col] = Bf16(x); }, prefix, pack_input);
+      item,
+      slm,
+      p.weights.out,
+      item.get_group_linear_id() * OutColumns,
+      OutColumns,
+      1,
+      [&](int row) { return w.mixer[row]; },
+      [&](int row, int col, float x) { w.reduced[row][col] = Bf16(x); },
+      prefix,
+      pack_input);
 }
 
 struct HcM1NormInputs {
@@ -701,9 +736,10 @@ inline void preload_hc_m1(Item item, const Step& p, HcM1NormInputs& input) {
     input.weight[0][i] = preload_bf16(p.weights.hc[0].norm + col);
     input.weight[1][i] = preload_bf16(p.weights.hc[1].norm + col);
   }
-  input.injection_factor[0] = p.injection
-      ? 2.f * sigmoid(float(preload_bf16(p.injection + branch)) / Branches)
-      : 1.f;
+  input.injection_factor[0] =
+      p.injection
+          ? 2.f * sigmoid(float(preload_bf16(p.injection + branch)) / Branches)
+          : 1.f;
 }
 
 // The delayed combine, BF16 rounding boundaries and two HC projections follow
@@ -742,10 +778,12 @@ hc(Grid& grid,
     for (int i = 0; i < Hidden / Threads; ++i) {
       const int j = lid + i * Threads;
       const int index = row * Streams + branch * Hidden + j;
-      const Bf16 source = SingleRow && stage == 1
-                              ? local_inputs->combined[i] : input[index];
-      x[i] = feedback ? Bf16(float(source) +
-                            float(feedback[row * Hidden + j]) * factor) : source;
+      const Bf16 source =
+          SingleRow && stage == 1 ? local_inputs->combined[i] : input[index];
+      x[i] =
+          feedback
+              ? Bf16(float(source) + float(feedback[row * Hidden + j]) * factor)
+              : source;
       combined[index] = x[i];
       if constexpr (SingleRow)
         if (stage == 0) local_inputs->combined[i] = x[i];
@@ -759,9 +797,10 @@ hc(Grid& grid,
 #pragma unroll
     for (int i = 0; i < Hidden / Threads; ++i) {
       const int j = lid + i * Threads + branch * Hidden;
-      w.normalized[row][j] =
-          Bf16(float(x[i]) * inv *
-               (1.f + float(SingleRow ? local_inputs->weight[stage][i] : hc.norm[j])));
+      w.normalized[row][j] = Bf16(
+          float(x[i]) * inv *
+          (1.f +
+           float(SingleRow ? local_inputs->weight[stage][i] : hc.norm[j])));
     }
   }
   constexpr int DownSplit = 32, UpSplit = 2;
@@ -784,17 +823,32 @@ hc(Grid& grid,
       const int depth = sub * (Streams / DownSplit);
 #pragma unroll
       for (int i = 0; i < 4; ++i)
-        prefix[i] = kn_tile<false>(hc.down, Streams, down_first, depth + 16 * i);
+        prefix[i] =
+            kn_tile<false>(hc.down, Streams, down_first, depth + 16 * i);
       if (!await_hc_m1(item, p, norm_arrived, tags, Branches, 130 + 2 * stage))
         return false;
       project_rows<1, Streams, DownSplit, false, true>(
-          item, slm, hc.down, down_first, down_cols, p.rows,
-          down_input, down_output, prefix);
+          item,
+          slm,
+          hc.down,
+          down_first,
+          down_cols,
+          p.rows,
+          down_input,
+          down_output,
+          prefix);
     }
   } else {
     if (!grid.sync()) return false;
     projection<Streams, DownSplit, false>(
-        item, slm, hc.down, down_first, down_cols, p.rows, down_input, down_output);
+        item,
+        slm,
+        hc.down,
+        down_first,
+        down_cols,
+        p.rows,
+        down_input,
+        down_output);
   }
 
   // The up weights put the four branches for these hidden columns in one
@@ -819,10 +873,18 @@ hc(Grid& grid,
       return false;
     if (stage == 0 && gid < Branches)
       local_inputs->injection_factor[1] =
-          2.f * sigmoid(float(preload_bf16(&w.lowrank[0][Rank + gid])) / Branches);
+          2.f *
+          sigmoid(float(preload_bf16(&w.lowrank[0][Rank + gid])) / Branches);
     project_rows<1, Rank, UpSplit, false, true>(
-        item, slm, hc.up, up_first, HcColumns, p.rows,
-        up_input, up_output, prefix);
+        item,
+        slm,
+        hc.up,
+        up_first,
+        HcColumns,
+        p.rows,
+        up_input,
+        up_output,
+        prefix);
   } else {
     if (!grid.sync()) return false;
     projection<Rank, UpSplit, false>(

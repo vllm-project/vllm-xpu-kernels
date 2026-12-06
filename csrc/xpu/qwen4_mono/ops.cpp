@@ -25,29 +25,37 @@ using at::Tensor;
 void require_finite_fp8(const Tensor& weight) {
   using Packed = uint32_t __attribute__((may_alias));
   const auto* raw = weight.const_data_ptr();
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(raw) % sizeof(Packed) == 0 &&
-                  weight.numel() % sizeof(Packed) == 0,
-              "Qwen4 mono FP8 validation requires packed weights");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(raw) % sizeof(Packed) == 0 &&
+          weight.numel() % sizeof(Packed) == 0,
+      "Qwen4 mono FP8 validation requires packed weights");
   const auto* words = static_cast<const Packed*>(raw);
   const size_t count = weight.numel() / sizeof(Packed);
   auto invalid = at::zeros({1}, weight.options().dtype(at::kInt));
   auto* flag = invalid.data_ptr<int32_t>();
   auto& queue = c10::xpu::getCurrentXPUStream(weight.get_device()).queue();
   constexpr int ScanThreads = 256, ScanGroups = 128;
-  queue.parallel_for(
-      sycl::nd_range<1>(ScanGroups * ScanThreads, ScanThreads),
-      [=](sycl::nd_item<1> item) {
-        uint32_t bad = 0;
-        for (size_t i = item.get_global_linear_id(); i < count;
-             i += ScanGroups * ScanThreads)
-          bad |= (words[i] & 0x7f7f7f7fu) + 0x01010101u;
-        if ((bad & 0x80808080u) != 0) {
-          sycl::atomic_ref<int32_t, sycl::memory_order::relaxed,
-                           sycl::memory_scope::device,
-                           sycl::access::address_space::global_space>(*flag).store(1);
-        }
-      }).wait_and_throw();
-  TORCH_CHECK(invalid.item<int32_t>() == 0, "Qwen4 mono FP8 weight contains 0x7F or 0xFF");
+  queue
+      .parallel_for(
+          sycl::nd_range<1>(ScanGroups * ScanThreads, ScanThreads),
+          [=](sycl::nd_item<1> item) {
+            uint32_t bad = 0;
+            for (size_t i = item.get_global_linear_id(); i < count;
+                 i += ScanGroups * ScanThreads)
+              bad |= (words[i] & 0x7f7f7f7fu) + 0x01010101u;
+            if ((bad & 0x80808080u) != 0) {
+              sycl::atomic_ref<
+                  int32_t,
+                  sycl::memory_order::relaxed,
+                  sycl::memory_scope::device,
+                  sycl::access::address_space::global_space>(*flag)
+                  .store(1);
+            }
+          })
+      .wait_and_throw();
+  TORCH_CHECK(
+      invalid.item<int32_t>() == 0,
+      "Qwen4 mono FP8 weight contains 0x7F or 0xFF");
 }
 
 void ze_check(ze_result_t value, const char* operation) {
@@ -253,7 +261,8 @@ int64_t workspace_bytes_for_context(int64_t context) {
       MaxContext,
       " tokens");
   if (context <= ShortContext) return WorkspaceBytes;
-  return WorkspaceBytes + (context + Compress - 1) / Compress * ScoreColumnBytes;
+  return WorkspaceBytes +
+         (context + Compress - 1) / Compress * ScoreColumnBytes;
 }
 
 class Layer : public torch::CustomClassHolder {
