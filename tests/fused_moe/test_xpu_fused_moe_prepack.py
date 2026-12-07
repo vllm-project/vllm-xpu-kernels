@@ -260,3 +260,26 @@ def test_prepack_ref_path_is_noop(monkeypatch):
     assert torch.equal(w13, w13_orig)
     assert torch.equal(w2, w2_orig)
     assert moe.inter_size == inter_size
+
+
+@pytest.mark.parametrize("is_xe2,is_xe3,is_xe3p", [
+    (True, False, False),
+    (False, True, False),
+    (False, False, True),
+    (False, False, False),
+])
+def test_uses_xe2_grouped_gemm_mirrors_cpp_dispatch(monkeypatch, is_xe2,
+                                                     is_xe3, is_xe3p):
+    # grouped_gemm_interface.cpp runs xe_3 only on Xe3P and xe_2 otherwise,
+    # including on a device that matches none of the arch checks.
+    monkeypatch.delenv("FORCE_XE3P_KERNEL", raising=False)
+    for name, value in (("is_xe2_arch", is_xe2), ("is_xe3_arch", is_xe3),
+                        ("is_xe3p_arch", is_xe3p)):
+        monkeypatch.setattr(torch.ops._xpu_C,
+                            name,
+                            lambda device_index=-1, _v=value: _v,
+                            raising=False)
+    weight = torch.empty(1, 1, 1)
+    assert fmi._uses_xe2_grouped_gemm(weight) is (not is_xe3p)
+    monkeypatch.setenv("FORCE_XE3P_KERNEL", "1")
+    assert fmi._uses_xe2_grouped_gemm(weight) is False

@@ -89,15 +89,16 @@ def _is_packed_4bit(weight):
 def _uses_xe2_grouped_gemm(weight):
     """Mirrors the routing in csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp.
 
-    BMG / PVC / LNL and the XE3 client parts run the xe_2 kernel; only CRI and
-    NVL-P run the xe_3 one. FORCE_XE3P_KERNEL also selects xe_3 layouts and
-    preserves block-scaled activations for the forced Xe3 path.
+    The C++ side runs the xe_3 kernel only when is_xe3p_arch() (CRI, NVL-P)
+    and the xe_2 kernel on every other device, including ones that are none of
+    xe2 / xe3 / xe3p (e.g. a CRI part on a toolchain without intel_gpu_cri), so
+    the layout decision uses the same predicate. FORCE_XE3P_KERNEL also selects
+    xe_3 layouts and preserves block-scaled activations for the forced Xe3 path.
     """
     if _is_env_enabled("FORCE_XE3P_KERNEL"):
         return False
     device_index = -1 if weight.device.index is None else weight.device.index
-    return bool(torch.ops._xpu_C.is_xe2_arch(device_index)
-                or torch.ops._xpu_C.is_xe3_arch(device_index))
+    return not bool(torch.ops._xpu_C.is_xe3p_arch(device_index))
 
 
 def _to_n_major(scales):
