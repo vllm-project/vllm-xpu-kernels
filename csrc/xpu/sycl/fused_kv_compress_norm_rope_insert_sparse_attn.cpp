@@ -63,9 +63,11 @@ struct C128LaunchShape {
   bool fuse_store;
 };
 
+constexpr int64_t kC128SmallTokens = 8192;
+
 inline C128LaunchShape c128_launch_shape(int64_t num_tokens) {
   constexpr int64_t kFusedTokens = 1024;
-  constexpr int64_t kSmallTokens = 8192;
+  constexpr int64_t kSmallTokens = kC128SmallTokens;
   constexpr int64_t kSmallSlots = 32;
   constexpr int64_t kTokensPerSlot = 16;
   constexpr int64_t kLargeSlots = 16384;
@@ -1147,8 +1149,15 @@ void fused_kv_compress_norm_rope_insert_sparse_attn(
         q, sycl::nd_range<1>(shape.slots * WG, WG), store);
   };
 
+  // The bandwidth-bound cr=128 launch shapes (above kC128SmallTokens) are tuned
+  // for CRI; on smaller devices such as BMG they reach less than half the
+  // bandwidth of the per-token kernel, so those devices keep it there.
+  const bool c128_slots =
+      compress_ratio == 128 && (num_tokens <= vllm::kC128SmallTokens ||
+                                vllm::xpu::is_cri(state_cache.get_device()));
+
   const auto dispatch = [&](const auto* rw) {
-    if (compress_ratio == 128) {
+    if (c128_slots) {
       launch_c128(rw);
       return;
     }

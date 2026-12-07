@@ -256,12 +256,13 @@ def check_against_reference(inp: Inputs, ref: Inputs) -> None:
         ), f"Scale mismatch at slot {kv_slot}"
 
         # Rope tail: the SYCL online softmax accumulates in a different order
-        # than the reference, so compare bf16 values instead of raw bytes
+        # than the reference, so compare bf16 values instead of raw bytes,
+        # allowing one bf16 ulp for values above 1
         rope = slice(token_off + NOPE_HEAD_DIM, token_off + TOKEN_STRIDE)
         torch.testing.assert_close(
             out_raw[rope].view(torch.bfloat16).float(),
             ref_raw[rope].view(torch.bfloat16).float(),
-            rtol=0, atol=1e-2,
+            rtol=2**-7, atol=1e-2,
         )
 
     assert torch.equal(out_raw[untouched], ref_raw[untouched]), (
