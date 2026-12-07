@@ -6,6 +6,7 @@
 #include "qsa.h"
 
 #include <level_zero/ze_api.h>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 namespace vllm::xpu::qwen4_mono {
