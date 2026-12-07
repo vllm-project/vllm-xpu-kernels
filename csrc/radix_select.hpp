@@ -54,6 +54,9 @@ uint32_t select(
   const int per = kBins / lr;
   for (int i = lid; i < kBins; i += lr)
     hist[i] = 0;
+  // Group reductions do not fence local memory; order the clear before the
+  // first histogram pass.
+  sycl::group_barrier(group);
   uint32_t lo = 0xFFFFFFFFu, hi = 0u;
   for_keys([&](uint32_t key) {
     lo = sycl::min(lo, key);

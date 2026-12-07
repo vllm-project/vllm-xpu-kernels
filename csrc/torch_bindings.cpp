@@ -353,7 +353,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def(
       "topk_transform_paged(Tensor scores, Tensor seq_lens, "
       "Tensor? page_table, Tensor! out_indices, int page_size, "
-      "Tensor? out_raw_indices) -> ()");
+      "Tensor!? out_raw_indices) -> ()");
   ops.impl("topk_transform_paged", torch::kXPU, &topk_transform_paged);
 
   ops.def(
