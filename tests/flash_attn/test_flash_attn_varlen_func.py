@@ -26,6 +26,33 @@ FP8KV = [torch.float8_e4m3fn, None]
 # where each layer view has a larger physical page stride.
 NUM_LAYERS = [2, 16]
 
+# Local-mask kernels serving bidir_range; causal runs as an unbounded window.
+# head_size=192 covers subgroup tiles with fewer query rows than lanes.
+BIDIR_KERNELS = [
+    pytest.param(64, (-1, -1), False, id="h64-causal"),
+    pytest.param(128, (-1, -1), False, id="h128-causal"),
+    pytest.param(128, (127, 0), False, id="h128-window"),
+    pytest.param(128, (127, 0), True, id="h128-window-clamp"),
+    pytest.param(192, (-1, -1), False, id="h192-causal"),
+    pytest.param(256, (-1, -1), False, id="h256-causal"),
+    pytest.param(256, (127, 0), False, id="h256-window"),
+    pytest.param(256, (127, 0), True, id="h256-window-clamp"),
+]
+
+# Per sequence: (query_len, kv_len, inclusive [start, end] key ranges).
+BIDIR_CASES = [
+    pytest.param([(700, 700, [(100, 355)])], id="one-image"),
+    # The last range runs past kv_len, like an image split across chunks.
+    pytest.param([(300, 1000, [(10, 200), (750, 900), (950, 1100)])],
+                 id="context"),
+    pytest.param([(600, 600, [(0, 255), (300, 330), (331, 400)]),
+                  (513, 513, []), (1, 900, [(5, 300)]), (1, 600, [(100, 599)]),
+                  (450, 450, [(200, 449)])],
+                 id="mixed"),
+    pytest.param([(4, 40, [(37, 39)]), (4, 50, []), (4, 60, [(54, 57)])],
+                 id="uniform-qlen"),
+]
+
 
 def ref_paged_attn(query: torch.Tensor,
                    key_cache: torch.Tensor,
@@ -193,7 +220,15 @@ MINI_PYTEST_PARAMS = {
         "num_blocks": [64],
         "window_size": [(-1, -1), (127, -1)],
         "num_layers": [2],
-    }
+    },
+    "test_varlen_paged_bidir": {
+        "head_size,window_size,clamp":
+        [BIDIR_KERNELS[1], BIDIR_KERNELS[3], BIDIR_KERNELS[4]],
+        "block_size": [64],
+    },
+    "test_varlen_bidir_fallback": {
+        "window_size,clamp": [((127, 0), True)],
+    },
 }
 
 
@@ -3098,3 +3133,168 @@ def test_dynamic_causal_xpu_graph_replay():
                                           kv_lens, None, [0, 1, 0],
                                           (-1, -1), torch.bfloat16)
     torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
+
+
+def _is_xe2() -> bool:
+    if not torch.xpu.is_available():
+        return False
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    return bool(torch.ops._xpu_C.is_xe2_arch(0))
+
+
+def _bidir_inputs(seqs, head_size, block_size):
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(0)
+
+    num_query_heads, num_kv_heads, num_blocks = 8, 2, 1024
+    dtype = torch.bfloat16
+    query_lens = [q_len for q_len, _, _ in seqs]
+    kv_lens = [kv_len for _, kv_len, _ in seqs]
+    query = torch.randn(sum(query_lens),
+                        num_query_heads,
+                        head_size,
+                        dtype=dtype)
+    key_cache = torch.randn(num_blocks,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.tensor([0] + query_lens,
+                                 dtype=torch.int32).cumsum(dim=0,
+                                                           dtype=torch.int32)
+    max_num_blocks_per_seq = (max(kv_lens) + block_size - 1) // block_size
+    block_tables = torch.randint(0,
+                                 num_blocks,
+                                 (len(seqs), max_num_blocks_per_seq),
+                                 dtype=torch.int32)
+    range_rows = []
+    for q_len, kv_len, ranges in seqs:
+        for pos in range(kv_len - q_len, kv_len):
+            range_rows.append(
+                next(((s, e) for s, e in ranges if s <= pos <= e), (-1, -1)))
+    bidir_range = torch.tensor(range_rows, dtype=torch.int32)
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+    return (query, key_cache, value_cache, cu_query_lens, seqused_k,
+            block_tables, bidir_range)
+
+
+def _ref_bidir_attn(query, key_cache, value_cache, seqs, block_tables, scale,
+                    window_left, clamp):
+    """fp32 reference: the causal (and window) mask widened by the ranges."""
+    _, block_size, num_kv_heads, head_size = key_cache.shape
+    outputs = []
+    start = 0
+    for i, (q_len, kv_len, ranges) in enumerate(seqs):
+        num_kv_blocks = (kv_len + block_size - 1) // block_size
+        blocks = block_tables[i, :num_kv_blocks].long()
+        k = key_cache[blocks].reshape(-1, num_kv_heads, head_size)[:kv_len]
+        v = value_cache[blocks].reshape(-1, num_kv_heads, head_size)[:kv_len]
+        q = query[start:start + q_len].float()
+        group = q.shape[1] // num_kv_heads
+        k = k.float().repeat_interleave(group, dim=1)
+        v = v.float().repeat_interleave(group, dim=1)
+        q_pos = torch.arange(kv_len - q_len, kv_len)[:, None]
+        k_pos = torch.arange(kv_len)[None, :]
+        keep = k_pos <= q_pos
+        in_window = torch.ones_like(keep)
+        if window_left >= 0:
+            in_window = q_pos - k_pos <= window_left
+        same_range = torch.zeros_like(keep)
+        for r_start, r_end in ranges:
+            same_range |= ((q_pos >= r_start) & (q_pos <= r_end) &
+                           (k_pos >= r_start) & (k_pos <= r_end))
+        if clamp:
+            keep = (keep | same_range) & in_window
+        else:
+            keep = (keep & in_window) | same_range
+        attn = torch.einsum("qhd,khd->hqk", q, k) * scale
+        attn.masked_fill_(~keep, float("-inf"))
+        outputs.append(torch.einsum("hqk,khd->qhd", attn.softmax(-1), v))
+        start += q_len
+    return torch.cat(outputs)
+
+
+@pytest.mark.skipif(not _is_xe2(),
+                    reason="bidir_range needs the XE2 chunk prefill kernels")
+@pytest.mark.parametrize("seqs", BIDIR_CASES)
+@pytest.mark.parametrize("head_size,window_size,clamp", BIDIR_KERNELS)
+@pytest.mark.parametrize("block_size", [16, 64])
+@torch.inference_mode()
+def test_varlen_paged_bidir(seqs, head_size, window_size, clamp, block_size,
+                            monkeypatch):
+    """A query inside a range attends to the whole range, others stay causal."""
+    if block_size == 16 and head_size > 128:
+        pytest.skip("default paged-decode config has no page-16 tuple "
+                    "for head sizes above 128")
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    def _no_spec_decode(*args, **kwargs):
+        raise AssertionError("bidir_range must bypass the spec-decode path")
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("local-mask kernel was not compiled")
+
+    monkeypatch.setattr(fai, "_spec_decode_varlen_fwd", _no_spec_decode)
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    (query, key_cache, value_cache, cu_query_lens, seqused_k, block_tables,
+     bidir_range) = _bidir_inputs(seqs, head_size, block_size)
+    scale = head_size**-0.5
+
+    output = flash_attn_varlen_func(query,
+                                    key_cache,
+                                    value_cache,
+                                    max(q_len for q_len, _, _ in seqs),
+                                    cu_query_lens,
+                                    max(kv_len for _, kv_len, _ in seqs),
+                                    seqused_k=seqused_k,
+                                    softmax_scale=scale,
+                                    causal=True,
+                                    window_size=window_size,
+                                    block_table=block_tables,
+                                    bidir_range=bidir_range,
+                                    bidir_clamp=clamp)
+
+    ref_output = _ref_bidir_attn(query, key_cache, value_cache, seqs,
+                                 block_tables, scale, window_size[0], clamp)
+    torch.testing.assert_close(output.float(),
+                               ref_output,
+                               atol=2e-2,
+                               rtol=1e-2)
+
+
+@pytest.mark.parametrize("seqs", BIDIR_CASES)
+@pytest.mark.parametrize("window_size,clamp", [((-1, -1), False),
+                                               ((127, 0), False),
+                                               ((127, 0), True)])
+@torch.inference_mode()
+def test_varlen_bidir_fallback(seqs, window_size, clamp):
+    """The PyTorch fallback applies bidir_range like the kernels."""
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    head_size = 128
+    (query, key_cache, value_cache, cu_query_lens, seqused_k, block_tables,
+     bidir_range) = _bidir_inputs(seqs, head_size, block_size=16)
+    scale = head_size**-0.5
+
+    output, _ = fai._fallback_varlen_attn(query,
+                                          key_cache,
+                                          value_cache,
+                                          cu_query_lens,
+                                          None,
+                                          seqused_k,
+                                          block_tables,
+                                          scale,
+                                          True,
+                                          window_size,
+                                          0.0,
+                                          bidir_range=bidir_range,
+                                          bidir_clamp=clamp)
+
+    ref_output = _ref_bidir_attn(query, key_cache, value_cache, seqs,
+                                 block_tables, scale, window_size[0], clamp)
+    torch.testing.assert_close(output.float(),
+                               ref_output,
+                               atol=2e-2,
+                               rtol=1e-2)

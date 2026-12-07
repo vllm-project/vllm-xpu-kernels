@@ -299,6 +299,19 @@ def test_dynamic_per_tensor_fp8_quant_scale_inf(
     assert torch.isinf(ops_scale).all()
 
 
+@pytest.mark.parametrize("fp8_dtype", FP8_DTYPES)
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_dynamic_per_tensor_fp8_quant_all_zero(
+    fp8_dtype: torch.dtype,
+    dtype: torch.dtype,
+) -> None:
+    # A zero scale must quantize zeros to 0, not the fp8 max (0 * inf = NaN).
+    x = torch.zeros(7, 1024, dtype=dtype, device="xpu")
+    ops_out, _ = scaled_fp8_quant(x, fp8_dtype=fp8_dtype)
+    assert torch.count_nonzero(ops_out.view(torch.uint8)) == 0
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
