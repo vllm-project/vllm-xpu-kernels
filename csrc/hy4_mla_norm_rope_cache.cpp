@@ -51,6 +51,8 @@ class mla_norm_rope_cache_kernel {
   static constexpr int kThreads = 64;
   static constexpr int kValuesPerThread = kDsMlaNopeDim / kThreads;
   static constexpr int kTileThreads = kDsMlaTile / kValuesPerThread;
+  // RoPE products accumulate in fp32 for bf16, as in rotary_embedding.hpp.
+  using acc_t = rotary_acc_t<scalar_t>;
 
   const scalar_t* kv_c;
   const scalar_t* weight;
@@ -94,10 +96,12 @@ class mla_norm_rope_cache_kernel {
           query_vec_t values = *reinterpret_cast<const query_vec_t*>(row);
 #pragma unroll
           for (int pair = 0; pair < kMlaQueryVectorPairs; ++pair) {
-            const scalar_t even = values[2 * pair];
-            const scalar_t odd = values[2 * pair + 1];
-            values[2 * pair] = even * cosine[pair] - odd * sine[pair];
-            values[2 * pair + 1] = odd * cosine[pair] + even * sine[pair];
+            const acc_t even = static_cast<acc_t>(values[2 * pair]);
+            const acc_t odd = static_cast<acc_t>(values[2 * pair + 1]);
+            const acc_t c = static_cast<acc_t>(cosine[pair]);
+            const acc_t s = static_cast<acc_t>(sine[pair]);
+            values[2 * pair] = static_cast<scalar_t>(even * c - odd * s);
+            values[2 * pair + 1] = static_cast<scalar_t>(odd * c + even * s);
           }
           *reinterpret_cast<query_vec_t*>(row) = values;
         }
@@ -119,12 +123,12 @@ class mla_norm_rope_cache_kernel {
         if (lane < kDsMlaPeDim / 2) {
           scalar_t* row = query + token * query_stride + head * head_stride;
           const scalar_t* table = cos_sin + positions[token] * kDsMlaPeDim;
-          const scalar_t even = row[2 * lane];
-          const scalar_t odd = row[2 * lane + 1];
-          const scalar_t cosine = table[lane];
-          const scalar_t sine = table[lane + kDsMlaPeDim / 2];
-          row[2 * lane] = even * cosine - odd * sine;
-          row[2 * lane + 1] = odd * cosine + even * sine;
+          const acc_t even = static_cast<acc_t>(row[2 * lane]);
+          const acc_t odd = static_cast<acc_t>(row[2 * lane + 1]);
+          const acc_t cosine = static_cast<acc_t>(table[lane]);
+          const acc_t sine = static_cast<acc_t>(table[lane + kDsMlaPeDim / 2]);
+          row[2 * lane] = static_cast<scalar_t>(even * cosine - odd * sine);
+          row[2 * lane + 1] = static_cast<scalar_t>(odd * cosine + even * sine);
         }
       }
       return;
@@ -241,12 +245,14 @@ class mla_norm_rope_cache_kernel {
     if (lane < kDsMlaPeDim / 2) {
       scalar_t* row = key + token * key_stride;
       const scalar_t* table = cos_sin + positions[token] * kDsMlaPeDim;
-      const scalar_t key_even = row[2 * lane];
-      const scalar_t key_odd = row[2 * lane + 1];
-      const scalar_t key_cosine = table[lane];
-      const scalar_t key_sine = table[lane + kDsMlaPeDim / 2];
-      const scalar_t rotated_even = key_even * key_cosine - key_odd * key_sine;
-      const scalar_t rotated_odd = key_odd * key_cosine + key_even * key_sine;
+      const acc_t key_even = static_cast<acc_t>(row[2 * lane]);
+      const acc_t key_odd = static_cast<acc_t>(row[2 * lane + 1]);
+      const acc_t key_cosine = static_cast<acc_t>(table[lane]);
+      const acc_t key_sine = static_cast<acc_t>(table[lane + kDsMlaPeDim / 2]);
+      const scalar_t rotated_even =
+          static_cast<scalar_t>(key_even * key_cosine - key_odd * key_sine);
+      const scalar_t rotated_odd =
+          static_cast<scalar_t>(key_odd * key_cosine + key_even * key_sine);
       row[2 * lane] = rotated_even;
       row[2 * lane + 1] = rotated_odd;
       if (entry != nullptr) {

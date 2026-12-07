@@ -17,6 +17,8 @@
 #include <ATen/DeviceGuard.h>
 #include <c10/util/Float8_e4m3fn.h>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 #include "sycl_launch.h"
@@ -47,28 +49,82 @@ constexpr int kC128Ratio = 128;
 // Launch shape for the cr=128 kernels, tuned on CRI (VLLMZ-3510):
 // - up to 8192 tokens (decode / serving-size prefill) the job is latency
 //   bound: few slots keep the empty-launch cost low, and each boundary token
-//   is split along the head to spread its window load. Up to 1024 tokens
+//   is split along the head to spread its window load. Up to 128 tokens
 //   (decode batches, where most calls have no boundary) the last split also
-//   stores the token when the caller passes a workspace for the per-token
-//   counters, making the call a single launch;
+//   stores the token, making the call a single launch; per-token counters,
+//   which return to zero on their own, find the last split. Beyond that, the
+//   slot storing inline serializes calls in which neighbouring tokens close a
+//   window (CRI, 32 such tokens of 256: 56 against 40 us), so the separate
+//   store below is used;
 // - above that the job is bandwidth bound (~1 boundary per 128 tokens, 512
 //   KiB of state each): ~1 boundary per 8 slots, and one work-group reads a
 //   whole state row once slots alone fill the device.
 // Without fusion a second kernel stores: storing inline stalls the next
 // window's loads, which costs more than the extra launch once boundaries are
-// many.
+// many. Up to kC128SmallTokens it runs one work-group per token, so a call in
+// which many tokens close a window (e.g. equal-length requests) stores them in
+// parallel instead of serially per slot.
+// Off CRI (e.g. BMG), the 2-split pool and the fused store are slow once a call
+// has more than a few tokens. Up to 32 tokens each boundary token is split 16
+// ways over 8 slots, which keeps the boundary-free calls cheap, and up to 24
+// tokens the store is fused (BMG, no boundary in 16 tokens: 1.7 against 2.4
+// us; every token a boundary: 37 against 31). Beyond that it is split 8 ways
+// over one slot per 8 tokens, so that calls in which many tokens close a
+// window keep the device busy.
+// From 129 to kC128CompactTokens tokens, the scan of contiguous slots costs
+// more than the window pooling in a call that closes few windows (decode
+// batches; BMG, no boundary in 1024 tokens: 10.6 against 2.8 us for the
+// per-token kernel). There each of kC128CompactGroups work-groups finds all
+// boundary tokens of the call and they share out the (token, split) items,
+// with the store fused. On BMG, once more than kNonCriDeferTokens tokens close
+// a window, the inline store stalls the next window's loads, so those tokens
+// are listed for a store kernel that follows (and exits at once when the list
+// is empty). 1024 tokens, BMG: no boundary 2.5 us, one 10.7 (per-token kernel
+// 51), all 1517 (1280); CRI: 1.9, 9.2 (49), 469 (530).
 struct C128LaunchShape {
   int64_t slots;
   int64_t splits;
   bool fuse_store;
+  bool compact = false;
+  // compact only: with more boundary tokens than this, their store is deferred
+  // to a separate kernel; negative never defers.
+  int defer_limit = -1;
 };
 
-inline C128LaunchShape c128_launch_shape(int64_t num_tokens) {
-  constexpr int64_t kFusedTokens = 1024;
-  constexpr int64_t kSmallTokens = 8192;
+constexpr int64_t kC128SmallTokens = 8192;
+constexpr int64_t kC128CompactTokens = 1024;
+
+inline C128LaunchShape c128_launch_shape(int64_t num_tokens, bool is_cri) {
+  constexpr int64_t kFusedTokens = 128;
+  constexpr int64_t kC128CompactGroups = 64;
+  constexpr int kNonCriDeferTokens = 8;
+  if (num_tokens > kFusedTokens && num_tokens <= kC128CompactTokens) {
+    return {
+        kC128CompactGroups,
+        is_cri ? 2 : 8,
+        true,
+        true,
+        is_cri ? -1 : kNonCriDeferTokens};
+  }
+  constexpr int64_t kSmallTokens = kC128SmallTokens;
   constexpr int64_t kSmallSlots = 32;
   constexpr int64_t kTokensPerSlot = 16;
   constexpr int64_t kLargeSlots = 16384;
+  constexpr int64_t kNonCriManySlotTokens = 8;
+  constexpr int64_t kNonCriFusedTokens = 24;
+  constexpr int64_t kNonCriFewTokens = 32;
+  constexpr int64_t kNonCriFewSlots = 8;
+  constexpr int64_t kNonCriTokensPerSlot = 8;
+  if (!is_cri && num_tokens > kNonCriManySlotTokens &&
+      num_tokens <= kSmallTokens) {
+    if (num_tokens <= kNonCriFewTokens) {
+      return {kNonCriFewSlots, 16, num_tokens <= kNonCriFusedTokens};
+    }
+    return {
+        (num_tokens + kNonCriTokensPerSlot - 1) / kNonCriTokensPerSlot,
+        8,
+        false};
+  }
   if (num_tokens <= kSmallTokens) {
     return {
         std::min(num_tokens, kSmallSlots),
@@ -84,9 +140,12 @@ inline bool is_c128_boundary(
     const int64_t* slot_mapping,
     const int64_t* positions,
     const int64_t* kv_slot_mapping) {
+  // All three loads are issued before any test.
+  const int64_t slot = slot_mapping[t];
   const int64_t position = positions[t];
-  return slot_mapping[t] >= 0 && position >= 0 &&
-         (position + 1) % kC128Ratio == 0 && kv_slot_mapping[t] >= 0;
+  const int64_t kv_slot = kv_slot_mapping[t];
+  return (slot >= 0) & (position >= 0) & ((position + 1) % kC128Ratio == 0) &
+         (kv_slot >= 0);
 }
 
 constexpr int kC128ScanWidth = 32;
@@ -107,6 +166,99 @@ inline uint32_t c128_boundary_mask(
       t < hi && is_c128_boundary(t, slot_mapping, positions, kv_slot_mapping);
   return sycl::reduce_over_group(
       sg, hit ? (1u << lane) : 0u, sycl::bit_or<uint32_t>());
+}
+
+// The boundary tokens of a whole call of at most kC128CompactTokens tokens, as
+// found by every work-group on its own: lane c of each sub-group holds the mask
+// of chunk c (tokens [32 c, 32 c + 32)) and the number of boundary tokens in
+// earlier chunks. Up to kC128RedundantChunks chunks every sub-group scans all
+// of them, so no barrier precedes the exit of a call without boundaries;
+// beyond that the sub-groups share the scan through SLM.
+struct C128Compact {
+  uint32_t mask;
+  uint32_t start;
+  uint32_t total;
+};
+
+constexpr int kC128RedundantChunks = 4;
+
+inline C128Compact c128_compact(
+    sycl::nd_item<1> it,
+    int64_t num_tokens,
+    const int64_t* slot_mapping,
+    const int64_t* positions,
+    const int64_t* kv_slot_mapping) {
+  constexpr int kMaxChunks = kC128CompactTokens / kC128ScanWidth;
+  static_assert(kMaxChunks <= kC128ScanWidth);
+  struct masks_t {
+    uint32_t v[kMaxChunks];
+  };
+  const auto sg = it.get_sub_group();
+  const int lane = static_cast<int>(sg.get_local_linear_id());
+  const int num_chunks =
+      static_cast<int>((num_tokens + kC128ScanWidth - 1) / kC128ScanWidth);
+  uint32_t mask = 0;
+  if (num_chunks <= kC128RedundantChunks) {
+    bool hit[kC128RedundantChunks];
+#pragma unroll
+    for (int c = 0; c < kC128RedundantChunks; ++c) {
+      // Clamped rather than guarded, so all loads are in flight at once.
+      const int64_t t = static_cast<int64_t>(c) * kC128ScanWidth + lane;
+      hit[c] = is_c128_boundary(
+                   sycl::min(t, num_tokens - 1),
+                   slot_mapping,
+                   positions,
+                   kv_slot_mapping) &
+               (t < num_tokens);
+    }
+#pragma unroll
+    for (int c = 0; c < kC128RedundantChunks; ++c) {
+      if (c < num_chunks) {
+        const uint32_t m = sycl::reduce_over_group(
+            sg, hit[c] ? (1u << lane) : 0u, sycl::bit_or<uint32_t>());
+        if (lane == c) mask = m;
+      }
+    }
+  } else {
+    auto& masks = *sycl::ext::oneapi::group_local_memory_for_overwrite<masks_t>(
+        it.get_group());
+    const int num_groups =
+        static_cast<int>(it.get_local_range(0)) / kC128ScanWidth;
+    for (int c = static_cast<int>(it.get_local_id(0)) / kC128ScanWidth;
+         c < num_chunks;
+         c += num_groups) {
+      const uint32_t m = c128_boundary_mask(
+          sg,
+          static_cast<int64_t>(c) * kC128ScanWidth,
+          num_tokens,
+          slot_mapping,
+          positions,
+          kv_slot_mapping);
+      if (lane == 0) masks.v[c] = m;
+    }
+    sycl::group_barrier(it.get_group());
+    mask = lane < num_chunks ? masks.v[lane] : 0u;
+  }
+  const uint32_t count = sycl::popcount(mask);
+  const uint32_t start =
+      sycl::exclusive_scan_over_group(sg, count, sycl::plus<uint32_t>());
+  const uint32_t total =
+      sycl::group_broadcast(sg, start + count, kC128ScanWidth - 1);
+  return {mask, start, total};
+}
+
+// The token of boundary b (b < total) of a c128_compact() result.
+inline int
+c128_compact_token(sycl::sub_group sg, const C128Compact& c, uint32_t b) {
+  const int lane = static_cast<int>(sg.get_local_linear_id());
+  // Empty chunks share the start of the next one.
+  const int owner = sycl::reduce_over_group(
+      sg, c.start <= b ? lane : 0, sycl::maximum<int>());
+  uint32_t m = sycl::select_from_group(sg, c.mask, owner);
+  for (uint32_t r = b - sycl::select_from_group(sg, c.start, owner); r != 0;
+       --r)
+    m &= m - 1;
+  return owner * kC128ScanWidth + sycl::ctz(m);
 }
 
 // Runtime-parameterized fp8mix kernel: compress_ratio, overlap and
@@ -180,7 +332,8 @@ class sparse_kv_insert_fp8mix_generic_kernel {
       int rope_head_dim,
       const float* compressed = nullptr,
       int64_t num_tokens = 0,
-      int64_t tokens_per_slot = 0)
+      int64_t tokens_per_slot = 0,
+      const int32_t* deferred = nullptr)
       : state_cache_(state_cache),
         state_cache_stride0_(state_cache_stride0),
         state_cache_stride1_(state_cache_stride1),
@@ -206,13 +359,23 @@ class sparse_kv_insert_fp8mix_generic_kernel {
         rope_head_dim_(rope_head_dim),
         compressed_(compressed),
         num_tokens_(num_tokens),
-        tokens_per_slot_(tokens_per_slot) {}
+        tokens_per_slot_(tokens_per_slot),
+        deferred_(deferred) {}
 
   [[sycl::reqd_sub_group_size(SG_SIZE)]] void
   operator()(sycl::nd_item<1> it) const {
     if constexpr (FROM_SCRATCH) {
-      // One slot per work-group; see c128_boundary_mask().
       static_assert(SG_SIZE == kC128ScanWidth);
+      if (deferred_ != nullptr) {
+        // The boundary tokens whose store the cr=128 pool kernel deferred.
+        const int n = deferred_[0];
+        for (int b = it.get_group(0); b < n; b += it.get_group_range(0)) {
+          const int token = deferred_[1 + b];
+          process(it, token, it.get_local_id(0), positions_[token]);
+        }
+        return;
+      }
+      // One token range per work-group; see c128_boundary_mask().
       const int64_t lo = it.get_group(0) * tokens_per_slot_;
       const int64_t hi = sycl::min(lo + tokens_per_slot_, num_tokens_);
       for (int64_t base = lo; base < hi; base += kC128ScanWidth) {
@@ -566,6 +729,7 @@ class sparse_kv_insert_fp8mix_generic_kernel {
   const float* compressed_;
   int64_t num_tokens_;
   int64_t tokens_per_slot_;
+  const int32_t* deferred_;
 };
 
 // cr=128: softmax-weighted pooling of the 128-position window, then RMSNorm,
@@ -577,7 +741,7 @@ class sparse_kv_insert_fp8mix_generic_kernel {
 // split writes its tile to an fp32 scratch row. With FUSE_STORE, the last
 // split to finish the token (per-token counter) runs the store kernel's
 // per-token tail on it; otherwise a FROM_SCRATCH store kernel follows.
-template <typename WT, int NUM_SPLITS_, bool FUSE_STORE>
+template <typename WT, int NUM_SPLITS_, bool FUSE_STORE, bool COMPACT = false>
 class sparse_kv_compress_c128_kernel {
  public:
   static constexpr int HEAD_SIZE = kSparseHeadSize;
@@ -621,7 +785,9 @@ class sparse_kv_compress_c128_kernel {
       int64_t tokens_per_slot,
       float* compressed,
       uint32_t* split_counters,
-      store_kernel_t store)
+      store_kernel_t store,
+      int defer_limit = -1,
+      int32_t* deferred = nullptr)
       : state_cache_(state_cache),
         state_cache_stride0_(state_cache_stride0),
         state_cache_stride1_(state_cache_stride1),
@@ -637,10 +803,61 @@ class sparse_kv_compress_c128_kernel {
         tokens_per_slot_(tokens_per_slot),
         compressed_(compressed),
         split_counters_(split_counters),
-        store_(store) {}
+        store_(store),
+        defer_limit_(defer_limit),
+        deferred_(deferred) {}
 
   [[sycl::reqd_sub_group_size(SG_SIZE)]] void
   operator()(sycl::nd_item<1> it) const {
+    if constexpr (COMPACT) {
+      run_compacted(it);
+    } else {
+      run_slots(it);
+    }
+  }
+
+ private:
+  // Every work-group finds all boundary tokens of the call, then takes work
+  // items (boundary, split) round-robin, so neighbouring boundaries go to
+  // different work-groups and a call without boundaries costs one scan.
+  void run_compacted(sycl::nd_item<1> it) const {
+    const C128Compact c = c128_compact(
+        it, num_tokens_, slot_mapping_, positions_, kv_slot_mapping_);
+    // With many boundary tokens, storing inline holds up the next window's
+    // loads: list them for the store kernel that follows instead.
+    const bool defer =
+        defer_limit_ >= 0 && c.total > static_cast<uint32_t>(defer_limit_);
+    if (deferred_ != nullptr && it.get_group(0) == 0) {
+      if (it.get_local_id(0) == 0) deferred_[0] = defer ? c.total : 0;
+      if (defer) {
+        const auto sg = it.get_sub_group();
+        for (uint32_t b = it.get_local_id(0) / SG_SIZE; b < c.total;
+             b += NUM_GROUPS) {
+          const int token = c128_compact_token(sg, c, b);
+          if (sg.get_local_linear_id() == 0) deferred_[1 + b] = token;
+        }
+      }
+    }
+    if (c.total == 0) return;
+    auto& smem =
+        *sycl::ext::oneapi::group_local_memory_for_overwrite<local_mem_t>(
+            it.get_group());
+    const uint32_t items = c.total * NUM_SPLITS;
+    for (uint32_t w = it.get_group(0); w < items; w += it.get_group_range(0)) {
+      const int token =
+          c128_compact_token(it.get_sub_group(), c, w / NUM_SPLITS);
+      pool(
+          it,
+          smem,
+          token,
+          static_cast<int>(w % NUM_SPLITS),
+          positions_[token],
+          token_to_req_[token],
+          !defer);
+    }
+  }
+
+  void run_slots(sycl::nd_item<1> it) const {
     const int slot = it.get_group(0) / NUM_SPLITS;
     const int split = it.get_group(0) % NUM_SPLITS;
     auto& smem =
@@ -672,7 +889,6 @@ class sparse_kv_compress_c128_kernel {
     }
   }
 
- private:
   static vec_t load(const float* p) {
     vec_t v;
 #pragma unroll
@@ -691,7 +907,8 @@ class sparse_kv_compress_c128_kernel {
       int token,
       int split,
       int64_t position,
-      int32_t req) const {
+      int32_t req,
+      bool store_inline = true) const {
     const int lid = it.get_local_id(0);
     const int grp = lid / SG_SIZE;
     const int lane = lid % SG_SIZE;
@@ -755,30 +972,32 @@ class sparse_kv_compress_c128_kernel {
               a / s;
     }
 
-    if constexpr (!FUSE_STORE || NUM_SPLITS == 1) {
-      sycl::group_barrier(it.get_group());
-    } else {
-      // Publish the tile, then count this split in. Device-scope fences make
-      // every split's tile visible to whichever one arrives last.
-      sycl::group_barrier(it.get_group(), sycl::memory_scope::device);
-      if (lid == 0) {
-        sycl::atomic_ref<
-            uint32_t,
-            sycl::memory_order::acq_rel,
-            sycl::memory_scope::device,
-            sycl::access::address_space::global_space>
-            counter(split_counters_[token]);
-        const bool last = counter.fetch_add(1u) == NUM_SPLITS - 1;
-        // Leave the counter at zero for the next call.
-        if (last) counter.store(0u, sycl::memory_order::relaxed);
-        smem.last_split = last;
-      }
-      sycl::group_barrier(it.get_group(), sycl::memory_scope::device);
-      if (!smem.last_split) {
-        return;
-      }
-    }
+    sycl::group_barrier(it.get_group());
     if constexpr (FUSE_STORE) {
+      if (!store_inline) return;
+      if constexpr (NUM_SPLITS > 1) {
+        // Count this split in. The barrier above orders the tile against the
+        // counter update, whose device-scope acq_rel makes every split's tile
+        // visible to whichever one arrives last. A device-scope barrier would
+        // fence in every sub-group, which on BMG doubles the cost of a call in
+        // which many tokens close a window.
+        if (lid == 0) {
+          sycl::atomic_ref<
+              uint32_t,
+              sycl::memory_order::acq_rel,
+              sycl::memory_scope::device,
+              sycl::access::address_space::global_space>
+              counter(split_counters_[token]);
+          const bool last = counter.fetch_add(1u) == NUM_SPLITS - 1;
+          // Leave the counter at zero for the next call.
+          if (last) counter.store(0u, sycl::memory_order::relaxed);
+          smem.last_split = last;
+        }
+        sycl::group_barrier(it.get_group());
+        if (!smem.last_split) {
+          return;
+        }
+      }
       store_.process(it, token, lid, position);
       // The next token overwrites part[] and last_split.
       sycl::group_barrier(it.get_group());
@@ -801,6 +1020,8 @@ class sparse_kv_compress_c128_kernel {
   float* compressed_;
   uint32_t* split_counters_;
   store_kernel_t store_;
+  int defer_limit_;
+  int32_t* deferred_;
 };
 
 }  // namespace vllm
@@ -809,6 +1030,31 @@ namespace {
 
 constexpr const char* kOpName =
     "fused_kv_compress_norm_rope_insert_sparse_attn";
+
+// Per-token split counters for the fused cr=128 store when the caller passes
+// no workspace: one buffer per device and stream, so that concurrent streams
+// cannot share counters. Zeroed once; the last split of a token clears its
+// counter (see sparse_kv_compress_c128_kernel). Sized for the largest fused
+// call up front and never reallocated, so that a captured XPU graph keeps a
+// valid address.
+uint32_t* c128_split_counters(const at::Device& device, int64_t num_tokens) {
+  TORCH_CHECK(
+      num_tokens <= vllm::kC128CompactTokens,
+      kOpName,
+      ": no fused cr=128 launch covers ",
+      num_tokens,
+      " tokens");
+  static std::mutex mutex;
+  static std::map<std::pair<int, int64_t>, torch::Tensor> buffers;
+  const auto stream = c10::xpu::getCurrentXPUStream(device.index());
+  std::lock_guard<std::mutex> lock(mutex);
+  auto& buffer = buffers[{device.index(), stream.id()}];
+  if (!buffer.defined()) {
+    buffer = torch::zeros(
+        {vllm::kC128CompactTokens}, torch::dtype(torch::kInt32).device(device));
+  }
+  return reinterpret_cast<uint32_t*>(buffer.data_ptr<int32_t>());
+}
 
 }  // namespace
 void fused_kv_compress_norm_rope_insert_sparse_attn(
@@ -957,8 +1203,9 @@ void fused_kv_compress_norm_rope_insert_sparse_attn(
       kv_block_stride,
       ", k_cache.stride(0)=",
       k_cache.stride(0));
-  // Per-token split counters for the fused cr=128 store. The caller zeroes it
-  // once and must not share it with a concurrent call; the op leaves it zero.
+  // Optional per-token split counters for the fused cr=128 store; without it
+  // the op keeps its own. The caller zeroes it once and must not share it with
+  // a concurrent call; the op leaves it zero.
   if (workspace.has_value()) {
     TORCH_CHECK(
         workspace->device() == state_cache.device() &&
@@ -1048,7 +1295,8 @@ void fused_kv_compress_norm_rope_insert_sparse_attn(
   const auto make_store = [&](const auto* rw,
                               auto from_scratch,
                               const float* compressed,
-                              int64_t tokens_per_slot = 0) {
+                              int64_t tokens_per_slot = 0,
+                              const int32_t* deferred = nullptr) {
     using WT = std::remove_const_t<std::remove_pointer_t<decltype(rw)>>;
     return vllm::sparse_kv_insert_fp8mix_generic_kernel<
         WT,
@@ -1078,34 +1326,54 @@ void fused_kv_compress_norm_rope_insert_sparse_attn(
         static_cast<int>(rope_head_dim),
         compressed,
         num_tokens,
-        tokens_per_slot};
+        tokens_per_slot,
+        deferred};
   };
 
   // cr=128: kernels over num_slots contiguous token ranges; see
   // sparse_kv_compress_c128_kernel and c128_launch_shape().
   const auto launch_c128 = [&](const auto* rw) {
     using WT = std::remove_const_t<std::remove_pointer_t<decltype(rw)>>;
-    const vllm::C128LaunchShape shape = vllm::c128_launch_shape(num_tokens);
+    const vllm::C128LaunchShape shape = vllm::c128_launch_shape(
+        num_tokens, vllm::xpu::is_cri(state_cache.get_device()));
     const int64_t tokens_per_slot =
         (num_tokens + shape.slots - 1) / shape.slots;
     torch::Tensor compressed =
         torch::empty({num_tokens, kSparseHeadSize}, state_cache.options());
     float* scratch = compressed.data_ptr<float>();
+    // See c128_launch_shape() for the store grid.
+    const int64_t store_tokens_per_wg =
+        num_tokens <= vllm::kC128SmallTokens ? 1 : tokens_per_slot;
     const auto store =
-        make_store(rw, std::true_type{}, scratch, tokens_per_slot);
-    const auto launch = [&](auto splits, auto fuse_store) {
+        make_store(rw, std::true_type{}, scratch, store_tokens_per_wg);
+    // Boundary tokens whose store the compact kernel deferred.
+    torch::Tensor deferred;
+    if (shape.compact && shape.defer_limit >= 0) {
+      deferred = torch::empty(
+          {num_tokens + 1},
+          torch::dtype(torch::kInt32).device(state_cache.device()));
+    }
+    int32_t* deferred_ptr =
+        deferred.defined() ? deferred.data_ptr<int32_t>() : nullptr;
+    const auto launch = [&](auto splits, auto fuse_store, auto compact) {
       using K = vllm::sparse_kv_compress_c128_kernel<
           WT,
           decltype(splits)::value,
-          decltype(fuse_store)::value>;
-      uint32_t* counters =
-          decltype(fuse_store)::value
-              ? reinterpret_cast<uint32_t*>(workspace->data_ptr<int32_t>())
-              : nullptr;
+          decltype(fuse_store)::value,
+          decltype(compact)::value>;
+      uint32_t* counters = nullptr;
+      if constexpr (decltype(fuse_store)::value) {
+        counters =
+            workspace.has_value() && workspace->numel() >= num_tokens
+                ? reinterpret_cast<uint32_t*>(workspace->data_ptr<int32_t>())
+                : c128_split_counters(state_cache.device(), num_tokens);
+      }
+      // compact: one work-group per slot, sharing out all splits.
+      const int64_t groups =
+          decltype(compact)::value ? shape.slots : shape.slots * K::NUM_SPLITS;
       vllm::xpu::sycl_kernel_submit(
           q,
-          sycl::nd_range<1>(
-              shape.slots * K::NUM_SPLITS * K::WG_SIZE, K::WG_SIZE),
+          sycl::nd_range<1>(groups * K::WG_SIZE, K::WG_SIZE),
           K{sc,
             state_cache.stride(0),
             state_cache.stride(1),
@@ -1121,34 +1389,89 @@ void fused_kv_compress_norm_rope_insert_sparse_attn(
             tokens_per_slot,
             scratch,
             counters,
-            store});
+            store,
+            shape.defer_limit,
+            deferred_ptr});
     };
-    if (shape.fuse_store && workspace.has_value() &&
-        workspace->numel() >= num_tokens) {
-      if (shape.splits == 16) {
-        launch(std::integral_constant<int, 16>{}, std::true_type{});
+    if (shape.compact) {
+      if (shape.splits == 8) {
+        launch(
+            std::integral_constant<int, 8>{},
+            std::true_type{},
+            std::true_type{});
       } else {
-        launch(std::integral_constant<int, 2>{}, std::true_type{});
+        launch(
+            std::integral_constant<int, 2>{},
+            std::true_type{},
+            std::true_type{});
+      }
+      if (deferred_ptr != nullptr) {
+        const auto deferred_store =
+            make_store(rw, std::true_type{}, scratch, 0, deferred_ptr);
+        constexpr int WG = decltype(deferred_store)::WG_SIZE;
+        vllm::xpu::sycl_kernel_submit(
+            q,
+            sycl::nd_range<1>(std::min(num_tokens, shape.slots) * WG, WG),
+            deferred_store);
+      }
+      return;
+    }
+    if (shape.fuse_store) {
+      if (shape.splits == 16) {
+        launch(
+            std::integral_constant<int, 16>{},
+            std::true_type{},
+            std::false_type{});
+      } else {
+        launch(
+            std::integral_constant<int, 2>{},
+            std::true_type{},
+            std::false_type{});
       }
       return;
     }
     // One split holds 16 channels x 8 positions x 2 per work-item, which only
     // fits CRI's register file; elsewhere (max 256 GRF) it spills.
     if (shape.splits == 16) {
-      launch(std::integral_constant<int, 16>{}, std::false_type{});
+      launch(
+          std::integral_constant<int, 16>{},
+          std::false_type{},
+          std::false_type{});
+    } else if (shape.splits == 8) {
+      launch(
+          std::integral_constant<int, 8>{},
+          std::false_type{},
+          std::false_type{});
     } else if (
         shape.splits == 2 || !vllm::xpu::is_cri(state_cache.get_device())) {
-      launch(std::integral_constant<int, 2>{}, std::false_type{});
+      launch(
+          std::integral_constant<int, 2>{},
+          std::false_type{},
+          std::false_type{});
     } else {
-      launch(std::integral_constant<int, 1>{}, std::false_type{});
+      launch(
+          std::integral_constant<int, 1>{},
+          std::false_type{},
+          std::false_type{});
     }
     constexpr int WG = decltype(store)::WG_SIZE;
     vllm::xpu::sycl_kernel_submit(
-        q, sycl::nd_range<1>(shape.slots * WG, WG), store);
+        q,
+        sycl::nd_range<1>(
+            (num_tokens + store_tokens_per_wg - 1) / store_tokens_per_wg * WG,
+            WG),
+        store);
   };
 
+  // The bandwidth-bound cr=128 launch shapes (above kC128SmallTokens) are tuned
+  // for CRI; on smaller devices such as BMG they reach less than half the
+  // bandwidth of the per-token kernel, so those devices keep it there.
+  const bool c128_slots =
+      compress_ratio == 128 && (num_tokens <= vllm::kC128SmallTokens ||
+                                vllm::xpu::is_cri(state_cache.get_device()));
+
   const auto dispatch = [&](const auto* rw) {
-    if (compress_ratio == 128) {
+    if (c128_slots) {
       launch_c128(rw);
       return;
     }

@@ -283,14 +283,12 @@ def test_mla_norm_rope_cache(dtype,
                                reference_norm,
                                atol=tolerance,
                                rtol=tolerance)
+    # RoPE accumulates as rotary_embedding does, whichever query path runs.
     torch.testing.assert_close(query[..., Q_NOPE_DIM:],
                                reference_query[..., Q_NOPE_DIM:],
-                               atol=tolerance,
-                               rtol=tolerance)
-    torch.testing.assert_close(key,
-                               reference_key,
-                               atol=tolerance,
-                               rtol=tolerance)
+                               atol=0,
+                               rtol=0)
+    torch.testing.assert_close(key, reference_key, atol=0, rtol=0)
     torch.testing.assert_close(query[..., :Q_NOPE_DIM],
                                reference_query[..., :Q_NOPE_DIM],
                                atol=0,

@@ -709,7 +709,12 @@ class dequantize_and_gather_k_cache_kernel_impl {
       } else {
         exponent_bits = static_cast<uint32_t>(token_scale_ptr[scale_idx]);
       }
-      const float scale = sycl::bit_cast<float>(exponent_bits << 23);
+      // Byte 0 is 2^-127, an fp32 subnormal: apply it as 2^-64 * 2^-63, so
+      // neither factor is subnormal and the product rounds once.
+      const float scale = exponent_bits != 0
+                              ? sycl::bit_cast<float>(exponent_bits << 23)
+                              : 0x1p-64f;
+      const float scale_lo = exponent_bits != 0 ? 1.0f : 0x1p-63f;
 
       const vec_n_t<uint8_t, kVecSize> src =
           *reinterpret_cast<const vec_n_t<uint8_t, kVecSize>*>(
@@ -720,8 +725,8 @@ class dequantize_and_gather_k_cache_kernel_impl {
       for (int i = 0; i < kVecSize; ++i) {
         const at::Float8_e4m3fn fp8_val =
             sycl::bit_cast<at::Float8_e4m3fn>(src.val[i]);
-        dst.val[i] =
-            static_cast<at::BFloat16>(static_cast<float>(fp8_val) * scale);
+        dst.val[i] = static_cast<at::BFloat16>(
+            static_cast<float>(fp8_val) * scale * scale_lo);
       }
       *reinterpret_cast<vec_n_t<at::BFloat16, kVecSize>*>(
           out_row_ptr + vec_idx * kVecSize) = dst;

@@ -19,3 +19,5 @@ This inventory tracks Python-visible custom operators added to this repository.
 | `_C` | `hisparse_gather_compact` | Copy the compact decode swap list from host KV rows into the hot buffer. |
 | `_C` | `hisparse_gather_plan` | Copy the rows marked in a prefill miss mask from host KV rows into the hot buffer. |
 | `_C` | `hisparse_invalidate_written_slots` | Drop hot-buffer entries whose device slots were just overwritten. |
+| `_xpu_C` | `deepseek_fused_indexer_qk_rope_fp8_cache` | Fuse the sparse-attention indexer Q RoPE/FP8 quant with K LayerNorm, RoPE, FP8 quant and paged-cache insert; `rope_first` selects the GLM-5 / DeepSeek-V3.2 layout. |
+| `_C_cache_ops` | `mla_norm_rope_cache` | Fuse HY V4 MLA latent RMSNorm, Q/K RoPE and KV-cache insert. |

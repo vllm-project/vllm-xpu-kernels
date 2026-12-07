@@ -19,10 +19,11 @@ to_local_expert_id(int global_expert_id, const int* expert_map) {
 // Exclusive prefix sums of counts[0, n) and of round_up_4(counts[0, n)) into
 // raw[0 .. n] and pad[0 .. n] (SLM, pad may be null); index n holds the
 // totals. Each work-item takes one contiguous chunk and a single group scan
-// runs over both chunk sums packed into 64 bits, instead of two joint scans
-// that each walk the n + 1 entries one work-group-sized chunk at a time (4
-// chunk passes each for 512 experts and a 160-wide group). The sums are exact,
-// so the result is the same. Ends with a group barrier.
+// runs over the chunk sums (both packed into 64 bits when pad is needed),
+// instead of two joint scans that each walk the n + 1 entries one
+// work-group-sized chunk at a time (4 chunk passes each for 512 experts and a
+// 160-wide group). The sums are exact, so the result is the same. Ends with a
+// group barrier.
 inline void expert_prefix_scan(
     const sycl::nd_item<1>& item,
     const int* counts,
@@ -34,6 +35,28 @@ inline void expert_prefix_scan(
   const int per = (n + lr - 1) / lr;
   const int begin = sycl::min(n, lid * per);
   const int end = sycl::min(n, begin + per);
+  if (pad == nullptr) {
+    // A 32-bit scan is cheaper than the packed 64-bit one, and every
+    // work-group of the fused remap runs this.
+    uint32_t sum = 0;
+    for (int i = begin; i < end; ++i) {
+      const uint32_t c = counts[i];
+      raw[i] = c;
+      sum += c;
+    }
+    uint32_t r = sycl::exclusive_scan_over_group(
+        item.get_group(), sum, sycl::plus<uint32_t>());
+    for (int i = begin; i < end; ++i) {
+      const uint32_t c = raw[i];
+      raw[i] = r;
+      r += c;
+    }
+    if (lid == lr - 1) {
+      raw[n] = r;
+    }
+    sycl::group_barrier(item.get_group());
+    return;
+  }
   uint64_t sum = 0;
   for (int i = begin; i < end; ++i) {
     const uint32_t c = counts[i];
@@ -49,17 +72,13 @@ inline void expert_prefix_scan(
   for (int i = begin; i < end; ++i) {
     const uint32_t c = raw[i];
     raw[i] = r;
-    if (pad != nullptr) {
-      pad[i] = p;
-    }
+    pad[i] = p;
     r += c;
     p += (c + 3) & ~3u;
   }
   if (lid == lr - 1) {
     raw[n] = r;
-    if (pad != nullptr) {
-      pad[n] = p;
-    }
+    pad[n] = p;
   }
   sycl::group_barrier(item.get_group());
 }
@@ -470,9 +489,10 @@ class RemapHiddenStates {
 // sort, so all work-groups agree without a global pass), and work-group 0
 // writes the whole rows_per_expert. This removes the RowsPerExpertCount
 // launch and the zero-fill rows_per_expert needs before it. Its work grows
-// with the pair count, so past 512 pairs the count kernel is cheaper (512
-// experts, top-10: 6.6 us against 1.9 + 5.6 us at 10 pairs; about even at
-// 480 pairs).
+// with the pair count and, per work-group, with the row count, so past 512
+// pairs or 64 rows the count kernel is cheaper (512 experts, top-10: 6.6 us
+// against 1.9 + 5.6 us at 10 pairs; about even at 480 pairs; 8 experts,
+// top-2 on BMG: 4.8 against 6.2 us at 64 rows, 9.7 against 8.8 at 128).
 template <typename TA, typename TS, int TopK, bool LocalCount = false>
 class RemapHiddenStatesFused {
  public:
@@ -514,6 +534,7 @@ class RemapHiddenStatesFused {
   static constexpr int WARP_SIZE = 16;
   static constexpr int ElemsPerItem = sizeof(float) * 4 / sizeof(TA);
   static constexpr int LocalCountMaxPairs = 512;
+  static constexpr int LocalCountMaxRows = 64;
 
   static inline sycl::nd_range<1>
   get_nd_range(const int num_rows, const int hidden_size) {
@@ -1054,7 +1075,8 @@ void RemapHiddenStatesLauncher(
   }
 
   using LocalCountKernel = RemapHiddenStatesFused<TA, TS, TopK, true>;
-  if (!use_split && num_rows * TopK <= LocalCountKernel::LocalCountMaxPairs) {
+  if (!use_split && num_rows <= LocalCountKernel::LocalCountMaxRows &&
+      num_rows * TopK <= LocalCountKernel::LocalCountMaxPairs) {
     queue.submit([&](sycl::handler& cgh) {
       sycl::local_accessor<int32_t, 1> slm(
           sycl::range<1>(

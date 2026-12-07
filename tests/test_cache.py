@@ -836,7 +836,8 @@ def test_dequantize_and_gather_k_cache(block_size, max_seq_len, batch_size,
 def test_dequantize_and_gather_k_cache_edge_values(block_size, record,
                                                    device):
     """Every fp8 code (incl. NaN, +-0, subnormals), scales 2^-110..2^110 and
-    arbitrary bf16 tail bits (incl. inf/NaN/subnormals) must match exactly."""
+    2^-127 (byte 0), and arbitrary bf16 tail bits (incl. inf/NaN/subnormals)
+    must match exactly."""
     head_dim = 512
     fp8_dim, quant_block, scale_dim = record
     bf16_dim = head_dim - fp8_dim
@@ -855,6 +856,8 @@ def test_dequantize_and_gather_k_cache_edge_values(block_size, record,
     scale_bytes = (torch.randint(-110, 111,
                                  (num_blocks, block_size, num_quant_blocks),
                                  generator=gen) + 127)
+    # Byte 0 is 2^-127, not zero; the products are bf16 normals or subnormals.
+    scale_bytes[..., 0] = 0
     scale_bytes = scale_bytes.to(torch.uint8).to(device)
     tail_bits = torch.randint(-32768, 32768, (num_blocks, block_size, bf16_dim),
                               generator=gen,
