@@ -234,7 +234,8 @@ CUTE_DEVICE void xe_gemm(
     CUTLASS_PRAGMA_UNROLL
     for (int sn = 0; sn < SG_N / sg_local_range; ++sn) {
       int sg_local_n = sn * sg_local_range + sg_local_id;
-      float b_float = Bias[n_tile_start + n_sg_start + sg_local_n];
+      int n = n_tile_start + n_sg_start + sg_local_n;
+      float b_float = n < shape<1>(C) ? static_cast<float>(Bias[n]) : 0.0f;
       CUTLASS_PRAGMA_UNROLL
       for (int sm = 0; sm < SG_M; ++sm) {
         tCrC(sn * SG_M + sm) += b_float;
@@ -480,7 +481,8 @@ CUTE_DEVICE void xe_gemm_4bits(
     CUTLASS_PRAGMA_UNROLL
     for (int sn = 0; sn < SG_N / sg_local_range; ++sn) {
       int sg_local_n = sn * sg_local_range + sg_local_id;
-      float b_float = Bias[n_tile_start + n_sg_start + sg_local_n];
+      int n = n_tile_start + n_sg_start + sg_local_n;
+      float b_float = n < shape<1>(C) ? static_cast<float>(Bias[n]) : 0.0f;
       CUTLASS_PRAGMA_UNROLL
       for (int sm = 0; sm < SG_M; ++sm) {
         tCrC(sn * SG_M + sm) += b_float;
