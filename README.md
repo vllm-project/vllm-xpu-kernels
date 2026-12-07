@@ -174,6 +174,21 @@ Compiler caching defaults to `VLLM_COMPILER_CACHE=auto`, which prefers
 `VLLM_COMPILER_CACHE=ccache` or `sccache` to require that tool, or `none` to
 disable compiler caching.
 
+**Building with open-source DPC++ (`dpclang`)**:
+
+To build with the open-source `dpclang`/`dpclang++` compiler instead of oneAPI
+`icx`/`icpx`, ensure `dpclang` and `dpclang++` are on `PATH` (or under
+`CMPLR_ROOT`/`SYCL_ROOT`) and `pkg-config` is installed, then set
+`XPU_SYCL_COMPILER=dpclang`:
+
+```bash
+XPU_SYCL_COMPILER=dpclang python setup.py install
+# or
+XPU_SYCL_COMPILER=dpclang pip install --no-build-isolation -e . -v
+```
+
+`XPU_SYCL_COMPILER` defaults to `icx`.
+
 Per-commit wheel CI uses ccache with a persistent, runner-local Docker volume
 (`wheel-ccache`) and a 50 GB cache limit. Scheduled nightly wheels and manual
 builds with `publish_nightly=true` disable compiler caching. This does not

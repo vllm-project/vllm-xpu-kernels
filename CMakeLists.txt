@@ -201,6 +201,10 @@ endif()
 # Update cmake's `CMAKE_PREFIX_PATH` with torch location.
 #
 append_cmake_prefix_path("torch" "torch.utils.cmake_prefix_path")
+if(XPU_SYCL_COMPILER STREQUAL "dpclang")
+  # FindPkgConfig searches this prefix for sycl-dpcpp-*.pc.
+  list(PREPEND CMAKE_PREFIX_PATH "${CMPLR_ROOT}")
+endif()
 
 #
 # Import torch cmake configuration.
@@ -429,7 +433,13 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
       OFF
       CACHE BOOL "DISABLE CUDA")
 
+  # SYCL-TLA checks for Clang >= 19, not the DPC++ release number.
+  block(PROPAGATE cutlass-sycl_SOURCE_DIR)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "DPClang")
+    set(CMAKE_CXX_COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION_INTERNAL}")
+  endif()
   FetchContent_MakeAvailable(cutlass-sycl)
+  endblock()
   set(CUTLASS_INCLUDE_DIR
       ${cutlass-sycl_SOURCE_DIR}/include
       CACHE PATH "CUTLASS Header Library")
