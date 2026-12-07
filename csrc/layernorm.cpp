@@ -876,11 +876,16 @@ void call_fused_add_rms_norm_kernel(
     const int vec_hidden_size = hidden_size / vector_width;
     // Keep the summed vectors in registers to skip re-reading residual.
     // Work-groups of at most 512 SIMD16 work-items give the best mixed
-    // read/write bandwidth on CRI. Small batches are latency bound and do
-    // not gain.
-    if (vec_hidden_size <= 512 && num_tokens >= 256) {
+    // read/write bandwidth on CRI. It only gains once each tensor outgrows
+    // the cache (~24 MiB on CRI); below that the residual re-read is cheap and
+    // the SIMD32 kernel is faster (CRI, 512 x 4096 bf16: 6.9 us vs 10.5 us).
+    constexpr int64_t kKeepVecsMinBytes = int64_t{24} << 20;
+    const bool keep_vecs =
+        static_cast<int64_t>(num_tokens) * hidden_size * sizeof(scalar_t) >=
+        kKeepVecsMinBytes;
+    if (vec_hidden_size <= 512 && keep_vecs) {
       launch_vec(std::integral_constant<int, 1>{}, vec_hidden_size);
-    } else if (vec_hidden_size <= 1024 && num_tokens >= 256) {
+    } else if (vec_hidden_size <= 1024 && keep_vecs) {
       launch_vec(std::integral_constant<int, 2>{}, (vec_hidden_size + 1) / 2);
     } else {
       launch_vec(
