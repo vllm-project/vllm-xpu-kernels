@@ -89,7 +89,9 @@ void moe_gather(
     const torch::Tensor& moe_output,
     const torch::Tensor& topk_weights,
     const torch::Tensor& unpermuted_row_to_permuted_row,
-    const int64_t num_experts);
+    const int64_t num_experts,
+    const c10::optional<torch::Tensor>& permuted_to_unpermuted_row =
+        c10::nullopt);
 
 void init_expert_map(
     torch::Tensor& expert_map,
@@ -108,7 +110,10 @@ void remap_hidden_states(
     torch::Tensor& topk_ids,
     int64_t total_experts_num,
     int64_t local_experts_num,
-    const c10::optional<torch::Tensor>& expert_scale_desc = c10::nullopt);
+    const c10::optional<torch::Tensor>& expert_scale_desc = c10::nullopt,
+    const c10::optional<torch::Tensor>& expert_plan = c10::nullopt,
+    const c10::optional<torch::Tensor>& permuted_to_unpermuted_row_out =
+        c10::nullopt);
 
 torch::Tensor reorder_mxfp_scales(
     const torch::Tensor& A_scales,

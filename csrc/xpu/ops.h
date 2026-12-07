@@ -84,7 +84,12 @@ torch::Tensor cutlass_grouped_gemm_interface(
     torch::Tensor rows_per_expert,
     int64_t N,
     int64_t K,
-    int64_t num_experts);
+    int64_t num_experts,
+    const std::string& scheduler,
+    int64_t num_tokens,
+    bool b_prepacked,
+    const c10::optional<at::Tensor>& expert_plan,
+    bool expert_plan_ready);
 
 void moe_shared_fused_decode_interface(
     torch::Tensor& output,

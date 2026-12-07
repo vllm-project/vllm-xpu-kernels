@@ -32,7 +32,7 @@
 
 #include <sycl/sycl.hpp>
 #include <cute/util/compat.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include "csrc/xpu/grf_mode.hpp"
 
 #include <cute/tensor.hpp>
 

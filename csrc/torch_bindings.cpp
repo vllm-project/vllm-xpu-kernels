@@ -126,6 +126,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "silu_and_mul_quant(Tensor! result, Tensor input, Tensor scale) -> ()");
   ops.impl("silu_and_mul_quant", torch::kXPU, &silu_and_mul_quant);
 
+  // silu_and_mul_quant over the leading valid_token_counts[0] rows only.
+  ops.def(
+      "masked_silu_and_mul_quant(Tensor! result, Tensor input, Tensor scale, "
+      "Tensor valid_token_counts) -> ()");
+  ops.impl(
+      "masked_silu_and_mul_quant", torch::kXPU, &masked_silu_and_mul_quant);
+
   // Fused SiLU + Mul + per-block dynamic quantization (FP8 or INT8).
   ops.def(
       "silu_and_mul_per_block_quant("
@@ -142,6 +149,24 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "silu_and_mul_per_block_quant",
       torch::kXPU,
       &silu_and_mul_per_block_quant);
+
+  // silu_and_mul_per_block_quant over the leading valid_token_counts[0] rows
+  // only.
+  ops.def(
+      "masked_silu_and_mul_per_block_quant("
+      "Tensor! out, "
+      "Tensor input, "
+      "Tensor! scales, "
+      "int group_size, "
+      "Tensor valid_token_counts, "
+      "Tensor? scale_ub=None, "
+      "bool is_scale_transposed=False, "
+      "bool scale_ue8m0=False, "
+      "float? swiglu_limit=None) -> ()");
+  ops.impl(
+      "masked_silu_and_mul_per_block_quant",
+      torch::kXPU,
+      &masked_silu_and_mul_per_block_quant);
 
   ops.def(
       "silu_and_mul_mxfp4_quant("
@@ -260,6 +285,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "swiglustep_and_mul(Tensor! out, Tensor input, float limit=7.0) "
       "-> ()");
   ops.impl("swiglustep_and_mul", torch::kXPU, &swiglustep_and_mul);
+
+  // MoE activation over each expert's valid token prefix only;
+  ops.def(
+      "masked_moe_activation(Tensor! out, Tensor input, "
+      "Tensor valid_token_counts, str activation, float clamp_limit=0.0, "
+      "float alpha=1.0, float beta=0.0, float situ_beta=1.0, "
+      "float situ_linear_beta=-1.0) -> ()");
+  ops.impl("masked_moe_activation", torch::kXPU, &masked_moe_activation);
 
   // silu_and_mul_with_clamp
   ops.def(

@@ -11,6 +11,13 @@ from tests.utils import seed_everything
 DTYPES = [torch.half, torch.bfloat16]
 FP8_DTYPES = [torch.float8_e4m3fn, torch.float8_e5m2]
 NUM_TOKENS = [1, 7, 83, 512]
+NUM_TOKENS_NUM_VALID = [
+    *[(t, None) for t in NUM_TOKENS],
+    (83, 0),
+    (83, 36),
+    (83, 120),
+    (20000, 13010),
+]
 HIDDEN_SIZES = [16, 128, 512, 4096]
 SEEDS = [0]
 XPU_DEVICES = [
@@ -20,7 +27,8 @@ XPU_DEVICES = [
 MINI_PYTEST_PARAMS = {
     "default": {
         "num_tokens": [1],
-        "HIDDEN_SIZES": [16],
+        "num_tokens, num_valid": [(1, None), (83, 36)],
+        "hidden_size": [16],
     },
 }
 
@@ -40,7 +48,7 @@ def ref_silu_and_mul_quant(
     return result.to(fp8_dtype)
 
 
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
+@pytest.mark.parametrize("num_tokens, num_valid", NUM_TOKENS_NUM_VALID)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("fp8_dtype", FP8_DTYPES)
@@ -49,6 +57,7 @@ def ref_silu_and_mul_quant(
 @torch.inference_mode()
 def test_silu_and_mul_quant(
     num_tokens: int,
+    num_valid: int | None,
     hidden_size: int,
     dtype: torch.dtype,
     fp8_dtype: torch.dtype,
@@ -64,17 +73,22 @@ def test_silu_and_mul_quant(
     # Reference
     ref_out = ref_silu_and_mul_quant(x, scale, fp8_dtype)
 
-    # Fused kernel
+    # Fused kernel. Rows past num_valid must keep the sentinel byte.
     d = x.shape[-1] // 2
     out = torch.empty(num_tokens, d, dtype=fp8_dtype, device=device)
-    ops.silu_and_mul_quant(out, x, scale)
+    out.view(torch.uint8).fill_(7)
+    num_valid_tokens = None if num_valid is None else torch.tensor(
+        [num_valid], dtype=torch.int32, device=device)
+    ops.silu_and_mul_quant(out, x, scale, num_valid_tokens)
+    rows = num_tokens if num_valid is None else min(num_valid, num_tokens)
 
     assert out.dtype == fp8_dtype
     assert out.shape == ref_out.shape
     torch.testing.assert_close(
-        out.to(dtype=torch.float32),
-        ref_out.to(dtype=torch.float32),
+        out[:rows].to(dtype=torch.float32),
+        ref_out[:rows].to(dtype=torch.float32),
     )
+    assert bool((out[rows:].view(torch.uint8) == 7).all())
 
 
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)

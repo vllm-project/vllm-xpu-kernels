@@ -18,7 +18,7 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/util/packed_stride.hpp"
 
-#include "../mainloop/xe_moe_store_copy.hpp"
+#include "greedy_dispatch.hpp"
 
 namespace gpu::cutlass_kernel::grouped_gemm {
 
@@ -55,7 +55,18 @@ struct MoEConfigBase {
   // Set by the dtypes whose widest tiles run their K loop faster without the
   // per-K-tile workgroup barrier.
   static constexpr bool WideTileBarrierFree = false;
+  // Whether B arrives prepacked into the DPAS register image, and how many K
+  // atoms each prepack group holds (see greedy_b_prepack_group).
+  static constexpr int PrepackAtomGroup = 0;
+  static constexpr bool PrepackB = false;
+  // K tiles prefetched ahead with prepacked B; 0 keeps Stages.
+  static constexpr int PrepackStages = 0;
 };
+
+#define MOE_PREPACK_B(DTYPE)                      \
+  static constexpr int PrepackAtomGroup =         \
+      greedy_b_prepack_group(GreedyDtype::DTYPE); \
+  static constexpr bool PrepackB = PrepackAtomGroup > 0
 
 struct MoEBf16Config : MoEConfigBase {
   using ElementA = cutlass::bfloat16_t;
@@ -66,6 +77,7 @@ struct MoEBf16Config : MoEConfigBase {
   using ElementOutput = cutlass::bfloat16_t;
   using MmaAtom = MMA_Atom<XE_DPAS_TT<8, float, ElementMma>>;
   static constexpr int Stages = 2;
+  MOE_PREPACK_B(BF16);
 };
 
 struct MoEFp16Config : MoEConfigBase {
@@ -77,6 +89,8 @@ struct MoEFp16Config : MoEConfigBase {
   using ElementOutput = cutlass::half_t;
   using MmaAtom = MMA_Atom<XE_DPAS_TT<8, float, ElementMma>>;
   static constexpr int Stages = 4;
+  static constexpr int PrepackStages = 2;
+  MOE_PREPACK_B(FP16);
 };
 
 // MXFP8: e4m3 data with e8m0 scales every 32 elements on both operands.
@@ -91,6 +105,7 @@ struct MoEMxfp8Config : MoEConfigBase {
   static constexpr MoEScaleKind ScaleKind = MoEScaleKind::MXBlock;
   static constexpr int ScaleBlock = 32;
   static constexpr int Stages = 2;
+  MOE_PREPACK_B(MXFP8);
 };
 
 // MXFP4: 4-bit e2m1 operands, weights dense along K.
@@ -103,21 +118,22 @@ struct MoEMxfp4Config : MoEConfigBase {
   using ElementOutput = cutlass::bfloat16_t;
   using MmaAtom = MMA_Atom<XE_BDPAS_TT<8, float, ElementMma>>;
   using StrideB = cute::Stride<int64_t, _1, int64_t>;
-  using StoreCache = cute::C<XeStoreCachePolicy::kWB_UC_UC>;
+  using StoreCache = cute::C<cute::XeStoreCachePolicy::kWB_UC_UC>;
   static constexpr MoEScaleKind ScaleKind = MoEScaleKind::MXBlock;
   static constexpr int ScaleBlock = 32;
   static constexpr int Stages = 4;
   static constexpr bool WideTileBarrierFree = true;
+  static constexpr int PrepackStages = 2;
+  MOE_PREPACK_B(MXFP4);
 };
 
-// W4A8: e4m3 activations x e2m1 weights. Both operands are reordered to bf16
-// before the block-scaled DPAS (there is no direct e2m1 -> e4m3 reorder), and
-// the hardware still applies the e8m0 block scales, so the result matches a
-// native mxfp4 weight.
+// W4A8: e4m3 activations x e2m1 weights. B stays 4-bit
+// in memory and in the prepacked load, as for MXFP4; the mainloop converts it
+// to e4m3 in registers (cute::dequantize_b), so the DPAS is MXFP8's.
 struct MoEW4a8Config : MoEConfigBase {
   using ElementA = cutlass::float_e4m3_t;
   using ElementB = cutlass::float_e2m1_t;
-  using ElementMma = cutlass::bfloat16_t;
+  using ElementMma = cutlass::float_e4m3_t;
   using ElementScaleA = cutlass::float_ue8m0_t;
   using ElementScaleB = cutlass::float_ue8m0_t;
   using ElementOutput = cutlass::bfloat16_t;
@@ -126,6 +142,8 @@ struct MoEW4a8Config : MoEConfigBase {
   static constexpr MoEScaleKind ScaleKind = MoEScaleKind::MXBlock;
   static constexpr int ScaleBlock = 32;
   static constexpr int Stages = 4;
+  static constexpr int PrepackStages = 2;
+  MOE_PREPACK_B(W4A8);
 };
 
 // FP8 with 128x128 block scales: plain e4m3 DPAS, scales folded in the K loop.
@@ -140,12 +158,20 @@ struct MoEFp8BlockConfig : MoEConfigBase {
   static constexpr MoEScaleKind ScaleKind = MoEScaleKind::Fp8Block;
   static constexpr int ScaleBlock = 128;
   static constexpr int Stages = 4;
+  static constexpr bool WideTileBarrierFree = true;
+  MOE_PREPACK_B(FP8Block);
 };
 
 // FP8 per-tensor: same e4m3 DPAS, one scalar for A and one per expert for B.
 struct MoEFp8TensorConfig : MoEFp8BlockConfig {
   static constexpr MoEScaleKind ScaleKind = MoEScaleKind::Fp8Tensor;
   static constexpr int Stages = 3;
+  static constexpr int PrepackStages = 2;
+  // Measured on block FP8 only.
+  static constexpr bool WideTileBarrierFree = false;
+  MOE_PREPACK_B(FP8Tensor);
 };
+
+#undef MOE_PREPACK_B
 
 }  // namespace gpu::cutlass_kernel::grouped_gemm

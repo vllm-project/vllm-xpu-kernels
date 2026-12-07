@@ -23,12 +23,21 @@ NUM_TOKENS_HIDDEN_SIZES = [
     *[(128, i) for i in [64, *VEC_HIDDEN_SIZES]],
     *[(512, i) for i in [64, 5120]],
 ]
+NUM_TOKENS_HIDDEN_SIZES_NUM_VALID = [
+    *[(t, h, None) for t, h in NUM_TOKENS_HIDDEN_SIZES],
+    (83, 256, 0),
+    (83, 256, 36),
+    (83, 5120, 120),
+    (20000, 256, 13010),
+    (20000, 5120, 13010),
+]
 GROUP_SIZES = [64, 128]
 IS_SCALE_TRANSPOSED = [False, True]
 
 MINI_PYTEST_PARAMS = {
     "test_silu_and_mul_per_block_quant": {
-        "num_tokens, hidden_size": [(1, 128)],
+        "num_tokens, hidden_size, num_valid": [(1, 128, None),
+                                               (83, 256, 36)],
         "group_size": [128],
         "dtype": [torch.float16],
         "quant_dtype": [torch.float8_e4m3fn],
@@ -90,7 +99,8 @@ def ref_silu_and_mul_per_block_quant(
     return _per_token_group_quant(silu_out, group_size, quant_dtype)
 
 
-@pytest.mark.parametrize("num_tokens, hidden_size", NUM_TOKENS_HIDDEN_SIZES)
+@pytest.mark.parametrize("num_tokens, hidden_size, num_valid",
+                         NUM_TOKENS_HIDDEN_SIZES_NUM_VALID)
 @pytest.mark.parametrize("group_size", GROUP_SIZES)
 @pytest.mark.parametrize("is_scale_transposed", IS_SCALE_TRANSPOSED)
 @pytest.mark.parametrize("quant_dtype", QUANT_DTYPES)
@@ -101,6 +111,7 @@ def ref_silu_and_mul_per_block_quant(
 def test_silu_and_mul_per_block_quant(
     num_tokens: int,
     hidden_size: int,
+    num_valid: int | None,
     group_size: int,
     is_scale_transposed: bool,
     quant_dtype: torch.dtype,
@@ -118,9 +129,20 @@ def test_silu_and_mul_per_block_quant(
 
     ref_out, ref_scales = ref_silu_and_mul_per_block_quant(
         x, quant_dtype, group_size)
+    num_valid_tokens = None if num_valid is None else torch.tensor(
+        [num_valid], dtype=torch.int32, device=device)
     ops_out, ops_scales = ops.silu_and_mul_per_block_quant(
-        x, group_size, quant_dtype, None, is_scale_transposed)
+        x, group_size, quant_dtype, None, is_scale_transposed,
+        num_valid_tokens)
     ops_scales_row = ops_scales.contiguous()
+
+    # Rows past num_valid keep the wrapper's sentinels; check only the rest.
+    if num_valid is not None:
+        rows = min(num_valid, num_tokens)
+        assert bool((ops_out[rows:].view(torch.uint8) == 7).all())
+        assert bool((ops_scales_row[rows:] == -1.0).all())
+        ref_out, ref_scales = ref_out[:rows], ref_scales[:rows]
+        ops_out, ops_scales_row = ops_out[:rows], ops_scales_row[:rows]
 
     assert ref_out.dtype == quant_dtype
     assert ops_out.dtype == quant_dtype
