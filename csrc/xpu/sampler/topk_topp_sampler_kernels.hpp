@@ -282,7 +282,9 @@ struct random_sampler_only_kernel {
 template <LogprobsMode logprobs_mode>
 struct top_k_only_kernel : public vllm::xpu::SyclKernelScratchConvention {
  public:
-  size_t sycl_ker_scratch_bytes() const { return radix_pivot::Slm::bytes(); }
+  size_t sycl_ker_scratch_bytes() const {
+    return use_radix ? radix_pivot::Slm::bytes() : 0;
+  }
 
   static constexpr int sub_group_size = 16;
   static constexpr int group_size = 512;
@@ -302,7 +304,8 @@ struct top_k_only_kernel : public vllm::xpu::SyclKernelScratchConvention {
       const int vocab_size,
       const int64_t seed,
       const int64_t offset,
-      const float lambda)
+      const float lambda,
+      const bool use_radix)
       : random_sampled(random_sampled),
         logits_to_return(logits_to_return),
         logits(logits),
@@ -313,7 +316,8 @@ struct top_k_only_kernel : public vllm::xpu::SyclKernelScratchConvention {
         vocab_size(vocab_size),
         seed(seed),
         offset(offset),
-        lambda(lambda) {}
+        lambda(lambda),
+        use_radix(use_radix) {}
 
   static inline sycl::nd_range<1>
   get_nd_range(const int batch_size, const int vocab_size) {
@@ -461,7 +465,7 @@ struct top_k_only_kernel : public vllm::xpu::SyclKernelScratchConvention {
     // Radix select finds the exact pivot in a few passes; the outlier
     // estimate and bisection below only run when it declines the row.
     bool found = false;
-    if ((top_k_value != vocab_size) &&
+    if (use_radix && (top_k_value != vocab_size) &&
         (sycl::isfinite(low) && sycl::isfinite(high))) {
       found = radix_pivot::find_pivot(
           item,
@@ -769,6 +773,9 @@ struct top_k_only_kernel : public vllm::xpu::SyclKernelScratchConvention {
   const int64_t seed;
   const int64_t offset;
   const float lambda;
+  // Radix pivot only on CRI; elsewhere it is slower than bisection for
+  // large batches (BMG: up to ~28% at 2048 x 131072).
+  const bool use_radix;
 };
 
 template <LogprobsMode logprobs_mode>
@@ -1140,7 +1147,9 @@ struct top_p_only_kernel {
 template <LogprobsMode logprobs_mode>
 struct top_k_top_p_kernel : public vllm::xpu::SyclKernelScratchConvention {
  public:
-  size_t sycl_ker_scratch_bytes() const { return radix_pivot::Slm::bytes(); }
+  size_t sycl_ker_scratch_bytes() const {
+    return use_radix ? radix_pivot::Slm::bytes() : 0;
+  }
 
   static constexpr int sub_group_size = 16;
   static constexpr int group_size = 512;
@@ -1161,7 +1170,8 @@ struct top_k_top_p_kernel : public vllm::xpu::SyclKernelScratchConvention {
       const int vocab_size,
       const int64_t seed,
       const int64_t offset,
-      const float lambda)
+      const float lambda,
+      const bool use_radix)
       : random_sampled(random_sampled),
         logits_to_return(logits_to_return),
         logits(logits),
@@ -1173,7 +1183,8 @@ struct top_k_top_p_kernel : public vllm::xpu::SyclKernelScratchConvention {
         vocab_size(vocab_size),
         seed(seed),
         offset(offset),
-        lambda(lambda) {}
+        lambda(lambda),
+        use_radix(use_radix) {}
 
   static inline sycl::nd_range<1>
   get_nd_range(const int batch_size, const int vocab_size) {
@@ -1322,7 +1333,7 @@ struct top_k_top_p_kernel : public vllm::xpu::SyclKernelScratchConvention {
     // Radix select finds the exact pivot in a few passes; the outlier
     // estimate and bisection below only run when it declines the row.
     bool found = false;
-    if ((top_k_value != vocab_size) &&
+    if (use_radix && (top_k_value != vocab_size) &&
         (sycl::isfinite(low_k) && sycl::isfinite(high_k))) {
       found = radix_pivot::find_pivot(
           item,
@@ -1723,6 +1734,9 @@ struct top_k_top_p_kernel : public vllm::xpu::SyclKernelScratchConvention {
   const int64_t seed;
   const int64_t offset;
   const float lambda;
+  // Radix pivot only on CRI; elsewhere it is slower than bisection for
+  // large batches (BMG: up to ~28% at 2048 x 131072).
+  const bool use_radix;
 };
 
 template <LogprobsMode logprobs_mode>
@@ -1739,7 +1753,8 @@ void topk_topp_sampler_kernel_launcher(
     const int vocab_size,
     const int64_t seed,
     const int64_t offset,
-    const float lambda) {
+    const float lambda,
+    const bool use_radix) {
   if (top_k != nullptr && top_p == nullptr) {
     // launch top_k_only_kernel
     using KERNEL_TOPK_ONLY = top_k_only_kernel<logprobs_mode>;
@@ -1756,7 +1771,8 @@ void topk_topp_sampler_kernel_launcher(
         vocab_size,
         seed,
         offset,
-        lambda);
+        lambda,
+        use_radix);
     vllm::xpu::sycl_kernel_submit(queue, range, task);
   } else if (top_k == nullptr && top_p != nullptr) {
     // launch top_p_only_kernel
@@ -1793,7 +1809,8 @@ void topk_topp_sampler_kernel_launcher(
         vocab_size,
         seed,
         offset,
-        lambda);
+        lambda,
+        use_radix);
     vllm::xpu::sycl_kernel_submit(queue, range, task);
   } else {
     // launch random_sampler_only_kernel
