@@ -102,7 +102,7 @@ jobs:
         env:
           VLLM_VERSION_OVERRIDE: ${{ steps.metadata.outputs.version }}
         run: |
-          source /opt/intel/oneapi/2026.1/oneapi-vars.sh
+          source /opt/intel/oneapi/2026.2/oneapi-vars.sh
           git submodule sync && git submodule update --init --recursive
           uv pip install --index-strategy unsafe-best-match -r requirements.txt
           .venv/bin/python setup.py bdist_wheel \
