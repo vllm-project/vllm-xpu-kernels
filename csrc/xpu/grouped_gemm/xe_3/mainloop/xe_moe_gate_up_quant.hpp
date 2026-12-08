@@ -26,14 +26,16 @@ using namespace cute;
 // Dwords of workgroup scratch moe_gate_up_store_mxfp4_reg needs at most.
 inline constexpr int kGateUpQuantScratch = 2048;
 
+// clang-format off
 #define VLLM_GUQ_ROW(i, op) \
   ".decl QR" #i " v_type=G type=F num_elts=16 alias=<%" #op ",0>\n"
-#define VLLM_GUQ_ROWS                                                         \
-  VLLM_GUQ_ROW(0, 1)                                                          \
-  VLLM_GUQ_ROW(1, 2) VLLM_GUQ_ROW(2, 3) VLLM_GUQ_ROW(3, 4) VLLM_GUQ_ROW(4, 5) \
-      VLLM_GUQ_ROW(5, 6) VLLM_GUQ_ROW(6, 7) VLLM_GUQ_ROW(7, 8)
+#define VLLM_GUQ_ROWS                                      \
+  VLLM_GUQ_ROW(0, 1) VLLM_GUQ_ROW(1, 2) VLLM_GUQ_ROW(2, 3) \
+  VLLM_GUQ_ROW(3, 4) VLLM_GUQ_ROW(4, 5) VLLM_GUQ_ROW(5, 6) \
+  VLLM_GUQ_ROW(6, 7) VLLM_GUQ_ROW(7, 8)
 #define VLLM_GUQ_TMP(name) \
   ".decl " #name " v_type=G type=F num_elts=16 align=wordx32\n"
+// clang-format on
 
 // |max| of each of eight 16-column accumulator rows, in lanes 0..7. Every
 // step halves the candidates of a row and packs two sources into one register.
@@ -48,16 +50,17 @@ CUTE_DEVICE float moe_gate_up_quant_rowmax8(
     float r7) {
   float dst = 0.0f;
 #if defined(__SYCL_DEVICE_ONLY__)
-  #define VLLM_GUQ_MAX1(i, p, o)                      \
-    "max (M1_NM, 8) QP" #p "(0," #o ")<1> (abs)QR" #i \
-    "(0,0)<1;1,0> "                                   \
+  // clang-format off
+  #define VLLM_GUQ_MAX1(i, p, o)                                      \
+    "max (M1_NM, 8) QP" #p "(0," #o ")<1> (abs)QR" #i "(0,0)<1;1,0> " \
     "(abs)QR" #i "(0,8)<1;1,0>\n"
   #define VLLM_GUQ_MAX2(p, y, o)                                      \
     "max (M1_NM, 8) QY" #y "(0," #o ")<1> QP" #p "(0,0)<8;4,1> QP" #p \
     "(0,4)<8;4,1>\n"
-  #define VLLM_GUQ_MAX3(y, o)                                                  \
-    "max (M1_NM, 8) QZ(0," #o ")<1> QY" #y "(0,0)<4;2,1> QY" #y "(0,2)<4;2,1>" \
-                                                                "\n"
+  #define VLLM_GUQ_MAX3(y, o)                                         \
+    "max (M1_NM, 8) QZ(0," #o ")<1> QY" #y "(0,0)<4;2,1> QY" #y       \
+    "(0,2)<4;2,1>\n"
+  // clang-format on
   asm("{\n"
       ".decl QRM v_type=G type=F num_elts=16 alias=<%0,0>\n"
       VLLM_GUQ_ROWS
