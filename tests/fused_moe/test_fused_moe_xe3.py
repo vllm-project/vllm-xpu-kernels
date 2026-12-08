@@ -147,6 +147,13 @@ def quant_mxfp_weight(w, recipe):
     return w, w_scales
 
 
+def _ref_matmul(x, w):
+    """x @ w.T in fp32. w.T is made contiguous: torch's XPU fp32 matmul
+    returns wrong values for a transposed operand at a few rows and a long K
+    (e.g. M <= 4, K = 8192)."""
+    return x.to(torch.float32) @ w.T.to(torch.float32).contiguous()
+
+
 def ref_fused_moe(recipe,
                   x,
                   w13,
@@ -244,12 +251,12 @@ def ref_fused_moe(recipe,
         if w13_bias is not None:
             w1_bias, w3_bias = w13_bias[expert_id, :].chunk(2)
         act_fn = torch.nn.SiLU()
-        gemm1 = (expert_tokens.to(torch.float32) @ w1.T.to(torch.float32))
+        gemm1 = _ref_matmul(expert_tokens, w1)
         if w13_bias is not None:
             gemm1 += w1_bias.to(torch.float32)
 
         gate = act_fn(gemm1)
-        up = (expert_tokens.to(torch.float32) @ w3.T.to(torch.float32))
+        up = _ref_matmul(expert_tokens, w3)
         if w13_bias is not None:
             up += w3_bias.to(torch.float32)
 
@@ -282,7 +289,7 @@ def ref_fused_moe(recipe,
             gemm2_input = _q.float() * _scale
         ###
 
-        expert_out = ((gemm2_input) @ expert_w2.T.to(torch.float32))
+        expert_out = _ref_matmul(gemm2_input, expert_w2)
 
         if w2_bias is not None:
             expert_out += w2_bias[expert_id, :].to(torch.float32)

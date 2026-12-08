@@ -845,7 +845,9 @@ def test_grouped_gemm_w4a8(m,
             continue
         input = A_dq[pre_token_sum:pre_token_sum + cur_token_num, :]
         weight = B_dq[i, :, :]
-        expert_output = input @ weight.T
+        # Contiguous: torch's XPU fp32 matmul is wrong for a transposed
+        # operand at a few rows and K = 8192.
+        expert_output = input @ weight.T.contiguous()
         if has_bias:
             expert_output += bias[i]
         ref.append(expert_output)
