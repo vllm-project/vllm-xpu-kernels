@@ -443,6 +443,34 @@ def test_reshape_and_cache_flash(
         torch.testing.assert_close(value_cache_compact, cloned_value_cache)
 
 
+@pytest.mark.parametrize("dtype,kv_cache_dtype", [
+    (torch.half, "float16"),
+    (torch.bfloat16, "bfloat16"),
+])
+@torch.inference_mode()
+def test_reshape_and_cache_flash_unquantized_dtype_name(
+        dtype: torch.dtype, kv_cache_dtype: str) -> None:
+    """vLLM passes `--kv-cache-dtype bfloat16` (or float16) to the op as is;
+    it is the same unquantized write as "auto", as on CUDA."""
+    torch.set_default_device("xpu")
+    num_tokens, num_heads, head_size, block_size, num_blocks = 42, 8, 128, 16, 8
+    key, value = torch.randn(2, num_tokens, num_heads, head_size, dtype=dtype)
+    slot_mapping = torch.randperm(block_size * num_blocks)[:num_tokens]
+    scale = torch.ones((), dtype=torch.float32)
+    key_cache = torch.zeros(num_blocks,
+                            block_size,
+                            num_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.zeros_like(key_cache)
+    reshape_and_cache_flash(key, value, key_cache, value_cache, slot_mapping,
+                            kv_cache_dtype, scale, scale)
+    assert torch.equal(key_cache.view(-1, num_heads, head_size)[slot_mapping],
+                       key)
+    assert torch.equal(
+        value_cache.view(-1, num_heads, head_size)[slot_mapping], value)
+
+
 def _create_mla_cache(
     num_blocks: int,
     block_size: int,
