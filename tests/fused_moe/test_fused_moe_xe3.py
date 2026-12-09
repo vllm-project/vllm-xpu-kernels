@@ -10,8 +10,7 @@ from tests.fused_moe.test_grouped_gemm_xe3 import (
     bfloat16_to_fp4_e2m1fn_x2, data_to_mx_scale, fp4_e2m1fn_x2_to_float,
     hp_from_1x128, hp_from_128x128, maybe_warm_up_cri_grouped_gemm)
 from tests.utils import seed_everything
-from vllm_xpu_kernels.fused_moe_interface import (USE_MXFP4_FP8_ENV,
-                                                  XpuFusedMoe, quant_fp8_act,
+from vllm_xpu_kernels.fused_moe_interface import (XpuFusedMoe, quant_fp8_act,
                                                   quant_mxfp_act)
 from vllm_xpu_kernels.moe_utils import quant_act_xpu, quant_fp8_pertensor_act
 
@@ -289,16 +288,11 @@ def ref_fused_moe(recipe,
     "bf16", "fp16", "mxfp8", "mxfp4", "fp8block", "fp8", "mxfp4_fp8"
 ])
 @pytest.mark.parametrize("has_bias", [True, False])
-def test_fused_moe(m, n, k, e, topk, recipe, has_bias, monkeypatch):
+def test_fused_moe(m, n, k, e, topk, recipe, has_bias):
     if recipe in ("mxfp4", "mxfp4_fp8") and torch.ops._xpu_C.is_nvl_p(0):
         pytest.skip(reason="MXFP4 is not supported on NVL_P")
     if topk > e:
         pytest.skip(f"topk={topk} > num_experts={e}")
-
-    # W4A8 shares the mxfp4 weight dtype, so it is only reachable through the
-    # opt-in env var that _get_recipe() consults.
-    if recipe == "mxfp4_fp8":
-        monkeypatch.setenv(USE_MXFP4_FP8_ENV, "1")
 
     seed_everything(7)
     data_dtype, scale_dtype = RECIPE_TO_DTYPE.get(recipe, (None, None))
@@ -401,10 +395,7 @@ def test_fused_moe(m, n, k, e, topk, recipe, has_bias, monkeypatch):
         n_experts_per_token=topk,
         activation="silu",
         num_experts=e,
-        is_mxfp8=(recipe == "mxfp8"),
-        is_mxfp4=(recipe in ("mxfp4", "mxfp4_fp8")),
-        is_block_fp8=(recipe == "fp8block"),
-        is_fp8=(recipe == "fp8"),
+        act_dtype=kernel_hidden_states.dtype,
     )
     fused_moe_impl.prepack_weights()
 
@@ -447,8 +438,6 @@ def test_fused_moe_swiglu_limit_in_act_quant(m, n, k, recipe,
     import vllm_xpu_kernels.fused_moe_interface as fmi
     if recipe in ("mxfp4", "mxfp4_fp8") and torch.ops._xpu_C.is_nvl_p(0):
         pytest.skip(reason="MXFP4 is not supported on NVL_P")
-    if recipe == "mxfp4_fp8":
-        monkeypatch.setenv(USE_MXFP4_FP8_ENV, "1")
     assert fmi.fused_act_quant_applies_swiglu_limit("silu", recipe)
 
     seed_everything(7)
@@ -497,9 +486,7 @@ def test_fused_moe_swiglu_limit_in_act_quant(m, n, k, recipe,
                           activation="silu",
                           num_experts=e,
                           gemm1_clamp_limit=limit,
-                          is_mxfp8=(recipe == "mxfp8"),
-                          is_mxfp4=(recipe in ("mxfp4", "mxfp4_fp8")),
-                          is_block_fp8=(recipe == "fp8block"))
+                          act_dtype=hidden_states.dtype)
         moe.prepack_weights()
         assert moe.recipe == recipe
         out = torch.empty((m, k), dtype=torch.float32, device=KERNEL_DEVICE)

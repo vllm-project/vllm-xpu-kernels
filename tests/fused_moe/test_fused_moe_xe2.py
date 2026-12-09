@@ -749,7 +749,7 @@ def test_fused_moe_mxfp8(m, n, k, e, topk, dtype, has_bias):
         num_experts=e,
     )
     fused_moe_impl.prepack_weights()
-    assert fused_moe_impl.is_mxfp8
+    assert fused_moe_impl.recipe == "mxfp8"
     assert fused_moe_impl._use_ref is False
 
     output = torch.empty_like(ref_out)
@@ -871,7 +871,7 @@ def test_fused_moe_fp8block(m, n, k, e, topk, dtype, has_bias):
         num_experts=e,
     )
     fused_moe_impl.prepack_weights()
-    assert fused_moe_impl.is_block_fp8
+    assert fused_moe_impl.recipe == "fp8block"
     assert fused_moe_impl.gemm1_wei_scales is not None
     assert fused_moe_impl.w13.dtype == torch.float8_e4m3fn
     assert fused_moe_impl._use_ref is False
