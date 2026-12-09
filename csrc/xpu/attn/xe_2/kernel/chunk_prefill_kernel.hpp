@@ -32,7 +32,7 @@
 
 #pragma once
 
-#pragma once
+#include <limits>
 
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/dispatch_policy.hpp"
@@ -162,6 +162,11 @@ class XeFMHAFwdKernel {
     // Per-sequence mask: nonzero = causal, zero = bidirectional. When absent,
     // all sequences follow the compile-time CausalMask setting.
     const int* dynamic_causal;
+    // Local mask only: [total_q, 2] inclusive key range of each query token,
+    // or (-1, -1). A query inside its range also sees every key of the range.
+    const int* bidir_range;
+    // Keep the bidirectional ranges inside the sliding window.
+    bool bidir_clamp;
   };
   using KernelParams = KernelArguments;
 
@@ -283,26 +288,74 @@ class XeFMHAFwdKernel {
       const bool seq_is_causal = CausalMask && (p.dynamic_causal == nullptr ||
                                                 p.dynamic_causal[idx_b] != 0);
 
+      // Local mask: lane r keeps the key interval [row_lo, row_hi] of SG row r.
+      [[maybe_unused]] int row_lo = 0, row_hi = 0;
+      [[maybe_unused]] int sg_lo = 0, sg_hi = 0;
+      if constexpr (LocalMask) {
+        static_assert(
+            get<0>(TileShapeQK{}) / SGPerWG::value <= intel::sg_size,
+            "the local mask keeps one query row per lane");
+        int const lane = thr_id % intel::sg_size;
+        int const q_row =
+            blk_q * get<0>(TileShapeQK{}) + sub_group_id * q_sg_tile + lane;
+        int const q_abs = q_row + full_tile_offset;
+        row_lo = q_abs - params.mainloop.local_left;
+        row_hi = q_abs + params.mainloop.local_right;
+        if constexpr (is_var_len) {
+          if (p.bidir_range != nullptr) {
+            if (lane < q_sg_tile && q_row < seq_len_qo) {
+              int64_t const token =
+                  int64_t(s.seq_len_qo.cumulative_length[idx_b]) + q_row;
+              int const start = p.bidir_range[2 * token];
+              int const end = p.bidir_range[2 * token + 1];
+              if (start <= q_abs && q_abs <= end) {
+                row_hi = cute::max(row_hi, end);
+                if (!p.bidir_clamp) {
+                  row_lo = cute::min(row_lo, start);
+                }
+              }
+            }
+            // A range may run past the keys of this chunk.
+            row_hi = cute::min(row_hi, int(seq_len_kv) - 1);
+            auto sg = get_sub_group();
+            sg_lo = sycl::reduce_over_group(
+                sg,
+                lane < q_sg_tile ? row_lo : std::numeric_limits<int>::max(),
+                sycl::minimum<int>{});
+            sg_hi = sycl::reduce_over_group(
+                sg, lane < q_sg_tile ? row_hi : -1, sycl::maximum<int>{});
+          }
+        }
+      }
+
       // calc sg level seq_len_kv
       const int sg_causal_seq_len =
           cute::min(seq_len_kv, full_tile_offset + seq_coord + q_sg_tile);
       // Dynamic causal batches pass a symmetric local window, so a causal
       // sequence must also stop at the causal bound to skip fully masked
       // KV blocks to the right of the diagonal.
-      const int sg_seq_len =
-          LocalMask ? cute::min(
-                          seq_is_causal ? sg_causal_seq_len : seq_len_kv,
-                          full_tile_offset + seq_coord + q_sg_tile +
-                              params.mainloop.local_right)
-          : seq_is_causal ? sg_causal_seq_len
-                          : seq_len_kv;
-      const int sg_k_block0 =
+      int sg_seq_len = LocalMask
+                           ? cute::min(
+                                 seq_is_causal ? sg_causal_seq_len : seq_len_kv,
+                                 full_tile_offset + seq_coord + q_sg_tile +
+                                     params.mainloop.local_right)
+                       : seq_is_causal ? sg_causal_seq_len
+                                       : seq_len_kv;
+      int sg_k_block0 =
           LocalMask
               ? cute::max(
                     seq_coord + full_tile_offset - params.mainloop.local_left,
                     0) /
                     get<1>(TileShapeQK{})
               : 0;
+      if constexpr (LocalMask && is_var_len) {
+        if (p.bidir_range != nullptr) {
+          // Bidirectional ranges widen the window of their rows.
+          sg_seq_len = cute::max(sg_seq_len, sg_hi + 1);
+          sg_k_block0 = cute::min(
+              sg_k_block0, cute::max(sg_lo, 0) / get<1>(TileShapeQK{}));
+        }
+      }
       const int sg_k_blocks = cute::ceil_div(sg_seq_len, get<1>(TileShapeQK{}));
       const int sg_k_blocks_causal =
           seq_is_causal ? (seq_coord + full_tile_offset) / get<1>(TileShapeQK{})
@@ -426,7 +479,9 @@ class XeFMHAFwdKernel {
             seq_len,
             full_tile_offset,
             k_block_local_l_safe,
-            k_block_local_r_safe);
+            k_block_local_r_safe,
+            row_lo,
+            row_hi);
       } else {
         mainloop.template operator()<false>(
             Q(_, _, head_q, l_coord_qo),
@@ -444,7 +499,9 @@ class XeFMHAFwdKernel {
             seq_len,
             full_tile_offset,
             k_block_local_l_safe,
-            k_block_local_r_safe);
+            k_block_local_r_safe,
+            row_lo,
+            row_hi);
       }
 
       // return softmax_lse

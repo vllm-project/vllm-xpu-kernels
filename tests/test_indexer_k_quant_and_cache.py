@@ -184,3 +184,48 @@ def test_indexer_k_quant_and_cache(num_tokens, head_dim, quant_block_size,
             ref_scale, out_scale,
             atol=1e-5), (f"[block={block_idx}] Scale mismatch: "
                          f"ref={ref_scale}, out={out_scale}")
+
+
+@pytest.mark.parametrize("num_tokens", [1, 17, 64])
+@pytest.mark.parametrize("scale_fmt", SCALE_FMTS)
+@pytest.mark.parametrize("layer", [0, 3])
+def test_indexer_k_quant_and_cache_strided_blocks(num_tokens, scale_fmt,
+                                                  layer):
+    """The cache may be a per-layer view into a pool shared by several
+    layers (hybrid KV cache): blocks are strided by the pool page size, so
+    writes must use kv_cache.stride(0), not block_size * cache_stride."""
+    head_dim, quant_block_size, block_size, num_layers = 128, 128, 16, 4
+    cache_stride = head_dim + head_dim // quant_block_size * 4
+    block_bytes = block_size * cache_stride
+    page_bytes = num_layers * block_bytes + 512  # padded page
+    num_blocks = 8
+
+    pool = torch.randint(0,
+                         256, (num_blocks * page_bytes, ),
+                         dtype=torch.uint8,
+                         device=DEVICE)
+    pool_before = pool.clone()
+    kv_cache_xpu = torch.as_strided(pool[layer * block_bytes:],
+                                    (num_blocks, block_size, cache_stride),
+                                    (page_bytes, cache_stride, 1))
+    kv_cache_ref = kv_cache_xpu.contiguous()
+
+    k = torch.randn((num_tokens, head_dim),
+                    device=DEVICE,
+                    dtype=torch.bfloat16)
+    slot_mapping = torch.randperm(num_blocks * block_size,
+                                  device=DEVICE)[:num_tokens]
+    slot_mapping[::5] = -1
+
+    ref_indexer_k_quant_and_cache(k, kv_cache_ref, slot_mapping,
+                                  quant_block_size, scale_fmt)
+    ops.indexer_k_quant_and_cache(k, kv_cache_xpu, slot_mapping,
+                                  quant_block_size, scale_fmt)
+
+    assert torch.equal(kv_cache_xpu.contiguous(), kv_cache_ref)
+    in_view = torch.zeros_like(pool, dtype=torch.bool)
+    for b in range(num_blocks):
+        start = b * page_bytes + layer * block_bytes
+        in_view[start:start + block_bytes] = True
+    assert torch.equal(pool[~in_view], pool_before[~in_view]), \
+        "write landed outside the cache view"

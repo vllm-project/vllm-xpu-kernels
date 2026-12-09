@@ -79,7 +79,8 @@ struct ConvertWithScaleOp {
 // Fp8KVCacheDataType kv_dt>.
 // TODO: change uint8_t to sycl fp8 dtype when it is supported
 #define DISPATCH_BY_KV_CACHE_DTYPE(SRC_DTYPE, KV_DTYPE, FN)                    \
-  if (KV_DTYPE == "auto") {                                                    \
+  /* unquantized cache, the same names as the CUDA op accepts */               \
+  if (KV_DTYPE == "auto" || KV_DTYPE == "bfloat16" || KV_DTYPE == "float16") { \
     if (SRC_DTYPE == at::ScalarType::Float) {                                  \
       FN(float, float, vllm::Fp8KVCacheDataType::kAuto);                       \
     } else if (SRC_DTYPE == at::ScalarType::Half) {                            \
