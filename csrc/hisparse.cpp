@@ -11,6 +11,7 @@
 // The host pool is pinned (USM host) memory that kernels read directly. All
 // row copies move bytes only, so the kernels are dtype agnostic.
 
+#include <ATen/xpu/CachingHostAllocator.h>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -732,6 +733,13 @@ void launch_gather(
       queue,
       sycl::nd_range<2>(groups * local, local),
       GatherKernel<kCompact>(p));
+  // The kernel reads host_cache after this returns: keep the caching host
+  // allocator from reusing its block until then. Other memory is ignored.
+  const auto& host_ptr = host_cache.storage().data_ptr();
+  at::getHostAllocator(at::kXPU)->record_event(
+      host_ptr.get(),
+      host_ptr.get_context(),
+      c10::xpu::getCurrentXPUStream());
 }
 
 }  // namespace hisparse
@@ -1055,7 +1063,9 @@ void hisparse_resolve_residency(
   const int64_t fixed_bytes =
       sizeof(uint32_t) * ((hot_size + 31) / 32) + sizeof(int16_t) * hot_size +
       sizeof(int32_t) + 256;  // slack for runtime / group-algorithm scratch
-  const int64_t max_hash = (slm_bytes - fixed_bytes) / (2 * sizeof(int32_t));
+  // Signed divisor: a negative budget must fail the check below.
+  const int64_t max_hash =
+      (slm_bytes - fixed_bytes) / static_cast<int64_t>(2 * sizeof(int32_t));
   TORCH_CHECK(
       max_hash >= max_union_rows + 1,
       "HiSparse device_buffer_size=",

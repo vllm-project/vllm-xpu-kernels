@@ -354,3 +354,37 @@ def test_hisparse_invalidate_written_slots():
         region)
     for tb, w in zip(tables, want):
         assert tb.tolist() == w
+
+
+@pytest.mark.parametrize("op", ["compact", "plan"])
+def test_hisparse_gather_keeps_host_cache_alive(op):
+    # The gathers read host_cache after returning. Until they finish, the
+    # caching host allocator must not hand its block to a new allocation.
+    torch.manual_seed(0)
+    host = _host_cache()
+    old_ptr = host.data_ptr()
+    hot = torch.zeros(NUM_BLOCKS, BLOCK_SIZE, ROW_WIDTH, dtype=torch.bfloat16,
+                      device=DEVICE)
+    rows = NUM_BLOCKS * BLOCK_SIZE
+    g = torch.arange(rows, dtype=torch.int32, device=DEVICE)[None]
+    last = (torch.tensor([rows], dtype=torch.int32, device=DEVICE)
+            if op == "compact" else torch.ones_like(g))
+    want = torch.zeros_like(hot, device="cpu")
+    want.view(-1, ROW_WIDTH)[:] = host[:rows]
+    busy = torch.randn(4096, 4096, device=DEVICE)
+    out = torch.empty_like(busy)
+    torch.xpu.synchronize()
+    # Keep the stream busy so the gather is still pending below. Nothing
+    # from here to the check may wait for the stream.
+    for _ in range(8):
+        torch.mm(busy, busy, out=out)
+    if op == "compact":
+        OPS.hisparse_gather_compact(host, hot, g, g, last)
+    else:
+        OPS.hisparse_gather_plan(host, hot, g, g, last)
+    del host
+    again = _host_cache()
+    reused = again.data_ptr() == old_ptr
+    torch.xpu.synchronize()
+    assert not reused, "host_cache block was reused while the gather ran"
+    assert torch.equal(hot.cpu(), want)
