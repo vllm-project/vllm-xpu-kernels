@@ -4,7 +4,6 @@
 #include <sycl/sycl.hpp>
 #include <torch/all.h>
 
-#include <algorithm>
 #include <limits>
 #include <type_traits>
 
@@ -20,12 +19,7 @@
 
 namespace vllm {
 inline namespace VLLM_QUANT_KERNEL_NS {
-template <
-    typename scalar_t,
-    typename out_t,
-    int CPT,
-    bool CLAMP = false,
-    bool kBounded = false>
+template <typename scalar_t, typename out_t, int CPT, bool CLAMP = false>
 class silu_and_mul_per_block_quant_kernel {
  public:
   silu_and_mul_per_block_quant_kernel(
@@ -39,10 +33,8 @@ class silu_and_mul_per_block_quant_kernel {
       const int64_t scale_stride_token_,
       const int64_t scale_stride_group_,
       const bool scale_ue8m0_,
-      const MoEScaleLayout moe_layout_,
-      const float swiglu_limit_,
-      const int64_t num_tokens_,
-      const int* num_valid_tokens_ptr_)
+      const MoEScaleLayout moe_layout_ = {},
+      const float swiglu_limit_ = kSwigluLimitDisabled)
       : out(out_),
         scales(scales_),
         input(input_),
@@ -54,27 +46,11 @@ class silu_and_mul_per_block_quant_kernel {
         scale_stride_group(scale_stride_group_),
         scale_ue8m0(scale_ue8m0_),
         moe_layout(moe_layout_),
-        swiglu_limit(swiglu_limit_),
-        num_tokens(num_tokens_),
-        num_valid_tokens_ptr(num_valid_tokens_ptr_) {}
+        swiglu_limit(swiglu_limit_) {}
 
   void operator()
       [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<1> item) const {
-    // A separate instantiation keeps the unbounded kernel's codegen as is.
-    if constexpr (!kBounded) {
-      quant_row(item, static_cast<int>(item.get_group(0)));
-    } else {
-      const int64_t row_bound =
-          std::min<int64_t>(std::max(*num_valid_tokens_ptr, 0), num_tokens);
-      for (int64_t row = item.get_group(0); row < row_bound;
-           row += item.get_group_range(0)) {
-        quant_row(item, static_cast<int>(row));
-      }
-    }
-  }
-
- private:
-  void quant_row(const sycl::nd_item<1>& item, const int token_idx) const {
+    const int token_idx = static_cast<int>(item.get_group(0));
     const int tid = static_cast<int>(item.get_local_id(0));
     const int local_range = static_cast<int>(item.get_local_range(0));
     auto sg = item.get_sub_group();
@@ -189,18 +165,11 @@ class silu_and_mul_per_block_quant_kernel {
   const bool scale_ue8m0;
   const MoEScaleLayout moe_layout;
   const float swiglu_limit;
-  const int64_t num_tokens;
-  const int* num_valid_tokens_ptr;
 };
 
 // MXFP8, one lane per 16-byte vector of the output. kMoE selects the routed
 // MoE scale surface; row- vs column-major is a uniform runtime switch.
-template <
-    typename scalar_t,
-    typename out_t,
-    bool kMoE,
-    bool CLAMP = false,
-    bool kBounded = false>
+template <typename scalar_t, typename out_t, bool kMoE, bool CLAMP = false>
 class silu_and_mul_mxfp8_quant_kernel {
  public:
   silu_and_mul_mxfp8_quant_kernel(
@@ -212,8 +181,7 @@ class silu_and_mul_mxfp8_quant_kernel {
       const int num_tokens_,
       const MoEScaleLayout moe_layout_,
       const bool col_major_,
-      const float swiglu_limit_,
-      const int* num_valid_tokens_ptr_)
+      const float swiglu_limit_ = kSwigluLimitDisabled)
       : input(input_),
         num_vecs(num_vecs_),
         vecs_per_row(vecs_per_row_),
@@ -222,37 +190,15 @@ class silu_and_mul_mxfp8_quant_kernel {
         num_tokens(num_tokens_),
         moe_layout(moe_layout_),
         col_major(col_major_),
-        swiglu_limit(swiglu_limit_),
-        num_valid_tokens_ptr(num_valid_tokens_ptr_) {}
+        swiglu_limit(swiglu_limit_) {}
 
   void operator()
       [[sycl::reqd_sub_group_size(32),
         sycl::reqd_work_group_size(mx::kWorkGroupSize)]] (
           sycl::nd_item<1> item) const {
-    // A separate instantiation keeps the unbounded kernel's codegen as is.
-    if constexpr (!kBounded) {
-      quant_vec(item, mx::flat_index(item), num_vecs);
-    } else {
-      const int row_bound =
-          std::min(std::max(*num_valid_tokens_ptr, 0), num_tokens);
-      const int valid_vecs = row_bound * vecs_per_row;
-      const int stride = static_cast<int>(item.get_global_range(0));
-      // The loop bound is uniform across the work-group, so every lane of a
-      // sub-group stays in the group_absmax shuffles.
-      for (int base = static_cast<int>(item.get_group(0)) * mx::kWorkGroupSize;
-           base < valid_vecs;
-           base += stride) {
-        quant_vec(
-            item, base + static_cast<int>(item.get_local_id(0)), valid_vecs);
-      }
-    }
-  }
-
- private:
-  void quant_vec(
-      const sycl::nd_item<1>& item, const int v, const int valid_vecs) const {
     constexpr int VEC = mx::kVec;
-    const bool active = v < valid_vecs;
+    const int v = mx::flat_index(item);
+    const bool active = v < num_vecs;
     const int token = v / vecs_per_row;
     const int col = v - token * vecs_per_row;
 
@@ -304,7 +250,6 @@ class silu_and_mul_mxfp8_quant_kernel {
   const MoEScaleLayout moe_layout;
   const bool col_major;
   const float swiglu_limit;
-  const int* num_valid_tokens_ptr;
 };
 
 }  // namespace VLLM_QUANT_KERNEL_NS
@@ -321,8 +266,7 @@ void silu_and_mul_per_block_quant(
     bool is_scale_transposed,
     bool scale_ue8m0,
     std::optional<torch::Tensor> expert_scale_desc,
-    std::optional<double> swiglu_limit,
-    std::optional<torch::Tensor> num_valid_tokens) {
+    std::optional<double> swiglu_limit) {
   TORCH_CHECK(
       out.dtype() == torch::kFloat8_e4m3fn ||
           out.dtype() == torch::kFloat8_e5m2 || out.dtype() == torch::kInt8,
@@ -379,20 +323,6 @@ void silu_and_mul_per_block_quant(
 
   const auto moe_layout = vllm::make_moe_scale_layout(
       scales, expert_scale_desc, static_cast<int>(num_groups), num_tokens);
-  // Under EP only the leading routed rows hold data.
-  const int* num_valid_tokens_ptr = nullptr;
-  if (num_valid_tokens.has_value()) {
-    TORCH_CHECK(
-        num_valid_tokens->scalar_type() == torch::kInt32 &&
-            num_valid_tokens->numel() == 1 &&
-            num_valid_tokens->device() == input.device(),
-        "valid_token_counts must be a one-element int32 tensor on the input "
-        "device");
-    num_valid_tokens_ptr = num_valid_tokens->data_ptr<int>();
-  } else if (expert_scale_desc.has_value()) {
-    num_valid_tokens_ptr =
-        expert_scale_desc->data_ptr<int>() + expert_scale_desc->size(1) - 1;
-  }
 
   const int64_t scale_stride_token =
       is_scale_transposed ? 1LL : static_cast<int64_t>(num_groups);
@@ -400,16 +330,6 @@ void silu_and_mul_per_block_quant(
 
   const at::DeviceGuard device_guard(input.device());
   auto& queue = vllm::xpu::vllmGetQueue();
-
-  const int eu_count = static_cast<int>(
-      queue.get_device().get_info<sycl::info::device::max_compute_units>());
-  // A bounded launch strides over the rows, so it only needs to fill the
-  // device instead of exiting one work-group per unrouted row.
-  auto launch_wgs = [&](int64_t num_wgs, int64_t wg_size) {
-    if (num_valid_tokens_ptr == nullptr) return num_wgs;
-    return std::clamp<int64_t>(
-        static_cast<int64_t>(eu_count) * 2048 / wg_size, 1, num_wgs);
-  };
 
   const float* scale_ub_ptr =
       scale_ub.has_value() ? scale_ub->data_ptr<float>() : nullptr;
@@ -422,8 +342,7 @@ void silu_and_mul_per_block_quant(
                       reinterpret_cast<uintptr_t>(out.data_ptr()) % 8 == 0;
   if (use_mx) {
     const int64_t wg_size = vllm::mx::kWorkGroupSize;
-    const int64_t mx_num_wgs =
-        launch_wgs((mx_num_vecs + wg_size - 1) / wg_size, wg_size);
+    const int64_t mx_num_wgs = (mx_num_vecs + wg_size - 1) / wg_size;
     VLLM_DISPATCH_HALF_TYPES(
         input.scalar_type(), "silu_and_mul_mxfp8_quant", [&] {
           using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
@@ -431,7 +350,7 @@ void silu_and_mul_per_block_quant(
               reinterpret_cast<const sycl_t*>(input.data_ptr<scalar_t>());
           float* scales_ptr =
               moe_layout.enabled() ? nullptr : scales.data_ptr<float>();
-          auto launch_bounded = [&](auto out_ptr, auto moe_tag, auto bounded) {
+          auto launch = [&](auto out_ptr, auto moe_tag) {
             using out_t = std::remove_pointer_t<decltype(out_ptr)>;
             vllm::dispatch_swiglu_limit(limit, [&](auto clamp_tag) {
               queue.submit([&](sycl::handler& h) {
@@ -441,8 +360,7 @@ void silu_and_mul_per_block_quant(
                         sycl_t,
                         out_t,
                         decltype(moe_tag)::value,
-                        decltype(clamp_tag)::value,
-                        decltype(bounded)::value>(
+                        decltype(clamp_tag)::value>(
                         out_ptr,
                         scales_ptr,
                         input_ptr,
@@ -451,17 +369,9 @@ void silu_and_mul_per_block_quant(
                         static_cast<int>(num_tokens),
                         moe_layout,
                         is_scale_transposed,
-                        vllm::swiglu_limit_as<scalar_t>(limit),
-                        num_valid_tokens_ptr));
+                        vllm::swiglu_limit_as<scalar_t>(limit)));
               });
             });
-          };
-          auto launch = [&](auto out_ptr, auto moe_tag) {
-            if (num_valid_tokens_ptr != nullptr) {
-              launch_bounded(out_ptr, moe_tag, std::true_type{});
-            } else {
-              launch_bounded(out_ptr, moe_tag, std::false_type{});
-            }
           };
           auto dispatch = [&](auto out_ptr) {
             if (moe_layout.enabled()) {
@@ -479,11 +389,14 @@ void silu_and_mul_per_block_quant(
     return;
   }
 
+  const int64_t num_wgs = num_tokens;
   // The kernel is instantiated for half types only, so a 16-byte access is
   // always 8 elements wide.
   constexpr int vec_width = 8;
   const int64_t num_chunks = hidden_size / vec_width;
   const int64_t chunks_per_group = group_size / vec_width;
+  const int eu_count = static_cast<int>(
+      queue.get_device().get_info<sycl::info::device::max_compute_units>());
 
   VLLM_DISPATCH_HALF_TYPES(
       input.scalar_type(), "silu_and_mul_per_block_quant", [&] {
@@ -502,38 +415,27 @@ void silu_and_mul_per_block_quant(
                 decltype(clamp_tag)::value ? 1 : decltype(cpt_tag)::value;
             const int64_t wg_size =
                 vllm::fused_quant_block_size(num_chunks / CPT, 1, false);
-            const int64_t num_wgs = launch_wgs(num_tokens, wg_size);
-            auto submit = [&](auto bounded) {
-              queue.submit([&](sycl::handler& h) {
-                h.parallel_for(
-                    sycl::nd_range<1>(num_wgs * wg_size, wg_size),
-                    vllm::silu_and_mul_per_block_quant_kernel<
-                        sycl_t,
-                        out_t,
-                        CPT,
-                        decltype(clamp_tag)::value,
-                        decltype(bounded)::value>(
-                        out_ptr,
-                        scales_ptr,
-                        input_ptr,
-                        scale_ub_ptr,
-                        static_cast<int>(hidden_size),
-                        static_cast<int>(num_groups),
-                        static_cast<int>(group_size),
-                        scale_stride_token,
-                        scale_stride_group,
-                        scale_ue8m0,
-                        moe_layout,
-                        vllm::swiglu_limit_as<scalar_t>(limit),
-                        num_tokens,
-                        num_valid_tokens_ptr));
-              });
-            };
-            if (num_valid_tokens_ptr != nullptr) {
-              submit(std::true_type{});
-            } else {
-              submit(std::false_type{});
-            }
+            queue.submit([&](sycl::handler& h) {
+              h.parallel_for(
+                  sycl::nd_range<1>(num_wgs * wg_size, wg_size),
+                  vllm::silu_and_mul_per_block_quant_kernel<
+                      sycl_t,
+                      out_t,
+                      CPT,
+                      decltype(clamp_tag)::value>(
+                      out_ptr,
+                      scales_ptr,
+                      input_ptr,
+                      scale_ub_ptr,
+                      static_cast<int>(hidden_size),
+                      static_cast<int>(num_groups),
+                      static_cast<int>(group_size),
+                      scale_stride_token,
+                      scale_stride_group,
+                      scale_ue8m0,
+                      moe_layout,
+                      vllm::swiglu_limit_as<scalar_t>(limit)));
+            });
           });
         };
 

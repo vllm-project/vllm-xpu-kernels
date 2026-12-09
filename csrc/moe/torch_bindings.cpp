@@ -83,7 +83,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
   m.def(
       "moe_gather(Tensor! output, Tensor moe_output, Tensor topk_weights, "
       "Tensor unpermuted_row_to_permuted_row, "
-      "int num_experts, Tensor? permuted_to_unpermuted_row=None) -> ()");
+      "int num_experts) -> ()");
   m.impl("moe_gather", torch::kXPU, &moe_gather);
   m.def(
       "init_expert_map(Tensor expert_map,"
@@ -98,9 +98,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "Tensor? expert_map, Tensor rows_per_expert,"
       "Tensor unpermuted_row_to_permuted_row, Tensor topk_ids,"
       "int total_experts_num, int "
-      "local_experts_num, Tensor? expert_scale_desc=None, "
-      "Tensor(a!)? expert_plan=None, "
-      "Tensor(b!)? permuted_to_unpermuted_row=None) -> ()");
+      "local_experts_num, Tensor? expert_scale_desc=None) -> "
+      "()");
   m.impl("remap_hidden_states", torch::kXPU, &remap_hidden_states);
 
   m.def(

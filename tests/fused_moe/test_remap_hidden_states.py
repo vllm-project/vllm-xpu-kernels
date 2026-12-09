@@ -5,9 +5,9 @@ import pytest
 import torch
 
 import vllm_xpu_kernels._moe_C  # noqa: F401
-from tests.utils import KERNEL_DEVICE, REF_DEVICE, seed_everything
+from tests.utils import seed_everything
 
-DEVICE = REF_DEVICE
+DEVICE = "xpu"
 NUM_ROWS = [32, 1024]
 HIDDEN_SIZE = [128]
 TOTAL_EXPERTS_NUM = [32, 128, 2560]
@@ -33,35 +33,7 @@ MINI_PYTEST_PARAMS = {
         "total_experts_num": [16],
         "topk": [1],
     },
-    "test_remap_hidden_states": {
-        "num_rows": [32],
-        "hidden_size": [128],
-        "total_experts_num": [16],
-        "topk": [1],
-        "has_expert_map": [True],
-        "recipe": ["mxfp8"],
-    },
-    "test_init_expert_map": {
-        "local_experts_num": [8],
-        "ep_rank": [1],
-    },
-    "test_remap_hidden_states_copy_edges": {
-        "recipe,num_rows,hidden_size,topk,routing,ids_dtype": [
-            ("bf16", 1, 16, 1, "random", torch.int32),
-            ("fp16", 32, 128, 8, "random", torch.int64),
-            ("mxfp8", 1025, 128, 1, "random", torch.int32),
-            ("fp16", 1025, 128, 8, "all_nonlocal", torch.int64),
-        ],
-    },
 }
-
-
-def _to_kernel(x):
-    return None if x is None else x.to(KERNEL_DEVICE)
-
-
-def _to_ref(x):
-    return None if x is None else x.to(DEVICE)
 
 
 def ref_remap_hidden_states(hidden_states, scales, remapped_hidden_states,
@@ -121,7 +93,7 @@ def ref_remap_hidden_states(hidden_states, scales, remapped_hidden_states,
                          ["bf16", "fp16", "fp8", "mxfp8", "mxfp4", "fp8block"])
 def test_remap_hidden_states(num_rows, hidden_size, total_experts_num, topk,
                              has_expert_map, recipe, *, ids_dtype=None,
-                             routing="random", ordered=False):
+                             routing="random"):
     seed_everything(7)
 
     data_dtype, scale_dtype = RECIPE_TO_DTYPE.get(recipe, (None, None))
@@ -173,12 +145,9 @@ def test_remap_hidden_states(num_rows, hidden_size, total_experts_num, topk,
     if scale_dtype is not None:
         remapped_scales = torch.empty_like(scales).repeat_interleave(topk,
                                                                      dim=0)
-    # The op writes every entry of rows_per_expert, so it needs no zero fill;
-    # poison it to check that.
-    rows_per_expert = torch.full((local_experts_num, ),
-                                 -1,
-                                 dtype=torch.int32,
-                                 device=DEVICE)
+    rows_per_expert = torch.zeros((local_experts_num),
+                                            dtype=torch.int32,
+                                            device=DEVICE)
     unpermuted_row_to_permuted_row = torch.empty((num_rows, topk),
                                                  dtype=torch.int32,
                                                  device=DEVICE)
@@ -206,11 +175,6 @@ def test_remap_hidden_states(num_rows, hidden_size, total_experts_num, topk,
     elif routing == "concentrated":
         topk_ids = torch.arange(topk, device=DEVICE).expand(num_rows,
                                                             topk).clone()
-    elif routing == "padded":
-        # Padding tokens: every third token has no route, every fifth one a
-        # dead last route.
-        topk_ids[::3] = -1
-        topk_ids[1::5, -1] = -1
     is_topk_ids_32 = random.randint(0, 1)
     if is_topk_ids_32:
         topk_ids = topk_ids.to(torch.int32)
@@ -234,33 +198,10 @@ def test_remap_hidden_states(num_rows, hidden_size, total_experts_num, topk,
                             ref_unpermuted_row_to_permuted_row, topk_ids,
                             total_experts_num, local_experts_num)
 
-    remapped_hidden_states_k = remapped_hidden_states.to(KERNEL_DEVICE)
-    remapped_scales_k = _to_kernel(remapped_scales)
-    rows_per_expert_k = rows_per_expert.to(KERNEL_DEVICE)
-    unpermuted_row_to_permuted_row_k = unpermuted_row_to_permuted_row.to(
-        KERNEL_DEVICE)
-    # The ordered copy is selected by passing the inverse map; poison it with
-    # an out-of-range token to check that every entry gets written.
-    permuted_to_unpermuted_row_k = torch.full(
-        (num_rows * topk, ), 1 << 30, dtype=torch.int32,
-        device=KERNEL_DEVICE) if ordered else None
     torch.ops._moe_C.remap_hidden_states(
-        _to_kernel(hidden_states),
-        _to_kernel(scales),
-        remapped_hidden_states_k,
-        remapped_scales_k,
-        _to_kernel(expert_map),
-        rows_per_expert_k,
-        unpermuted_row_to_permuted_row_k,
-        _to_kernel(topk_ids),
-        total_experts_num,
-        local_experts_num,
-        permuted_to_unpermuted_row=permuted_to_unpermuted_row_k)
-    remapped_hidden_states = remapped_hidden_states_k.to(DEVICE)
-    remapped_scales = _to_ref(remapped_scales_k)
-    rows_per_expert = rows_per_expert_k.to(DEVICE)
-    unpermuted_row_to_permuted_row = unpermuted_row_to_permuted_row_k.to(
-        DEVICE)
+        hidden_states, scales, remapped_hidden_states, remapped_scales,
+        expert_map, rows_per_expert, unpermuted_row_to_permuted_row,
+        topk_ids, total_experts_num, local_experts_num)
 
     if data_dtype is torch.float4_e2m1fn_x2:
         remapped_hidden_states = remapped_hidden_states.view(torch.uint8)
@@ -274,16 +215,6 @@ def test_remap_hidden_states(num_rows, hidden_size, total_experts_num, topk,
     assert torch.all(valid_rows >= 0)
     assert torch.all(valid_rows < rows_per_expert.sum())
     assert torch.unique(valid_rows).numel() == valid_rows.numel()
-    if ordered:
-        expected_tokens = torch.arange(
-            num_rows, dtype=torch.int32,
-            device=DEVICE).unsqueeze(1).expand(num_rows, topk)[valid]
-        inverse_map = permuted_to_unpermuted_row_k.to(DEVICE)
-        torch.testing.assert_close(inverse_map[valid_rows.long()],
-                                   expected_tokens,
-                                   rtol=0,
-                                   atol=0)
-        assert torch.all(inverse_map[valid_rows.numel():] == -1)
     unpermuted_hidden_states = remapped_hidden_states[valid_rows]
     ref_unpermuted_hidden_states = ref_remapped_hidden_states[ref_valid_rows]
 
@@ -336,124 +267,28 @@ def test_remap_hidden_states_copy_edges(recipe, num_rows, hidden_size, topk,
         routing != "concentrated", recipe, ids_dtype=ids_dtype, routing=routing)
 
 
-# From 2048 rows the inverse map is filled; fp8/mx copies of rows wider than
-# 4096 elements also run in permuted-row order (128 keeps token order).
-@pytest.mark.parametrize("num_rows,hidden_size,topk", [(2048, 4224, 10),
-                                                       (2051, 8192, 1),
-                                                       (2048, 128, 8)])
-@pytest.mark.parametrize("recipe",
-                         ["bf16", "fp16", "fp8", "mxfp8", "mxfp4", "fp8block"])
-def test_remap_hidden_states_ordered(num_rows, hidden_size, topk, recipe):
-    test_remap_hidden_states(num_rows,
-                             hidden_size,
-                             32,
-                             topk,
-                             False,
-                             recipe,
-                             ordered=True)
-
-
-@pytest.mark.parametrize("recipe", ["bf16", "fp8", "mxfp8"])
-def test_remap_hidden_states_ordered_padded(recipe):
-    test_remap_hidden_states(2048,
-                             8192,
-                             32,
-                             8,
-                             False,
-                             recipe,
-                             routing="padded",
-                             ordered=True)
-
-
-def _remap_with_inverse_map(num_rows, has_expert_map, inverse_map):
-    topk, experts, hidden_size = 2, 8, 128
-    hidden = torch.randn((num_rows, hidden_size),
-                         dtype=torch.bfloat16,
-                         device=KERNEL_DEVICE)
-    remapped = torch.empty((num_rows * topk, hidden_size),
-                           dtype=torch.bfloat16,
-                           device=KERNEL_DEVICE)
-    rows_per_expert = torch.empty((experts, ),
-                                  dtype=torch.int32,
-                                  device=KERNEL_DEVICE)
-    row_map = torch.empty((num_rows, topk),
-                          dtype=torch.int32,
-                          device=KERNEL_DEVICE)
-    topk_ids = torch.randint(0,
-                             experts, (num_rows, topk),
-                             dtype=torch.int32,
-                             device=KERNEL_DEVICE)
-    expert_map = torch.arange(
-        experts, dtype=torch.int32,
-        device=KERNEL_DEVICE) if has_expert_map else None
-    torch.ops._moe_C.remap_hidden_states(
-        hidden,
-        None,
-        remapped,
-        None,
-        expert_map,
-        rows_per_expert,
-        row_map,
-        topk_ids,
-        experts,
-        experts,
-        permuted_to_unpermuted_row=inverse_map)
-
-
-def test_remap_hidden_states_ordered_rejects_expert_map():
-    inverse_map = torch.empty((513 * 2, ),
-                              dtype=torch.int32,
-                              device=KERNEL_DEVICE)
-    with pytest.raises(RuntimeError, match="not supported with expert_map"):
-        _remap_with_inverse_map(513, True, inverse_map)
-
-
-def test_remap_hidden_states_small_launch_leaves_inverse_map():
-    # Below 2048 rows the ordered gather never runs, so the map is not filled.
-    inverse_map = torch.full((2047 * 2, ),
-                             1 << 30,
-                             dtype=torch.int32,
-                             device=KERNEL_DEVICE)
-    _remap_with_inverse_map(2047, False, inverse_map)
-    assert torch.all(inverse_map == 1 << 30).item()
-
-
-@pytest.mark.parametrize("num_rows", [2, 513])
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
-def test_remap_ignores_negative_expert_ids(num_rows, id_dtype):
-    hidden_size = 128
-    topk = 2
-    hidden = torch.arange(num_rows * hidden_size,
-                          dtype=torch.float32,
-                          device=KERNEL_DEVICE).reshape(
-                              num_rows, hidden_size).to(torch.bfloat16)
+def test_remap_ignores_negative_expert_ids(id_dtype):
+    """A padded route must not read the entry before the expert map."""
+    hidden = torch.ones((2, 128), dtype=torch.bfloat16, device=DEVICE)
+    # Make an erroneous expert_map[-1] access deterministic.
     map_storage = torch.tensor([0, 0, -1], dtype=torch.int32,
-                               device=KERNEL_DEVICE)
+                               device=DEVICE)
     expert_map = map_storage[1:]
     assert expert_map.storage_offset() == 1
     assert (expert_map.untyped_storage().data_ptr() ==
             map_storage.untyped_storage().data_ptr())
+    ids = torch.tensor([[0, 1], [-1, -1]], dtype=id_dtype, device=DEVICE)
+    remapped = torch.empty((4, 128), dtype=hidden.dtype, device=DEVICE)
+    counts = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    mapping = torch.empty((2, 2), dtype=torch.int32, device=DEVICE)
 
-    ids = torch.full((num_rows, topk), -1, dtype=id_dtype, device=KERNEL_DEVICE)
-    ids[0] = torch.tensor([0, 1], dtype=id_dtype, device=KERNEL_DEVICE)
+    torch.ops._moe_C.remap_hidden_states(
+        hidden, None, remapped, None, expert_map, counts, mapping, ids, 2, 1)
 
-    remapped = torch.empty((num_rows * topk, hidden_size),
-                           dtype=hidden.dtype,
-                           device=KERNEL_DEVICE)
-    counts = torch.zeros(1, dtype=torch.int32, device=KERNEL_DEVICE)
-    mapping = torch.empty((num_rows, topk),
-                          dtype=torch.int32,
-                          device=KERNEL_DEVICE)
-
-    torch.ops._moe_C.remap_hidden_states(hidden, None, remapped, None,
-                                         expert_map, counts, mapping, ids, 2,
-                                         1)
-
-    assert counts.cpu().tolist() == [1]
-    assert mapping[0].cpu().tolist() == [0, -1]
-    assert torch.all(mapping[1:] == -1).item()
-    torch.testing.assert_close(remapped[0].cpu(), hidden[0].cpu(), rtol=0,
-                               atol=0)
+    assert counts.tolist() == [1]
+    assert mapping.cpu().tolist() == [[0, -1], [-1, -1]]
+    torch.testing.assert_close(remapped[0], hidden[0], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("num_rows", [262144])
@@ -539,35 +374,32 @@ def test_remap_hidden_states_overflow(num_rows, hidden_size, total_experts_num,
     _, topk_ids = torch.topk(scores, k=topk, dim=-1, sorted=False)
     topk_ids = topk_ids.to(torch.int32)
 
-    output_k = _to_kernel(remapped_hidden_states)
-    output_scales_k = _to_kernel(remapped_scales)
-    counts_k = _to_kernel(rows_per_expert)
-    mapping_k = _to_kernel(unpermuted_row_to_permuted_row)
     torch.ops._moe_C.remap_hidden_states(
-        _to_kernel(hidden_states), _to_kernel(scales), output_k,
-        output_scales_k, _to_kernel(expert_map), counts_k, mapping_k,
-        _to_kernel(topk_ids), total_experts_num, local_experts_num)
+        hidden_states, scales, remapped_hidden_states, remapped_scales,
+        expert_map, rows_per_expert, unpermuted_row_to_permuted_row,
+        topk_ids, total_experts_num, local_experts_num)
 
-    mapping = mapping_k.to(DEVICE).to(torch.int64)
+    # Keep the reference checks on the host.
+    def _cpu(x):
+        return None if x is None else x.cpu()
+
+    mapping = unpermuted_row_to_permuted_row.cpu().to(torch.int64)
+    counts_k = rows_per_expert.cpu()
+    hidden_states, scales, expert_map, topk_ids = map(
+        _cpu, (hidden_states, scales, expert_map, topk_ids))
+    remapped_hidden_states, remapped_scales = map(
+        _cpu, (remapped_hidden_states, remapped_scales))
     local_ids = expert_map[topk_ids] if expert_map is not None else topk_ids
     valid = local_ids >= 0
     counts = torch.bincount(local_ids[valid], minlength=local_experts_num)
-    torch.testing.assert_close(counts_k.to(DEVICE).to(torch.int64), counts)
+    torch.testing.assert_close(counts_k.to(torch.int64), counts)
     assert torch.all(mapping[~valid] == -1)
     torch.testing.assert_close(
-        mapping[valid].sort().values,
-        torch.arange(int(counts.sum()), device=DEVICE))
-    prefix = torch.cat(
-        [torch.zeros(1, dtype=torch.int64, device=DEVICE),
-         counts.cumsum(0)])
+        mapping[valid].sort().values, torch.arange(int(counts.sum())))
+    prefix = torch.cat([torch.zeros(1, dtype=torch.int64), counts.cumsum(0)])
     assert torch.all(mapping[valid] >= prefix[local_ids[valid]])
     assert torch.all(mapping[valid] < prefix[local_ids[valid] + 1])
 
-    # Reuse the allocated reference-device outputs for the checks.
-    remapped_hidden_states.view(torch.uint8).copy_(output_k.view(torch.uint8))
-    if scales is not None:
-        remapped_scales.view(torch.uint8).copy_(
-            output_scales_k.view(torch.uint8))
     # Check every copied byte in bounded chunks, including packed/scale dtypes.
     # Avoid materializing another full num_rows * topk reference tensor.
     for start in range(0, num_rows, 1024):
@@ -613,10 +445,8 @@ def test_init_expert_map(local_experts_num, ep_rank, ep_size):
     ref_expert_map = expert_map.clone()
 
     ref_init_expert_map(ref_expert_map, local_experts_num, ep_rank, ep_size)
-    expert_map_kernel = _to_kernel(expert_map)
-    torch.ops._moe_C.init_expert_map(expert_map_kernel, local_experts_num, 
-                                     ep_rank, ep_size)
-    expert_map.copy_(expert_map_kernel.to(DEVICE))
+    torch.ops._moe_C.init_expert_map(expert_map, local_experts_num, ep_rank,
+                                     ep_size)
 
     torch.testing.assert_close(expert_map, ref_expert_map, rtol=0, atol=0)
 
@@ -637,14 +467,14 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
     hidden_states = torch.randint(0,
                                   256, (num_rows, hidden_size),
                                   dtype=torch.uint8,
-                                  device=KERNEL_DEVICE).view(
+                                  device=DEVICE).view(
                                       torch.float8_e4m3fn)
     scales = torch.randint(100,
                            140, (num_rows, scale_k),
                            dtype=torch.uint8,
-                           device=KERNEL_DEVICE)
+                           device=DEVICE)
     topk_ids = torch.stack([
-        torch.randperm(total_experts_num, device=KERNEL_DEVICE)[:topk]
+        torch.randperm(total_experts_num, device=DEVICE)[:topk]
         for _ in range(num_rows)
     ]).to(torch.int32)
 
@@ -655,23 +485,19 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
         rows = total_padded if padded else num_moe_inputs
         out_hs = torch.empty((num_moe_inputs, hidden_size),
                              dtype=hidden_states.dtype,
-                             device=KERNEL_DEVICE)
-        # Poisoned (0xFF = NaN): the kernel must write every byte of each
-        # expert's block, including its M padding.
-        out_s = torch.full((rows, scale_k),
-                           0xFF,
-                           dtype=torch.uint8,
-                           device=KERNEL_DEVICE)
-        rows_per_expert = torch.full((total_experts_num, ),
-                                     -1,
-                                     dtype=torch.int32,
-                                     device=KERNEL_DEVICE)
+                             device=DEVICE)
+        out_s = torch.zeros((rows, scale_k),
+                            dtype=torch.uint8,
+                            device=DEVICE)
+        rows_per_expert = torch.zeros((total_experts_num),
+                                      dtype=torch.int32,
+                                      device=DEVICE)
         row_map = torch.empty((num_rows, topk),
                               dtype=torch.int32,
-                              device=KERNEL_DEVICE)
+                              device=DEVICE)
         desc = torch.empty((2, total_experts_num + 1),
                            dtype=torch.int32,
-                           device=KERNEL_DEVICE) if padded else None
+                           device=DEVICE) if padded else None
         torch.ops._moe_C.remap_hidden_states(
             hidden_states=hidden_states,
             hidden_states_scales=scales.view(torch.float8_e8m0fnu),
@@ -690,8 +516,6 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
 
     # The descriptor rows must be the exclusive cumsums of rows and of
     # round_up_4(rows), each with the total appended.
-    # The checks below index element-by-element in Python loops, so they stay
-    # on the host regardless of REF_DEVICE.
     rpe = rows_per_expert.cpu()
     padded_rpe = (rpe + 3) & ~3
     zero = torch.zeros(1, dtype=torch.int32)
@@ -720,13 +544,7 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
             ld = int(padded_rpe[e])
             idx = base + torch.arange(scale_k) * ld + m_local
             expected[idx] = src[r]
-    # Only the per-expert blocks are written; the slack past the last block is
-    # never read by the grouped GEMM.
-    blocks = int(scale_prefix_c[-1]) * scale_k
-    torch.testing.assert_close(fused_flat[:blocks],
-                               expected[:blocks],
-                               rtol=0,
-                               atol=0)
+    torch.testing.assert_close(fused_flat, expected, rtol=0, atol=0)
 
     # ---- Non-padded (expert_scale_desc=None) path + reorder_mxfp_scales ----
     # A second run exercises the desc=None scale output (written row-major and
@@ -772,219 +590,3 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
 def test_remap_hidden_states_split_padded(hidden_size):
     # Existing padded cases use <=257 rows, so they miss the split inverse map.
     test_remap_hidden_states_mn_major_padded(513, hidden_size, 32, 8)
-
-
-@pytest.mark.parametrize(
-    "recipe,num_rows,hidden_bytes,topk,local_experts,total_experts,dead_ids",
-    [
-        # Few local scale bytes: the copy kernel finalizes the row mapping and
-        # scatters the scales. 2560 bytes = whole 512-byte blocks, 1312 and
-        # 224 leave a tail, 41 scale columns are not a multiple of 4.
-        ("mxfp4", 600, 2560, 6, 12, 384, False),
-        ("mxfp8", 1280, 1312, 10, 16, 512, True),
-        ("mxfp8", 4000, 224, 8, 5, 160, False),
-        ("mxfp4", 520, 64, 1, 2, 64, True),
-        # Many local scale bytes: FinalizeRowMapping and ScaleRemap.
-        ("mxfp4", 9000, 2560, 6, 12, 96, True),
-    ])
-@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
-def test_remap_hidden_states_expert_map_padded(recipe, num_rows, hidden_bytes,
-                                               topk, local_experts,
-                                               total_experts, dead_ids,
-                                               ids_dtype):
-    """Expert parallelism with the padded MN-major scale surface, on both
-    sides of the scale-byte limit that selects who writes the scales."""
-    seed_everything(11)
-    dtype, scale_dtype = RECIPE_TO_DTYPE[recipe]
-    # mxfp4 packs two values a byte: one scale per 16 bytes, mxfp8 per 32.
-    scale_k = hidden_bytes // (16 if recipe == "mxfp4" else 32)
-    hidden_states = torch.randint(0,
-                                  256, (num_rows, hidden_bytes),
-                                  dtype=torch.uint8,
-                                  device=KERNEL_DEVICE)
-    scales = torch.randint(100,
-                           140, (num_rows, scale_k),
-                           dtype=torch.uint8,
-                           device=KERNEL_DEVICE)
-    topk_ids = torch.rand((num_rows, total_experts),
-                          device=KERNEL_DEVICE).argsort(dim=1)[:, :topk]
-    topk_ids = topk_ids.contiguous()
-    if dead_ids:
-        # Routes that go to no expert (padding).
-        topk_ids[torch.rand(topk_ids.shape, device=KERNEL_DEVICE) < 0.05] = -1
-    topk_ids = topk_ids.to(ids_dtype)
-    expert_map = torch.full((total_experts, ),
-                            -1,
-                            dtype=torch.int32,
-                            device=KERNEL_DEVICE)
-    expert_map[torch.randperm(
-        total_experts, device=KERNEL_DEVICE)[:local_experts]] = torch.arange(
-            local_experts, dtype=torch.int32, device=KERNEL_DEVICE)
-
-    num_moe_inputs = num_rows * topk
-    out_hs = torch.empty((num_moe_inputs, hidden_bytes),
-                         dtype=torch.uint8,
-                         device=KERNEL_DEVICE)
-    # Poisoned: the kernel must write every byte of each expert's block,
-    # including its M padding.
-    out_s = torch.full((num_moe_inputs + 3 * local_experts, scale_k),
-                       0xFF,
-                       dtype=torch.uint8,
-                       device=KERNEL_DEVICE)
-    rows_per_expert = torch.full((local_experts, ),
-                                 -1,
-                                 dtype=torch.int32,
-                                 device=KERNEL_DEVICE)
-    row_map = torch.full((num_rows, topk),
-                         -7,
-                         dtype=torch.int32,
-                         device=KERNEL_DEVICE)
-    desc = torch.empty((2, local_experts + 1),
-                       dtype=torch.int32,
-                       device=KERNEL_DEVICE)
-    torch.ops._moe_C.remap_hidden_states(
-        hidden_states=hidden_states.view(dtype),
-        hidden_states_scales=scales.view(scale_dtype),
-        remapped_hidden_states=out_hs.view(dtype),
-        remapped_hidden_states_scales=out_s.view(scale_dtype),
-        expert_map=expert_map,
-        rows_per_expert=rows_per_expert,
-        unpermuted_row_to_permuted_row=row_map,
-        topk_ids=topk_ids,
-        total_experts_num=total_experts,
-        local_experts_num=local_experts,
-        expert_scale_desc=desc)
-
-    ids = topk_ids.cpu().long()
-    local = torch.where(ids >= 0,
-                        expert_map.cpu().long()[ids.clamp(min=0)],
-                        torch.full_like(ids, -1))
-    live = local >= 0
-    expert = local[live]
-    rpe = torch.bincount(expert, minlength=local_experts)
-    torch.testing.assert_close(rows_per_expert.cpu().long(), rpe)
-    padded_rpe = (rpe + 3) & ~3
-    zero = torch.zeros(1, dtype=torch.long)
-    row_prefix = torch.cat([zero, torch.cumsum(rpe, 0)])
-    scale_prefix = torch.cat([zero, torch.cumsum(padded_rpe, 0)])
-    torch.testing.assert_close(desc[0].cpu().long(), row_prefix)
-    torch.testing.assert_close(desc[1].cpu().long(), scale_prefix)
-
-    # The row order inside an expert is decided by atomics: every local route
-    # owns one row of its expert's block, other routes map to -1.
-    rows = row_map.cpu().long()
-    assert bool((rows[~live] == -1).all())
-    dest = rows[live]
-    assert bool(((dest >= row_prefix[expert]) &
-                 (dest < row_prefix[expert + 1])).all())
-    assert dest.unique().numel() == dest.numel()
-
-    source = torch.nonzero(live)[:, 0]
-    torch.testing.assert_close(out_hs.cpu()[dest],
-                               hidden_states.cpu()[source],
-                               rtol=0,
-                               atol=0)
-
-    index = ((scale_prefix[expert] * scale_k)[:, None] +
-             torch.arange(scale_k)[None, :] * padded_rpe[expert][:, None] +
-             (dest - row_prefix[expert])[:, None])
-    blocks = int(scale_prefix[-1]) * scale_k
-    expected = torch.zeros(blocks, dtype=torch.uint8)
-    expected[index] = scales.cpu()[source]
-    torch.testing.assert_close(out_s.cpu().flatten()[:blocks],
-                               expected,
-                               rtol=0,
-                               atol=0)
-
-
-@pytest.mark.parametrize("num_rows", [1, 51, 52, 257])
-def test_qwen38_remap_local_count_boundary(num_rows):
-    # Top-10 switches from one local-count kernel to global counting after
-    # 512 token/expert pairs; exercise both sides with all 512 experts.
-    test_remap_hidden_states_mn_major_padded(num_rows, 128, 512, 10)
-
-
-def test_qwen38_remap_empty_outputs():
-    hidden = torch.empty((0, 128), dtype=torch.float8_e4m3fn,
-                         device=KERNEL_DEVICE)
-    output = torch.empty_like(hidden)
-    scales = torch.empty((0, 4), dtype=torch.float8_e8m0fnu,
-                         device=KERNEL_DEVICE)
-    output_scales = torch.empty((1536, 4), dtype=scales.dtype,
-                                device=KERNEL_DEVICE)
-    ids = torch.empty((0, 10), dtype=torch.int32, device=KERNEL_DEVICE)
-    row_map = torch.empty_like(ids)
-    counts = torch.full((512,), -1, dtype=torch.int32, device=KERNEL_DEVICE)
-    desc = torch.full((2, 513), -1, dtype=torch.int32, device=KERNEL_DEVICE)
-    torch.ops._moe_C.remap_hidden_states(
-        hidden, scales, output, output_scales, None, counts, row_map, ids,
-        512, 512, desc)
-    torch.testing.assert_close(counts, torch.zeros_like(counts))
-    torch.testing.assert_close(desc, torch.zeros_like(desc))
-
-
-@pytest.mark.parametrize("num_rows,same_tokens", [(1, False), (4, True),
-                                                  (4, False), (20, False),
-                                                  (64, False), (600, False)])
-@pytest.mark.parametrize("total_experts_num", [64, 512])
-def test_remap_hidden_states_expert_plan(num_rows, same_tokens,
-                                         total_experts_num):
-    """remap writes the GEMMs' decode plan on every count path."""
-    seed_everything(7)
-    topk, hidden_size = 10, 256
-    scale_k = hidden_size // 32
-    hidden_states = torch.randint(0,
-                                  256, (num_rows, hidden_size),
-                                  dtype=torch.uint8,
-                                  device=KERNEL_DEVICE).view(
-                                      torch.float8_e4m3fn)
-    scales = torch.randint(100,
-                           140, (num_rows, scale_k),
-                           dtype=torch.uint8,
-                           device=KERNEL_DEVICE)
-    first = torch.randperm(total_experts_num, device=KERNEL_DEVICE)[:topk]
-    topk_ids = torch.stack([
-        first if same_tokens else
-        torch.randperm(total_experts_num, device=KERNEL_DEVICE)[:topk]
-        for _ in range(num_rows)
-    ]).to(torch.int32)
-    num_moe_inputs = num_rows * topk
-    out_hs = torch.empty((num_moe_inputs, hidden_size),
-                         dtype=hidden_states.dtype,
-                         device=KERNEL_DEVICE)
-    out_s = torch.empty((num_moe_inputs + 3 * total_experts_num, scale_k),
-                        dtype=torch.uint8,
-                        device=KERNEL_DEVICE)
-    rows_per_expert = torch.empty((total_experts_num, ),
-                                  dtype=torch.int32,
-                                  device=KERNEL_DEVICE)
-    row_map = torch.empty((num_rows, topk),
-                          dtype=torch.int32,
-                          device=KERNEL_DEVICE)
-    desc = torch.empty((2, total_experts_num + 1),
-                       dtype=torch.int32,
-                       device=KERNEL_DEVICE)
-    plan = torch.full((4 * (total_experts_num + 1), ),
-                      -7,
-                      dtype=torch.int32,
-                      device=KERNEL_DEVICE)
-    torch.ops._moe_C.remap_hidden_states(
-        hidden_states=hidden_states,
-        hidden_states_scales=scales.view(torch.float8_e8m0fnu),
-        remapped_hidden_states=out_hs,
-        remapped_hidden_states_scales=out_s.view(torch.float8_e8m0fnu),
-        expert_map=None,
-        rows_per_expert=rows_per_expert,
-        unpermuted_row_to_permuted_row=row_map,
-        topk_ids=topk_ids,
-        total_experts_num=total_experts_num,
-        local_experts_num=total_experts_num,
-        expert_scale_desc=desc,
-        expert_plan=plan)
-    rpe, d, p = rows_per_expert.cpu(), desc.cpu(), plan.cpu()
-    live = torch.nonzero(rpe > 0).flatten()
-    assert int(p[4 * total_experts_num]) == live.numel()
-    assert int(p[4 * total_experts_num + 1]) == 0  # w2's tile counter
-    ref = torch.stack([live, d[0][live], d[1][live], rpe[live]],
-                      dim=1).to(torch.int32).flatten()
-    torch.testing.assert_close(p[:4 * live.numel()], ref, rtol=0, atol=0)

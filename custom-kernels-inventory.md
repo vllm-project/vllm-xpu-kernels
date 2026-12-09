@@ -15,6 +15,3 @@ entries below cover the operators added by that effort and by later MoE work.
 | `_xpu_C` | `cutlass_grouped_gemm_gate_up_interface` | Run the Xe3P gate/up grouped GEMM with the activation (and optionally the gemm2 input quantization) fused into its epilogue. |
 | `_xpu_C` | `cutlass_grouped_gemm_gate_up_supported` | List the fused gate/up (dtype, activation, clamp) kernels this build compiled. |
 | `_xpu_C` | `xe3_grouped_gemm_b_prepack_group` | Report the K-atom group the Xe3P grouped GEMM expects prepacked weights in, or 0 for unpacked. |
-| `_C` | `masked_moe_activation` | Apply a MoE activation to each expert's valid token prefix only. |
-| `_C` | `masked_silu_and_mul_quant` | Run `silu_and_mul_quant` on the leading valid rows only. |
-| `_C` | `masked_silu_and_mul_per_block_quant` | Run `silu_and_mul_per_block_quant` on the leading valid rows only. |

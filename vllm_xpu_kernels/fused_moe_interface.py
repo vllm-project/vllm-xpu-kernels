@@ -400,10 +400,6 @@ def _set_weight_data(weight, data):
         weight.data = data
 
 
-# Max rows for the remap-written plan (mirror of greedy::kNoPlanMinRows).
-_REMAP_PLAN_MAX_ROWS = 12
-
-
 def _shares_decode_plan(total_rows, num_experts, num_tokens):
     """Mirror of grouped_gemm::shares_decode_plan."""
     return (0 < total_rows < num_experts * 128
@@ -843,8 +839,8 @@ class XpuFusedMoe:
         padded_scale_rows = mxfp_scale_padded_rows(num_moe_inputs,
                                                    self.num_experts)
         if act_quant and not per_tensor_scale:
-            # The remap kernels zero each expert's M padding themselves.
-            remapped_scales = torch.empty(
+            alloc = torch.zeros if mx_act_scale else torch.empty
+            remapped_scales = alloc(
                 (padded_scale_rows if mx_act_scale else num_moe_inputs,
                  a1q_scale.shape[1]),
                 dtype=a1q_scale.dtype,
@@ -855,10 +851,10 @@ class XpuFusedMoe:
             (num_rows * self.n_experts_per_token, hidden_size),
             dtype=hidden_states.dtype,
             device=hidden_states.device)
-        # remap_hidden_states writes every entry, so it needs no zero fill.
-        rows_per_expert = torch.empty((self.num_experts),
-                                      dtype=torch.int32,
-                                      device=hidden_states.device)
+
+        rows_per_expert = torch.zeros((self.num_experts),
+                                                dtype=torch.int32,
+                                                device=hidden_states.device)
         unpermuted_row_to_permuted_row = torch.empty(
             (num_rows, self.n_experts_per_token),
             dtype=torch.int32,
@@ -871,28 +867,12 @@ class XpuFusedMoe:
             dtype=torch.int32,
             device=hidden_states.device) if mx_act_scale else None
 
-        # One decode plan for both MXFP4 GEMMs, written by remap or gemm1.
+        # One decode plan for both MXFP4 GEMMs: gemm1 writes it, gemm2 reads it.
         expert_plan = torch.empty(
             (4 * (self.num_experts + 1), ),
             dtype=torch.int32,
             device=hidden_states.device) if (
                 self.recipe == "mxfp4" and not self._uses_xe2) else None
-
-        # remap writes the plan for a few rows.
-        plan_from_remap = (expert_plan is not None
-                           and num_moe_inputs <= _REMAP_PLAN_MAX_ROWS
-                           and expert_scale_desc is not None
-                           and expert_map is None
-                           and self.total_experts_num == self.local_experts_num
-                           and _shares_decode_plan(num_moe_inputs,
-                                                   self.num_experts, num_rows))
-
-        # Without an expert map, remap fills the permuted -> source row map
-        # and moe_gather reads it on large wide launches, where both run in
-        # permuted-row order (csrc/moe/ordered_remap_gather.h decides).
-        permuted_to_unpermuted_row = torch.empty(
-            (num_moe_inputs, ), dtype=torch.int32,
-            device=hidden_states.device) if expert_map is None else None
 
         torch.ops._moe_C.remap_hidden_states(
             hidden_states=hidden_states,
@@ -905,9 +885,7 @@ class XpuFusedMoe:
             topk_ids=topk_ids,
             total_experts_num=self.total_experts_num,
             local_experts_num=self.local_experts_num,
-            expert_scale_desc=expert_scale_desc,
-            expert_plan=expert_plan if plan_from_remap else None,
-            permuted_to_unpermuted_row=permuted_to_unpermuted_row)
+            expert_scale_desc=expert_scale_desc)
 
         # xe_2 grouped GEMM runs W8A16 / W16A16: fold the activation scales
         # into A so the kernel sees high-precision activations.
@@ -948,13 +926,12 @@ class XpuFusedMoe:
         # overall). So the fused path is gated on num_rows >= GATE_UP_MIN_ROWS;
         # smaller launches fall through to the non-fused gemm1 + activation.
         #
-        # The fused kernel writes a dense inter-wide activation and has no
-        # masked-activation path, so when expert_map drops rows (EP) it is left
-        # to the non-fused path below, which zeroes the invalid tail. With
-        # MXFP4 output on the general kernel (quant_d_fp4_reg) it writes just
-        # the routed rows that gemm2 reads, so that serves EP launches too.
-        # The exception is a launch whose gemm2 reuses gemm1's decode plan:
-        # only gemm1 writes that plan.
+        # The fused kernel writes a dense inter-wide activation, so when
+        # expert_map drops rows (EP) it is left to the non-fused path below.
+        # With MXFP4 output on the general kernel (quant_d_fp4_reg) it writes
+        # just the routed rows that gemm2 reads, so that serves EP launches
+        # too. The exception is a launch whose gemm2 reuses gemm1's decode
+        # plan: only gemm1 writes that plan.
         #
         # quant_d_fp4_reg is taken where it measured faster than the kernel's
         # bf16 output plus the quantize kernel (the w13 shape of every model
@@ -1083,8 +1060,7 @@ class XpuFusedMoe:
                 scheduler=self.scheduler,
                 num_tokens=num_rows,
                 b_prepacked=self.b_prepacked,
-                expert_plan=expert_plan,
-                expert_plan_ready=plan_from_remap)
+                expert_plan=expert_plan)
 
             if activation_hook is not None:
                 activation_hook(gemm1_output, unpermuted_row_to_permuted_row)
@@ -1098,19 +1074,6 @@ class XpuFusedMoe:
             if clamp_limit is not None and not clamp_in_act:
                 self._apply_swiglu_limit(gemm1_output, clamp_limit)
 
-            # Dynamic per-tensor fp8 reduces its scale over every row of
-            # act_output, so it keeps the full pass.
-            dynamic_tensor_scale = (act_quant and self.recipe == "fp8"
-                                    and a2_scale is None)
-            num_valid_tokens = None
-            if expert_map is not None and not dynamic_tensor_scale:
-                if expert_scale_desc is not None:
-                    # Row 0 is the prefix sum of rows_per_expert.
-                    num_valid_tokens = expert_scale_desc[0, -1:]
-                else:
-                    num_valid_tokens = rows_per_expert.sum(
-                        dtype=torch.int32).view(1)
-
             # act. When the recipe has a fused SiLU+quant kernel the bf16
             # intermediate is never materialized, so the activation and the
             # gemm2 input quantization cost a single pass instead of two.
@@ -1123,8 +1086,7 @@ class XpuFusedMoe:
                     expert_scale_desc,
                     padded_scale_rows,
                     static_scale=a2_scale,
-                    swiglu_limit=clamp_limit if clamp_in_act else None,
-                    num_valid_tokens=num_valid_tokens)
+                    swiglu_limit=clamp_limit if clamp_in_act else None)
             if fused_act is None:
                 if clamp_in_act:
                     # The fused kernel declined this shape, so clamp eagerly.
@@ -1133,29 +1095,7 @@ class XpuFusedMoe:
                     (num_moe_inputs, self.inter_size * self.inter_size_scale),
                     dtype=gemm1_output.dtype,
                     device=gemm1_output.device)
-                if num_valid_tokens is None:
-                    self.act_func(act_output, gemm1_output)
-                else:
-                    name = canonical_activation(self.activation)
-                    # Same clamp_limit / alpha as the self.act_func defaults.
-                    clamp, alpha = {
-                        "swigluoai": (7.0, 1.702),
-                        "swiglustep": (7.0, 1.0),
-                    }.get(name, (0.0, 1.0))
-                    situ_beta = (1.0 if self.activation_situ_beta is None
-                                 else self.activation_situ_beta)
-                    situ_linear_beta = (
-                        -1.0 if self.activation_situ_linear_beta is None else
-                        self.activation_situ_linear_beta)
-                    torch.ops._C.masked_moe_activation(
-                        act_output,
-                        gemm1_output,
-                        num_valid_tokens,
-                        name,
-                        clamp,
-                        alpha,
-                        situ_beta=situ_beta,
-                        situ_linear_beta=situ_linear_beta)
+                self.act_func(act_output, gemm1_output)
             gemm2_act_scale = None
 
         ########### gemm2 ##################
@@ -1212,14 +1152,12 @@ class XpuFusedMoe:
             torch.ops._moe_C.moe_gather(gather_output, gemm2_output,
                                         topk_weights,
                                         unpermuted_row_to_permuted_row,
-                                        self.num_experts,
-                                        permuted_to_unpermuted_row)
+                                        self.num_experts)
             output.copy_(gather_output)
         else:
             torch.ops._moe_C.moe_gather(output, gemm2_output, topk_weights,
                                         unpermuted_row_to_permuted_row,
-                                        self.num_experts,
-                                        permuted_to_unpermuted_row)
+                                        self.num_experts)
 
 def quant_fp8_act(x: torch.Tensor):
     """

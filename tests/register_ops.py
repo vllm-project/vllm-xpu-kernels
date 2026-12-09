@@ -74,16 +74,9 @@ def silu_and_mul(out: torch.Tensor, input: torch.Tensor) -> None:
     torch.ops._C.silu_and_mul(out, input)
 
 
-def silu_and_mul_quant(
-        out: torch.Tensor,
-        input: torch.Tensor,
-        scale: torch.Tensor,
-        num_valid_tokens: Optional[torch.Tensor] = None) -> None:
-    if num_valid_tokens is None:
-        torch.ops._C.silu_and_mul_quant(out, input, scale)
-    else:
-        torch.ops._C.masked_silu_and_mul_quant(out, input, scale,
-                                               num_valid_tokens)
+def silu_and_mul_quant(out: torch.Tensor, input: torch.Tensor,
+                       scale: torch.Tensor) -> None:
+    torch.ops._C.silu_and_mul_quant(out, input, scale)
 
 
 def silu_and_mul_per_block_quant(
@@ -92,7 +85,6 @@ def silu_and_mul_per_block_quant(
     quant_dtype: torch.dtype,
     scale_ub: Optional[torch.Tensor] = None,
     is_scale_transposed: bool = False,
-    num_valid_tokens: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused SiLU+Mul + per-group dynamic quantization.
 
@@ -103,10 +95,6 @@ def silu_and_mul_per_block_quant(
         scale_ub: optional scale upper-bound for FP8 output
         is_scale_transposed: if True, scales are stored as
             [num_groups, num_tokens] (column-major) rather than row-major
-        num_valid_tokens: optional one-element int32 tensor; when set, the
-            masked op writes only the first num_valid_tokens rows. The outputs
-            then start out filled with 7 (out bytes) and -1.0 (scales) so
-            tests can check the remaining rows stay untouched.
 
     Returns:
         (out, scales): out [num_tokens, hidden_size] in quant_dtype,
@@ -128,13 +116,6 @@ def silu_and_mul_per_block_quant(
         scales = torch.empty((num_tokens, num_groups),
                              device=input.device,
                              dtype=torch.float32)
-    if num_valid_tokens is not None:
-        out.view(torch.uint8).fill_(7)
-        scales.fill_(-1.0)
-        torch.ops._C.masked_silu_and_mul_per_block_quant(
-            out, input, scales, group_size, num_valid_tokens, scale_ub,
-            is_scale_transposed)
-        return out, scales
 
     torch.ops._C.silu_and_mul_per_block_quant(out, input, scales, group_size,
                                               scale_ub, is_scale_transposed)

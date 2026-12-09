@@ -109,12 +109,6 @@ void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void silu_and_mul_quant(
     torch::Tensor& out, torch::Tensor& input, torch::Tensor& scale);
 
-void masked_silu_and_mul_quant(
-    torch::Tensor& out,
-    torch::Tensor& input,
-    torch::Tensor& scale,
-    const torch::Tensor& valid_token_counts);
-
 void silu_and_mul_per_block_quant(
     torch::Tensor& out,
     torch::Tensor const& input,
@@ -124,17 +118,6 @@ void silu_and_mul_per_block_quant(
     bool is_scale_transposed,
     bool scale_ue8m0,
     std::optional<torch::Tensor> expert_scale_desc,
-    std::optional<double> swiglu_limit);
-
-void masked_silu_and_mul_per_block_quant(
-    torch::Tensor& out,
-    torch::Tensor const& input,
-    torch::Tensor& scales,
-    int64_t group_size,
-    const torch::Tensor& valid_token_counts,
-    std::optional<torch::Tensor> scale_ub,
-    bool is_scale_transposed,
-    bool scale_ue8m0,
     std::optional<double> swiglu_limit);
 
 void silu_and_mul_mxfp4_quant(
@@ -330,17 +313,6 @@ void relu2_no_mul(torch::Tensor& out, torch::Tensor& input);
 
 void swiglustep_and_mul(
     torch::Tensor& out, torch::Tensor& input, double limit = 7.0);
-
-void masked_moe_activation(
-    torch::Tensor& out,
-    torch::Tensor& input,
-    const torch::Tensor& valid_token_counts,
-    const std::string& activation,
-    double clamp_limit = 0.0,
-    double alpha = 1.0,
-    double beta = 0.0,
-    double situ_beta = 1.0,
-    double situ_linear_beta = -1.0);
 
 void silu_and_mul_with_clamp(
     torch::Tensor& out,
