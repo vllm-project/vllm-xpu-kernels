@@ -737,9 +737,7 @@ void launch_gather(
   // allocator from reusing its block until then. Other memory is ignored.
   const auto& host_ptr = host_cache.storage().data_ptr();
   at::getHostAllocator(at::kXPU)->record_event(
-      host_ptr.get(),
-      host_ptr.get_context(),
-      c10::xpu::getCurrentXPUStream());
+      host_ptr.get(), host_ptr.get_context(), c10::xpu::getCurrentXPUStream());
 }
 
 }  // namespace hisparse
