@@ -461,7 +461,9 @@ class XeFMHAFwdKernel {
       int l_coord_qo = is_var_len ? 0 : idx_b;
       int l_coord_kv = (PagedKV || is_var_len) ? 0 : idx_b;
       CollectiveMainloop mainloop(params.mainloop, shared_storage.mainloop);
-      bool has_large_surface = kXeMaxSurfaceRows < total_seqlen_kv;
+      bool has_large_surface =
+          kXeMaxSurfaceRows < total_seqlen_kv ||
+          CollectiveMainloop::needs_page_surfaces(params.mainloop);
       if (has_large_surface) {
         mainloop.template operator()<true>(
             Q(_, _, head_q, l_coord_qo),

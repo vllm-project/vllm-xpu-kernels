@@ -463,7 +463,9 @@ class XeFMHAFwdSplitKVKernel {
       int end_blk = kv_split_offset + num_effective_kv_blocks;
 
       CollectiveMainloop mainloop(params.mainloop, shared_storage.mainloop);
-      bool has_large_surface = kXeMaxSurfaceRows < total_seqlen_kv;
+      bool has_large_surface =
+          kXeMaxSurfaceRows < total_seqlen_kv ||
+          CollectiveMainloop::needs_page_surfaces(params.mainloop);
       if (has_large_surface) {
         mainloop.template operator()<true>(
             Q(_, _, head, l_coord),

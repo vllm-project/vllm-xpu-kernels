@@ -2199,6 +2199,117 @@ def test_decode_paged_kv_large_surface_height(
                                    num_layers, dtype, is_casual=False)
 
 
+# Regression for paged KV caches whose page stride is not a whole number of K
+# tiles. vLLM's hybrid KV cache pads every cache group to the largest page, so
+# an attention layer can get pages whose stride (in KV rows) is, e.g., 12240 =
+# 21.25 * 576. The mainloops index K/V in tiles, so such pages used to be read
+# at wrong offsets (wrong or all-zero output). K and V are interleaved in each
+# row, as in vLLM.
+@pytest.mark.parametrize("seq_lens", [
+    [(1, 523), (5, 37), (129, 463)],
+    [(1, 523), (1, 37), (1, 2011)],
+    [(8, 523), (8, 37), (8, 911)],
+],
+                         ids=["prefill", "decode", "uniform_q8"])
+@pytest.mark.parametrize("num_heads", [(4, 1), (8, 2)])
+@pytest.mark.parametrize("head_size", [128])
+@pytest.mark.parametrize("block_size, page_stride_rows", [
+    (64, 80),
+    (576, 12240),
+])
+@pytest.mark.parametrize("dtype", [torch.bfloat16], ids=format_tc)
+@pytest.mark.parametrize("is_casual", [False, True])
+@torch.inference_mode()
+def test_varlen_paged_kv_unaligned_page_stride(
+    seq_lens: list[tuple[int, int]],
+    num_heads: tuple[int, int],
+    head_size: int,
+    block_size: int,
+    page_stride_rows: int,
+    dtype: torch.dtype,
+    is_casual: bool,
+) -> None:
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(7)
+
+    num_seqs = len(seq_lens)
+    query_lens = [x[0] for x in seq_lens]
+    kv_lens = [x[1] for x in seq_lens]
+    num_query_heads, num_kv_heads = num_heads
+    max_query_len = max(query_lens)
+    max_kv_len = max(kv_lens)
+    scale = head_size**-0.5
+
+    max_num_blocks_per_seq = (max_kv_len + block_size - 1) // block_size
+    blocks_needed = sum((kv_len + block_size - 1) // block_size
+                        for kv_len in kv_lens)
+    num_blocks = blocks_needed + 8
+
+    # One row holds K and V of every KV head; pages are padded to
+    # `page_stride_rows` rows.
+    row = num_kv_heads * 2 * head_size
+    pool = torch.randn(num_blocks * page_stride_rows * row, dtype=dtype)
+    kv_cache = torch.as_strided(
+        pool, (num_blocks, block_size, num_kv_heads, 2 * head_size),
+        (page_stride_rows * row, row, 2 * head_size, 1))
+    key_cache, value_cache = kv_cache.split(head_size, dim=-1)
+    assert key_cache.stride(0) // key_cache.stride(1) == page_stride_rows
+
+    query = torch.randn(sum(query_lens),
+                        num_query_heads,
+                        head_size,
+                        dtype=dtype)
+    cu_query_lens = torch.tensor([0] + query_lens,
+                                 dtype=torch.int32).cumsum(dim=0,
+                                                           dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+
+    # Scatter the logical blocks over the pool, so that high physical blocks
+    # are read.
+    perm = torch.randperm(num_blocks, device="cpu")[:blocks_needed]
+    block_tables = torch.zeros((num_seqs, max_num_blocks_per_seq),
+                               dtype=torch.int32)
+    pos = 0
+    for i, kv_len in enumerate(kv_lens):
+        n = (kv_len + block_size - 1) // block_size
+        block_tables[i, :n] = perm[pos:pos + n].to(torch.int32)
+        pos += n
+
+    output = flash_attn_varlen_func(query,
+                                    key_cache,
+                                    value_cache,
+                                    max_query_len,
+                                    cu_query_lens,
+                                    max_kv_len,
+                                    seqused_k=seq_k,
+                                    softmax_scale=scale,
+                                    causal=is_casual,
+                                    block_table=block_tables,
+                                    window_size=(-1, -1),
+                                    s_aux=None)
+
+    ref_output = ref_paged_attn(query=query.contiguous(),
+                                key_cache=key_cache.contiguous(),
+                                value_cache=value_cache.contiguous(),
+                                query_lens=query_lens,
+                                kv_lens=kv_lens,
+                                block_tables=block_tables,
+                                scale=scale,
+                                casual=is_casual,
+                                is_paged=True,
+                                window_size_left=-1,
+                                window_size_right=-1,
+                                dtype=dtype)
+    max_diff = torch.max(torch.abs(output.float() - ref_output.float()))
+    torch.testing.assert_close(output,
+                               ref_output,
+                               atol=2e-2,
+                               rtol=1e-2,
+                               msg=f"max abs diff: {max_diff}")
+    torch.xpu.empty_cache()
+
+
 @pytest.mark.parametrize("seq_lens", [[(1, 523), (1, 37), (1, 2011)]])
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
 @pytest.mark.parametrize("head_size", [64, 128])
