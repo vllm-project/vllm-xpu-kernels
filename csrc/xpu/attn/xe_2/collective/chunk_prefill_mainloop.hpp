@@ -251,6 +251,22 @@ struct FMHAFwdMainloop<
     return true;
   }
 
+  // A page stride that is not a whole number of K tiles cannot be expressed
+  // as a tile offset from the cache base. Such pages are addressed through
+  // one 2D-block surface per page (see the surface split in operator()).
+  CUTLASS_HOST_DEVICE static bool needs_page_surfaces(Params const& p) {
+    constexpr int tile_k = get<1>(TileShapeQK{});
+    return PagedKV && p.page_stride_elements % tile_k != 0;
+  }
+
+  // Tile-index stride between consecutive physical pages: the page stride in
+  // tiles, or the page size in tiles when every page has its own surface.
+  CUTLASS_DEVICE int page_tile_stride() const {
+    constexpr int tile_k = get<1>(TileShapeQK{});
+    return needs_page_surfaces(params) ? params.page_size / tile_k
+                                       : params.page_stride_elements / tile_k;
+  }
+
   CUTLASS_DEVICE int get_paged_idx(int K, int idx_b) {
     int tiles_per_page = params.page_size / get<1>(TileShapeQK{});
     int b_offset = idx_b * params.max_pages_per_seq;
@@ -262,8 +278,7 @@ struct FMHAFwdMainloop<
     }
 
     int block_idx = params.ptr_page_table[b_offset + page_local_idx];
-    int page_stride_tiles = params.page_stride_elements / get<1>(TileShapeQK{});
-    return block_idx * page_stride_tiles + K % tiles_per_page;
+    return block_idx * page_tile_stride() + K % tiles_per_page;
   }
 
   template <bool has_large_surface, typename QVCoord>
@@ -373,15 +388,27 @@ struct FMHAFwdMainloop<
 
     if constexpr (has_large_surface) {
       constexpr int kXeMaxSurfaceRows = 1 << 24;
+      // Rows between the bases of consecutive sub-surfaces.
+      [[maybe_unused]] int64_t surf_shift_rows = 0;
       if constexpr (PagedKV) {
-        int page_stride_tiles = params.page_stride_elements / tile_k;
-        int blocks_per_surface =
-            kXeMaxSurfaceRows / params.page_stride_elements;
-        if (blocks_per_surface < 1) {
-          blocks_per_surface = 1;
+        if (needs_page_surfaces(params)) {
+          // Pages do not start on a tile boundary, so give every page its
+          // own surface, based at the page and one page tall. Tile indices
+          // then count tiles within the page (see page_tile_stride()).
+          tiles_per_surface = params.page_size / tile_k;
+          rows_per_surface = params.page_size;
+          surf_shift_rows = params.page_stride_elements;
+        } else {
+          int page_stride_tiles = params.page_stride_elements / tile_k;
+          int blocks_per_surface =
+              kXeMaxSurfaceRows / params.page_stride_elements;
+          if (blocks_per_surface < 1) {
+            blocks_per_surface = 1;
+          }
+          tiles_per_surface = blocks_per_surface * page_stride_tiles;
+          rows_per_surface = tiles_per_surface * tile_k;
+          surf_shift_rows = rows_per_surface;
         }
-        tiles_per_surface = blocks_per_surface * page_stride_tiles;
-        rows_per_surface = tiles_per_surface * tile_k;
       }
 
       // Build the (rank-2) K/V surface 0. Surface 0 keeps the original base
@@ -391,10 +418,10 @@ struct FMHAFwdMainloop<
       if constexpr (PagedKV) {
         k_rows0 =
             k_rows_total < rows_per_surface ? k_rows_total : rows_per_surface;
-        k_surf_shift = int64_t(rows_per_surface) * get<0>(K_2D.stride());
+        k_surf_shift = surf_shift_rows * get<0>(K_2D.stride());
         v_cols0 =
             v_cols_total < rows_per_surface ? v_cols_total : rows_per_surface;
-        v_surf_shift = int64_t(rows_per_surface) * get<1>(V_2D.stride());
+        v_surf_shift = surf_shift_rows * get<1>(V_2D.stride());
       } else {
         k_rows0 = k_rows_total;
         v_cols0 = v_cols_total;
@@ -933,6 +960,19 @@ struct DecodeFwdMainloop<
     return true;
   }
 
+  // See FMHAFwdMainloop::needs_page_surfaces.
+  CUTLASS_HOST_DEVICE static bool needs_page_surfaces(Params const& p) {
+    constexpr int tile_k = get<1>(TileShapeQK{});
+    return PagedKV && p.page_stride_elements % tile_k != 0;
+  }
+
+  // See FMHAFwdMainloop::page_tile_stride.
+  CUTLASS_DEVICE int page_tile_stride() const {
+    constexpr int tile_k = get<1>(TileShapeQK{});
+    return needs_page_surfaces(params) ? params.page_size / tile_k
+                                       : params.page_stride_elements / tile_k;
+  }
+
   template <bool has_large_surface, typename QVCoord>
   CUTLASS_DEVICE void operator()(
       TensorQ2D const& Q_2D,  // (q,d)
@@ -1036,15 +1076,27 @@ struct DecodeFwdMainloop<
 
     if constexpr (has_large_surface) {
       constexpr int kXeMaxSurfaceRows = 1 << 24;
+      // Rows between the bases of consecutive sub-surfaces.
+      [[maybe_unused]] int64_t surf_shift_rows = 0;
       if constexpr (PagedKV) {
-        int page_stride_tiles = params.page_stride_elements / tile_k;
-        int blocks_per_surface =
-            kXeMaxSurfaceRows / params.page_stride_elements;
-        if (blocks_per_surface < 1) {
-          blocks_per_surface = 1;
+        if (needs_page_surfaces(params)) {
+          // Pages do not start on a tile boundary, so give every page its
+          // own surface, based at the page and one page tall. Tile indices
+          // then count tiles within the page (see page_tile_stride()).
+          tiles_per_surface = params.page_size / tile_k;
+          rows_per_surface = params.page_size;
+          surf_shift_rows = params.page_stride_elements;
+        } else {
+          int page_stride_tiles = params.page_stride_elements / tile_k;
+          int blocks_per_surface =
+              kXeMaxSurfaceRows / params.page_stride_elements;
+          if (blocks_per_surface < 1) {
+            blocks_per_surface = 1;
+          }
+          tiles_per_surface = blocks_per_surface * page_stride_tiles;
+          rows_per_surface = tiles_per_surface * tile_k;
+          surf_shift_rows = rows_per_surface;
         }
-        tiles_per_surface = blocks_per_surface * page_stride_tiles;
-        rows_per_surface = tiles_per_surface * tile_k;
       }
 
       // Build the (rank-2) K/V surface 0. Surface 0 keeps the original base
@@ -1054,10 +1106,10 @@ struct DecodeFwdMainloop<
       if constexpr (PagedKV) {
         k_rows0 =
             k_rows_total < rows_per_surface ? k_rows_total : rows_per_surface;
-        k_surf_shift = int64_t(rows_per_surface) * get<0>(K_2D.stride());
+        k_surf_shift = surf_shift_rows * get<0>(K_2D.stride());
         v_cols0 =
             v_cols_total < rows_per_surface ? v_cols_total : rows_per_surface;
-        v_surf_shift = int64_t(rows_per_surface) * get<1>(V_2D.stride());
+        v_surf_shift = surf_shift_rows * get<1>(V_2D.stride());
       } else {
         k_rows0 = k_rows_total;
         v_cols0 = v_cols_total;
@@ -1149,7 +1201,7 @@ struct DecodeFwdMainloop<
 
     // PagedKV
     int tiles_per_page = params.page_size / get<1>(TileShapeQK{});
-    int page_stride_tiles = params.page_stride_elements / get<1>(TileShapeQK{});
+    int page_stride_tiles = page_tile_stride();
     int tile_idx = blk_k0;
     int b_offset = idx_b * params.max_pages_per_seq;
     if constexpr (PagedKV) {
@@ -1350,6 +1402,10 @@ struct DecodeFwdMainloop<
               params.ptr_page_table[b_offset + next_page_local_idx];
           next_tile_idx = next_block_idx * page_stride_tiles +
                           next_tile_idx % tiles_per_page;
+        } else if (needs_page_surfaces(params)) {
+          // Past the last page: stay on the current tile, since with one
+          // surface per page there may be no physical page to prefetch.
+          next_tile_idx = tile_idx;
         } else {
           // set to last page
           next_tile_idx = params.max_pages_per_seq * tiles_per_page - 1;
