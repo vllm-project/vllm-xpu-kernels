@@ -94,6 +94,11 @@ struct chunk_prefill_args_t {
   int page_stride_elements = 0;
   // Per-sequence mask: nonzero = causal, zero = bidirectional.
   const int* dynamic_causal = nullptr;
+  // [total_q, 2] inclusive key range of each query token, or (-1, -1).
+  // Only read by the local-mask kernels.
+  const int* bidir_range = nullptr;
+  // Keep the bidirectional ranges inside the sliding window.
+  bool bidir_clamp = false;
 };
 
 template <class FMHAKernel, bool isVarLen>
@@ -195,7 +200,9 @@ struct KernelLauncher {
          args.softmax_lse,
          args.lse_stride,
          static_cast<const bool*>(args.is_prefill),
-         args.dynamic_causal},
+         args.dynamic_causal,
+         args.bidir_range,
+         args.bidir_clamp},
         {args.sm_scale,
          args.k_scale,
          args.v_scale,

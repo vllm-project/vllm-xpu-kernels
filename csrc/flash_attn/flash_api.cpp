@@ -181,7 +181,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
     bool mix_batch,
     std::optional<at::Tensor>& splits_per_seq,
     std::optional<at::Tensor>& work_list,
-    std::optional<const at::Tensor>& dynamic_causal) {
+    std::optional<const at::Tensor>& dynamic_causal,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   auto q_type = q.scalar_type();
   auto k_type = k.scalar_type();
   bool q_is_fp8 = q_type == at::ScalarType::Float8_e5m2 ||
@@ -216,6 +218,26 @@ std::vector<at::Tensor> mha_varlen_fwd(
   CHECK_STRIDE_ALIGNMENT(k);
   CHECK_STRIDE_ALIGNMENT(v);
   TORCH_CHECK(q.dim() == 3, "query must be in ragged format");
+
+  // Row i: inclusive key range [start, end] holding query token i, or (-1, -1).
+  if (bidir_range.has_value()) {
+    const at::Tensor& range = *bidir_range;
+    CHECK_DEVICE(range);
+    CHECK_CONTIGUOUS(range);
+    TORCH_CHECK(
+        range.device() == q.device(),
+        "bidir_range must be on the same device as q");
+    TORCH_CHECK(
+        range.scalar_type() == torch::kInt32,
+        "bidir_range must have dtype torch.int32");
+    TORCH_CHECK(
+        range.dim() == 2 && range.size(1) == 2 && range.size(0) >= q.size(0),
+        "bidir_range must be [num_query_tokens, 2]");
+    TORCH_CHECK(is_causal, "bidir_range requires is_causal=true");
+    TORCH_CHECK(
+        !dynamic_causal.has_value(),
+        "bidir_range cannot be combined with dynamic_causal");
+  }
 
   at::Tensor block_table;
   bool is_paged = block_table_.has_value();
@@ -289,7 +311,11 @@ std::vector<at::Tensor> mha_varlen_fwd(
   }
 
   at::Tensor seqlens_k = is_paged ? *seqused_k : cu_seqlens_k;
-  bool is_prefill_only = (!mix_batch && max_seqlen_q > 1) | !is_paged;
+  // Ranges add no keys to decode rows, except unclamped ones left of a window.
+  bool bidir_extends_window =
+      bidir_range.has_value() && is_local && !bidir_clamp;
+  bool is_prefill_only =
+      (!mix_batch && max_seqlen_q > 1) | !is_paged | bidir_extends_window;
 
   if (is_prefill_only) {
     if (!out_.has_value()) {
@@ -325,7 +351,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
         is_sink,
         softmax_lse_opt,
         no_mask,
-        dynamic_causal);
+        dynamic_causal,
+        bidir_range,
+        bidir_clamp);
   } else if (max_seqlen_q > 1) {
     if (!out_.has_value()) {
       // For fp8 query the output cannot be fp8; default to fp16 (matches the
@@ -364,7 +392,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
         is_sink,
         softmax_lse_opt,
         is_prefill_opt,
-        dynamic_causal);
+        dynamic_causal,
+        bidir_range,
+        bidir_clamp);
 
     // Paged decode: processes only decode batches (skips prefill)
     int eff_window_left =
@@ -538,8 +568,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "bool is_causal, int window_size_left, int window_size_right, float "
       "softcap, bool return_softmax, "
       "Generator? gen, int? num_splits, bool mix_batch, Tensor? "
-      "splits_per_seq, Tensor? work_list, Tensor? dynamic_causal=None) -> "
-      "Tensor[]");
+      "splits_per_seq, Tensor? work_list, Tensor? dynamic_causal=None, "
+      "Tensor? bidir_range=None, bool bidir_clamp=False) -> Tensor[]");
   ops.impl(
       "varlen_fwd",
       torch::kXPU,
