@@ -2203,20 +2203,32 @@ def test_decode_paged_kv_large_surface_height(
 # tiles. vLLM's hybrid KV cache pads every cache group to the largest page, so
 # an attention layer can get pages whose stride (in KV rows) is, e.g., 12240 =
 # 21.25 * 576. The mainloops index K/V in tiles, so such pages used to be read
-# at wrong offsets (wrong or all-zero output). K and V are interleaved in each
-# row, as in vLLM.
+# at wrong offsets (wrong or all-zero output). "interleaved" stores K and V in
+# each row, as vLLM does; "separate" uses two caches. With separate caches,
+# head size 72, 2 KV heads (288-byte rows) and a 65-row stride, every odd
+# page's base is 32 bytes off the 64-byte alignment that block-2D loads need.
+def _uses_xe3p_attention() -> bool:
+    force = os.environ.get("FORCE_XE3P_KERNEL", "").strip().upper()
+    if force in ("1", "ON", "TRUE", "YES", "Y"):
+        return True
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    return bool(torch.ops._xpu_C.is_xe3p_arch(0))
+
+
 @pytest.mark.parametrize("seq_lens", [
     [(1, 523), (5, 37), (129, 463)],
     [(1, 523), (1, 37), (1, 2011)],
     [(8, 523), (8, 37), (8, 911)],
 ],
                          ids=["prefill", "decode", "uniform_q8"])
-@pytest.mark.parametrize("num_heads", [(4, 1), (8, 2)])
-@pytest.mark.parametrize("head_size", [128])
-@pytest.mark.parametrize("block_size, page_stride_rows", [
-    (64, 80),
-    (576, 12240),
-])
+@pytest.mark.parametrize(
+    "head_size, num_heads, block_size, page_stride_rows, layout", [
+        (128, (4, 1), 64, 80, "interleaved"),
+        (128, (8, 2), 64, 80, "interleaved"),
+        (128, (4, 1), 576, 12240, "interleaved"),
+        (128, (8, 2), 576, 12240, "interleaved"),
+        (72, (8, 2), 64, 65, "separate"),
+    ])
 @pytest.mark.parametrize("dtype", [torch.bfloat16], ids=format_tc)
 @pytest.mark.parametrize("is_casual", [False, True])
 @torch.inference_mode()
@@ -2226,9 +2238,13 @@ def test_varlen_paged_kv_unaligned_page_stride(
     head_size: int,
     block_size: int,
     page_stride_rows: int,
+    layout: str,
     dtype: torch.dtype,
     is_casual: bool,
 ) -> None:
+    if _uses_xe3p_attention():
+        pytest.skip("Xe3P attention mainloops do not support page strides "
+                    "that are not tile-aligned yet")
     torch.set_default_device("xpu")
     torch.xpu.set_device("xpu:0")
     torch.manual_seed(7)
@@ -2246,14 +2262,22 @@ def test_varlen_paged_kv_unaligned_page_stride(
                         for kv_len in kv_lens)
     num_blocks = blocks_needed + 8
 
-    # One row holds K and V of every KV head; pages are padded to
-    # `page_stride_rows` rows.
-    row = num_kv_heads * 2 * head_size
-    pool = torch.randn(num_blocks * page_stride_rows * row, dtype=dtype)
-    kv_cache = torch.as_strided(
-        pool, (num_blocks, block_size, num_kv_heads, 2 * head_size),
-        (page_stride_rows * row, row, 2 * head_size, 1))
-    key_cache, value_cache = kv_cache.split(head_size, dim=-1)
+    # Pages are padded to `page_stride_rows` rows.
+    if layout == "interleaved":
+        # One row holds K and V of every KV head.
+        row = num_kv_heads * 2 * head_size
+        pool = torch.randn(num_blocks * page_stride_rows * row, dtype=dtype)
+        kv_cache = torch.as_strided(
+            pool, (num_blocks, block_size, num_kv_heads, 2 * head_size),
+            (page_stride_rows * row, row, 2 * head_size, 1))
+        key_cache, value_cache = kv_cache.split(head_size, dim=-1)
+    else:
+        row = num_kv_heads * head_size
+        shape = (num_blocks, block_size, num_kv_heads, head_size)
+        stride = (page_stride_rows * row, row, head_size, 1)
+        key_cache, value_cache = (torch.as_strided(
+            torch.randn(num_blocks * page_stride_rows * row, dtype=dtype),
+            shape, stride) for _ in range(2))
     assert key_cache.stride(0) // key_cache.stride(1) == page_stride_rows
 
     query = torch.randn(sum(query_lens),

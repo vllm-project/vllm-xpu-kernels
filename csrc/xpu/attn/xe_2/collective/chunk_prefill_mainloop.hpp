@@ -356,6 +356,9 @@ struct FMHAFwdMainloop<
     [[maybe_unused]] int64_t k_surf_shift = 0;
     [[maybe_unused]] int64_t v_surf_shift = 0;
     [[maybe_unused]] int k_pre_surf = -1;
+    // X shifts of the current sub-surfaces (see make_k_surface/make_v_surface).
+    [[maybe_unused]] int x_shift_k_surf = x_shift_k;
+    [[maybe_unused]] int x_shift_v_surf = x_shift_v;
 
     // Lazily materialize an arbitrary overflow sub-surface `surf` (>= 1). The
     // base is shifted by `surf` full surfaces and the height/width is the real
@@ -363,16 +366,21 @@ struct FMHAFwdMainloop<
     // the cache. These are only ever built inside the K loop's cold branch, so
     // supporting any number of sub-surfaces adds at most one live descriptor
     // and the common path keeps its original register/descriptor footprint.
+    // A sub-surface is realigned from its own (unaligned) base, since a shift
+    // that is not a multiple of 64 bytes (e.g. one surface per page) would
+    // otherwise misalign it; its X shift is recorded for its coordinates.
     [[maybe_unused]] auto make_k_surface = [&](int surf) {
       int64_t rem = int64_t(k_rows_total) - int64_t(surf) * rows_per_surface;
       int rows = rem > rows_per_surface ? rows_per_surface : int(rem);
       if (rows < 1) {
         rows = 1;
       }
-      return make_tensor(
-          K_2D_al.data() + int64_t(surf) * k_surf_shift,
-          make_layout(
-              make_shape(rows, get<1>(K_2D_al.shape())), K_2D_al.stride()));
+      return align_block_2d_base<1>(
+          make_tensor(
+              K_2D.data() + int64_t(surf) * k_surf_shift,
+              make_layout(
+                  make_shape(rows, get<1>(K_2D.shape())), K_2D.stride())),
+          x_shift_k_surf);
     };
     [[maybe_unused]] auto make_v_surface = [&](int surf) {
       int64_t rem = int64_t(v_cols_total) - int64_t(surf) * rows_per_surface;
@@ -380,10 +388,12 @@ struct FMHAFwdMainloop<
       if (cols < 1) {
         cols = 1;
       }
-      return make_tensor(
-          V_2D_al.data() + int64_t(surf) * v_surf_shift,
-          make_layout(
-              make_shape(get<0>(V_2D_al.shape()), cols), V_2D_al.stride()));
+      return align_block_2d_base<0>(
+          make_tensor(
+              V_2D.data() + int64_t(surf) * v_surf_shift,
+              make_layout(
+                  make_shape(get<0>(V_2D.shape()), cols), V_2D.stride())),
+          x_shift_v_surf);
     };
 
     if constexpr (has_large_surface) {
@@ -563,10 +573,10 @@ struct FMHAFwdMainloop<
 
         Tensor cK_n = make_shifted_identity_tensor<1>(
             make_shape(get<0>(K_2D_n.shape()), get<1>(K_2D.shape())),
-            x_shift_k);  // (k,d)
+            x_shift_k_surf);  // (k,d)
         Tensor cV_n = make_shifted_identity_tensor<0>(
             make_shape(get<0>(V_2D.shape()), get<1>(V_2D_n.shape())),
-            x_shift_v);  // (v,k)
+            x_shift_v_surf);  // (v,k)
 
         Tensor gK_n = local_tile(
             cK_n,
@@ -1044,6 +1054,9 @@ struct DecodeFwdMainloop<
     [[maybe_unused]] int64_t k_surf_shift = 0;
     [[maybe_unused]] int64_t v_surf_shift = 0;
     [[maybe_unused]] int k_pre_surf = -1;
+    // X shifts of the current sub-surfaces (see make_k_surface/make_v_surface).
+    [[maybe_unused]] int x_shift_k_surf = x_shift_k;
+    [[maybe_unused]] int x_shift_v_surf = x_shift_v;
 
     // Lazily materialize an arbitrary overflow sub-surface `surf` (>= 1). The
     // base is shifted by `surf` full surfaces and the height/width is the real
@@ -1051,16 +1064,21 @@ struct DecodeFwdMainloop<
     // the cache. These are only ever built inside the K loop's cold branch, so
     // supporting any number of sub-surfaces adds at most one live descriptor
     // and the common path keeps its original register/descriptor footprint.
+    // A sub-surface is realigned from its own (unaligned) base, since a shift
+    // that is not a multiple of 64 bytes (e.g. one surface per page) would
+    // otherwise misalign it; its X shift is recorded for its coordinates.
     [[maybe_unused]] auto make_k_surface = [&](int surf) {
       int64_t rem = int64_t(k_rows_total) - int64_t(surf) * rows_per_surface;
       int rows = rem > rows_per_surface ? rows_per_surface : int(rem);
       if (rows < 1) {
         rows = 1;
       }
-      return make_tensor(
-          K_2D_al.data() + int64_t(surf) * k_surf_shift,
-          make_layout(
-              make_shape(rows, get<1>(K_2D_al.shape())), K_2D_al.stride()));
+      return align_block_2d_base<1>(
+          make_tensor(
+              K_2D.data() + int64_t(surf) * k_surf_shift,
+              make_layout(
+                  make_shape(rows, get<1>(K_2D.shape())), K_2D.stride())),
+          x_shift_k_surf);
     };
     [[maybe_unused]] auto make_v_surface = [&](int surf) {
       int64_t rem = int64_t(v_cols_total) - int64_t(surf) * rows_per_surface;
@@ -1068,10 +1086,12 @@ struct DecodeFwdMainloop<
       if (cols < 1) {
         cols = 1;
       }
-      return make_tensor(
-          V_2D_al.data() + int64_t(surf) * v_surf_shift,
-          make_layout(
-              make_shape(get<0>(V_2D_al.shape()), cols), V_2D_al.stride()));
+      return align_block_2d_base<0>(
+          make_tensor(
+              V_2D.data() + int64_t(surf) * v_surf_shift,
+              make_layout(
+                  make_shape(get<0>(V_2D.shape()), cols), V_2D.stride())),
+          x_shift_v_surf);
     };
 
     if constexpr (has_large_surface) {
@@ -1239,10 +1259,10 @@ struct DecodeFwdMainloop<
 
         Tensor cK_n = make_shifted_identity_tensor<1>(
             make_shape(get<0>(K_2D_n.shape()), get<1>(K_2D.shape())),
-            x_shift_k);  // (k,d)
+            x_shift_k_surf);  // (k,d)
         Tensor cV_n = make_shifted_identity_tensor<0>(
             make_shape(get<0>(V_2D.shape()), get<1>(V_2D_n.shape())),
-            x_shift_v);  // (v,k)
+            x_shift_v_surf);  // (v,k)
 
         Tensor gK_n = local_tile(
             cK_n,
