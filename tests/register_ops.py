@@ -74,9 +74,16 @@ def silu_and_mul(out: torch.Tensor, input: torch.Tensor) -> None:
     torch.ops._C.silu_and_mul(out, input)
 
 
-def silu_and_mul_quant(out: torch.Tensor, input: torch.Tensor,
-                       scale: torch.Tensor) -> None:
-    torch.ops._C.silu_and_mul_quant(out, input, scale)
+def silu_and_mul_quant(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        scale: torch.Tensor,
+        num_valid_tokens: Optional[torch.Tensor] = None) -> None:
+    if num_valid_tokens is None:
+        torch.ops._C.silu_and_mul_quant(out, input, scale)
+    else:
+        torch.ops._C.masked_silu_and_mul_quant(out, input, scale,
+                                               num_valid_tokens)
 
 
 def silu_and_mul_per_block_quant(
@@ -85,6 +92,7 @@ def silu_and_mul_per_block_quant(
     quant_dtype: torch.dtype,
     scale_ub: Optional[torch.Tensor] = None,
     is_scale_transposed: bool = False,
+    num_valid_tokens: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused SiLU+Mul + per-group dynamic quantization.
 
@@ -95,6 +103,10 @@ def silu_and_mul_per_block_quant(
         scale_ub: optional scale upper-bound for FP8 output
         is_scale_transposed: if True, scales are stored as
             [num_groups, num_tokens] (column-major) rather than row-major
+        num_valid_tokens: optional one-element int32 tensor; when set, the
+            masked op writes only the first num_valid_tokens rows. The outputs
+            then start out filled with 7 (out bytes) and -1.0 (scales) so
+            tests can check the remaining rows stay untouched.
 
     Returns:
         (out, scales): out [num_tokens, hidden_size] in quant_dtype,
@@ -116,6 +128,13 @@ def silu_and_mul_per_block_quant(
         scales = torch.empty((num_tokens, num_groups),
                              device=input.device,
                              dtype=torch.float32)
+    if num_valid_tokens is not None:
+        out.view(torch.uint8).fill_(7)
+        scales.fill_(-1.0)
+        torch.ops._C.masked_silu_and_mul_per_block_quant(
+            out, input, scales, group_size, num_valid_tokens, scale_ub,
+            is_scale_transposed)
+        return out, scales
 
     torch.ops._C.silu_and_mul_per_block_quant(out, input, scales, group_size,
                                               scale_ub, is_scale_transposed)
@@ -153,6 +172,39 @@ def situ_and_mul(
     linear_beta: float = -1.0,
 ) -> None:
     torch.ops._C.situ_and_mul(out, input, beta, linear_beta)
+
+
+def fused_gelu_mxfp8_quant(
+    input: torch.Tensor,
+    quant_dtype: torch.dtype = torch.float8_e4m3fn,
+    approximate: str = "none",
+    is_scale_transposed: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dense GELU + 32-element-group MXFP8 quantization.
+
+    input/out: [num_tokens, hidden_size]
+    scales: logical [num_tokens, hidden_size // 32], float8_e8m0fnu
+    """
+    assert input.ndim == 2
+    num_tokens, hidden_size = input.shape
+    assert hidden_size % 32 == 0
+    num_groups = hidden_size // 32
+
+    out = torch.empty((num_tokens, hidden_size),
+                      device=input.device,
+                      dtype=quant_dtype)
+    if is_scale_transposed:
+        scales = torch.empty((num_groups, num_tokens),
+                             device=input.device,
+                             dtype=torch.float8_e8m0fnu).t()
+    else:
+        scales = torch.empty((num_tokens, num_groups),
+                             device=input.device,
+                             dtype=torch.float8_e8m0fnu)
+
+    torch.ops._C.fused_gelu_mxfp8_quant(
+        out, input, scales, 32, approximate, is_scale_transposed)
+    return out, scales
 
 
 def fatrelu_and_mul(out: torch.Tensor, input: torch.Tensor,
@@ -316,6 +368,7 @@ def dequantize_and_gather_k_cache(
     block_table: torch.Tensor,
     block_size: int,
     offset: int,
+    bytes_per_token: int = -1,
 ) -> None:
     torch.ops._C_cache_ops.dequantize_and_gather_k_cache(
         out,
@@ -325,6 +378,7 @@ def dequantize_and_gather_k_cache(
         block_table,
         block_size,
         offset,
+        bytes_per_token,
     )
 
 
@@ -861,4 +915,96 @@ def ngram_compute_n_gram_ids(
         row_indices,
         column_starts,
         n_gram_ids,
+    )
+
+
+def persistent_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    k: int,
+    max_seq_len: int,
+) -> None:
+    torch.ops._C.persistent_topk(
+        logits,
+        lengths,
+        output,
+        workspace,
+        k,
+        max_seq_len,
+    )
+
+
+def topk_transform_ragged(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_indices: torch.Tensor,
+    out_offsets: torch.Tensor,
+    row_starts=None,
+) -> None:
+    torch.ops._C.topk_transform_ragged(
+        scores, seq_lens, out_indices, out_offsets, row_starts
+    )
+
+
+def topk_transform_paged(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table,
+    out_indices: torch.Tensor,
+    page_size: int,
+    out_raw_indices=None,
+) -> None:
+    torch.ops._C.topk_transform_paged(
+        scores, seq_lens, page_table, out_indices, page_size, out_raw_indices
+    )
+
+
+def topk_transform_sparse(
+    logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    out_indices: torch.Tensor,
+    block_size: int,
+) -> None:
+    torch.ops._C.topk_transform_sparse(
+        logits, valid_lens, blocks, out_indices, block_size
+    )
+
+
+def dsa_topk_paged(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table,
+    out_indices: torch.Tensor,
+    page_size: int,
+    out_raw_indices=None,
+) -> None:
+    torch.ops._C.dsa_topk_paged(
+        scores, seq_lens, page_table, out_indices, page_size, out_raw_indices
+    )
+
+
+def dsa_topk_ragged(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_indices: torch.Tensor,
+    out_offsets: torch.Tensor,
+    row_starts=None,
+) -> None:
+    torch.ops._C.dsa_topk_ragged(
+        scores, seq_lens, out_indices, out_offsets, row_starts
+    )
+
+
+def dsa_topk_sparse(
+    logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    out_indices: torch.Tensor,
+    block_size: int,
+) -> None:
+    torch.ops._C.dsa_topk_sparse(
+        logits, valid_lens, blocks, out_indices, block_size
     )

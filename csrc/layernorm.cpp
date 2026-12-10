@@ -6,11 +6,12 @@
 #include "utils.h"
 #include "dispatch_utils.h"
 #include "quantization/utils.h"
+#include "sycl_launch.h"
 
 namespace vllm {
 
 template <typename scalar_t, int NUM_DIMS, int VEC_SIZE, bool HasWeight>
-class rms_norm_kernel {
+class rms_norm_kernel : public vllm::xpu::SyclKernelScratchConvention {
  public:
   rms_norm_kernel(
       scalar_t* out_,
@@ -25,7 +26,6 @@ class rms_norm_kernel {
       const float epsilon_,
       const int num_tokens_,
       const int hidden_size_,
-      sycl::local_accessor<float, 1> s_variance_,
       const float weight_bias_ = 0.0f)
       : out(out_),
         input(input_),
@@ -39,13 +39,17 @@ class rms_norm_kernel {
         epsilon(epsilon_),
         num_tokens(num_tokens_),
         hidden_size(hidden_size_),
-        weight_bias(weight_bias_),
-        s_variance(s_variance_) {}
+        weight_bias(weight_bias_) {}
 
-  void operator() [[sycl::reqd_sub_group_size(32)]] (
-      const sycl::nd_item<3>& item_ct1) const {
-    float* s_variance_ptr =
-        s_variance.template get_multi_ptr<sycl::access::decorated::no>().get();
+  size_t sycl_ker_scratch_bytes() const { return sizeof(float); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item_ct1) const {
+    float* s_variance_ptr = vllm::xpu::scratch_ptr<float>();
     float variance = 0.0f;
 
     const scalar_t* input_row;
@@ -149,11 +153,11 @@ class rms_norm_kernel {
   const int num_tokens;
   const int hidden_size;
   const float weight_bias;
-  sycl::local_accessor<float, 1> s_variance;
 };
 
 template <typename scalar_t, int NUM_DIMS, bool HasWeight>
-class rms_norm_kernel<scalar_t, NUM_DIMS, 0, HasWeight> {
+class rms_norm_kernel<scalar_t, NUM_DIMS, 0, HasWeight>
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   rms_norm_kernel(
       scalar_t* out_,
@@ -168,7 +172,6 @@ class rms_norm_kernel<scalar_t, NUM_DIMS, 0, HasWeight> {
       const float epsilon_,
       const int num_tokens_,
       const int hidden_size_,
-      sycl::local_accessor<float, 1> s_variance_,
       const float weight_bias_ = 0.0f)
       : out(out_),
         input(input_),
@@ -182,13 +185,17 @@ class rms_norm_kernel<scalar_t, NUM_DIMS, 0, HasWeight> {
         epsilon(epsilon_),
         num_tokens(num_tokens_),
         hidden_size(hidden_size_),
-        weight_bias(weight_bias_),
-        s_variance(s_variance_) {}
+        weight_bias(weight_bias_) {}
 
-  void operator() [[sycl::reqd_sub_group_size(32)]] (
-      const sycl::nd_item<3>& item_ct1) const {
-    float* s_variance_ptr =
-        s_variance.template get_multi_ptr<sycl::access::decorated::no>().get();
+  size_t sycl_ker_scratch_bytes() const { return sizeof(float); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item_ct1) const {
+    float* s_variance_ptr = vllm::xpu::scratch_ptr<float>();
     float variance = 0.0f;
 
     const scalar_t* input_row;
@@ -270,7 +277,6 @@ class rms_norm_kernel<scalar_t, NUM_DIMS, 0, HasWeight> {
   const int num_tokens;
   const int hidden_size;
   const float weight_bias;
-  sycl::local_accessor<float, 1> s_variance;
 };
 
 // Multi-row kernel: each work-group processes ROWS_PER_WG rows.
@@ -283,7 +289,8 @@ template <
     int VEC_SIZE,
     int ROWS_PER_WG,
     bool HasWeight>
-class rms_norm_multi_row_kernel {
+class rms_norm_multi_row_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   rms_norm_multi_row_kernel(
       scalar_t* out_,
@@ -298,7 +305,6 @@ class rms_norm_multi_row_kernel {
       const float epsilon_,
       const int num_tokens_,
       const int hidden_size_,
-      sycl::local_accessor<float, 1> s_variance_,
       const float weight_bias_ = 0.0f)
       : out(out_),
         input(input_),
@@ -312,11 +318,16 @@ class rms_norm_multi_row_kernel {
         epsilon(epsilon_),
         num_tokens(num_tokens_),
         hidden_size(hidden_size_),
-        weight_bias(weight_bias_),
-        s_variance(s_variance_) {}
+        weight_bias(weight_bias_) {}
 
-  void operator() [[sycl::reqd_sub_group_size(32)]] (
-      const sycl::nd_item<3>& item_ct1) const {
+  size_t sycl_ker_scratch_bytes() const { return ROWS_PER_WG * sizeof(float); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item_ct1) const {
     // dim 0 = row within work-group, dim 2 = column work-item
     const int row_in_wg = item_ct1.get_local_id(0);
     const int col_id = item_ct1.get_local_id(2);
@@ -327,8 +338,7 @@ class rms_norm_multi_row_kernel {
     const int global_row = item_ct1.get_group(2) * ROWS_PER_WG + row_in_wg;
 
     // s_variance layout: one float per row in the work-group
-    float* s_variance_ptr =
-        s_variance.template get_multi_ptr<sycl::access::decorated::no>().get();
+    float* s_variance_ptr = vllm::xpu::scratch_ptr<float>();
 
     const scalar_t* input_row;
     // batch_idx selects the weight row for a 2D (stacked) weight; unused
@@ -435,7 +445,6 @@ class rms_norm_multi_row_kernel {
   const int num_tokens;
   const int hidden_size;
   const float weight_bias;
-  sycl::local_accessor<float, 1> s_variance;
 };
 
 template <typename scalar_t, bool HasWeight>
@@ -501,32 +510,28 @@ void call_rms_norm_kernel(
       sycl::range<3> block(ROWS_PER_WG, 1, items_per_row);
       sycl::range<3> grid(1, 1, num_groups);
       VLLM_DISPATCH_RANK234(num_dims, [&]() {
-        queue.submit([&](sycl::handler& cgh) {
-          sycl::local_accessor<float, 1> s_variance(
-              sycl::range<1>(ROWS_PER_WG), cgh);
-          cgh.parallel_for(
-              sycl::nd_range<3>(grid * block, block),
-              rms_norm_multi_row_kernel<
-                  sycl_t,
-                  tensor_rank,
-                  vec_size,
-                  ROWS_PER_WG,
-                  HasWeight>(
-                  (sycl_t*)out_ptr,
-                  (const sycl_t*)input_ptr,
-                  input_stride_d2,
-                  input_stride_d3,
-                  input_stride_d4,
-                  input_shape_d2,
-                  input_shape_d3,
-                  (const sycl_t*)weight_ptr,
-                  weight_stride,
-                  epsilon,
-                  num_tokens,
-                  hidden_size,
-                  s_variance,
-                  weight_bias));
-        });
+        vllm::xpu::sycl_kernel_submit(
+            queue,
+            sycl::nd_range<3>(grid * block, block),
+            rms_norm_multi_row_kernel<
+                sycl_t,
+                tensor_rank,
+                vec_size,
+                ROWS_PER_WG,
+                HasWeight>(
+                (sycl_t*)out_ptr,
+                (const sycl_t*)input_ptr,
+                input_stride_d2,
+                input_stride_d3,
+                input_stride_d4,
+                input_shape_d2,
+                input_shape_d3,
+                (const sycl_t*)weight_ptr,
+                weight_stride,
+                epsilon,
+                num_tokens,
+                hidden_size,
+                weight_bias));
       });
       return;
     }
@@ -534,57 +539,56 @@ void call_rms_norm_kernel(
     sycl::range<3> block(
         1, 1, std::min(hidden_size / vec_size, max_block_size));
     VLLM_DISPATCH_RANK234(num_dims, [&]() {
-      queue.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> s_variance(sycl::range<1>(1), cgh);
-        cgh.parallel_for(
-            sycl::nd_range<3>(grid * block, block),
-            rms_norm_kernel<sycl_t, tensor_rank, vec_size, HasWeight>(
-                (sycl_t*)out_ptr,
-                (const sycl_t*)input_ptr,
-                input_stride_d2,
-                input_stride_d3,
-                input_stride_d4,
-                input_shape_d2,
-                input_shape_d3,
-                (const sycl_t*)weight_ptr,
-                weight_stride,
-                epsilon,
-                num_tokens,
-                hidden_size,
-                s_variance,
-                weight_bias));
-      });
+      vllm::xpu::sycl_kernel_submit(
+          queue,
+          sycl::nd_range<3>(grid * block, block),
+          rms_norm_kernel<sycl_t, tensor_rank, vec_size, HasWeight>(
+              (sycl_t*)out_ptr,
+              (const sycl_t*)input_ptr,
+              input_stride_d2,
+              input_stride_d3,
+              input_stride_d4,
+              input_shape_d2,
+              input_shape_d3,
+              (const sycl_t*)weight_ptr,
+              weight_stride,
+              epsilon,
+              num_tokens,
+              hidden_size,
+              weight_bias));
     });
   } else {
     sycl::range<3> grid(1, 1, num_tokens);
     sycl::range<3> block(1, 1, std::min(hidden_size, max_block_size));
     VLLM_DISPATCH_RANK234(num_dims, [&]() {
-      queue.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> s_variance(sycl::range<1>(1), cgh);
-        cgh.parallel_for(
-            sycl::nd_range<3>(grid * block, block),
-            rms_norm_kernel<sycl_t, tensor_rank, 0, HasWeight>(
-                (sycl_t*)out_ptr,
-                (const sycl_t*)input_ptr,
-                input_stride_d2,
-                input_stride_d3,
-                input_stride_d4,
-                input_shape_d2,
-                input_shape_d3,
-                (const sycl_t*)weight_ptr,
-                weight_stride,
-                epsilon,
-                num_tokens,
-                hidden_size,
-                s_variance,
-                weight_bias));
-      });
+      vllm::xpu::sycl_kernel_submit(
+          queue,
+          sycl::nd_range<3>(grid * block, block),
+          rms_norm_kernel<sycl_t, tensor_rank, 0, HasWeight>(
+              (sycl_t*)out_ptr,
+              (const sycl_t*)input_ptr,
+              input_stride_d2,
+              input_stride_d3,
+              input_stride_d4,
+              input_shape_d2,
+              input_shape_d3,
+              (const sycl_t*)weight_ptr,
+              weight_stride,
+              epsilon,
+              num_tokens,
+              hidden_size,
+              weight_bias));
     });
   }
 }
 
-template <typename scalar_t, int width, bool HasWeight>
-class fused_add_rms_norm_kernel {
+// When KeepVecs > 0 the kernel must be launched with at least
+// ceil(hidden_size / width / KeepVecs) work-items, so each work-item handles
+// at most KeepVecs vectors and can reuse them from registers instead of
+// re-reading residual.
+template <typename scalar_t, int width, bool HasWeight, int KeepVecs = 0>
+class fused_add_rms_norm_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   fused_add_rms_norm_kernel(
       scalar_t* __restrict__ input_,     // [..., hidden_size]
@@ -594,7 +598,6 @@ class fused_add_rms_norm_kernel {
       const float epsilon_,
       const int num_tokens_,
       const int hidden_size_,
-      sycl::local_accessor<float, 1> s_variance_,
       const float weight_bias_ = 0.0f)
       : input(input_),
         residual(residual_),
@@ -603,24 +606,83 @@ class fused_add_rms_norm_kernel {
         epsilon(epsilon_),
         num_tokens(num_tokens_),
         hidden_size(hidden_size_),
-        weight_bias(weight_bias_),
-        s_variance(s_variance_) {}
+        weight_bias(weight_bias_) {}
 
-  void operator() [[sycl::reqd_sub_group_size(32)]] (
-      const sycl::nd_item<3>& item_ct1) const {
+  size_t sycl_ker_scratch_bytes() const { return sizeof(float); }
+
+  // SIMD16 keeps more hardware threads in flight per work-group, which
+  // measurably raises the mixed read/write bandwidth on CRI.
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(KeepVecs > 0 ? 16 : 32)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item_ct1) const {
     static_assert(width > 0, "Use width=0 specialization for scalar path");
     using vec_t = vec_n_t<scalar_t, width>;
 
     const int vec_hidden_size = hidden_size / width;
     const int64_t vec_input_stride = input_stride / width;
 
-    float* s_variance_ptr =
-        s_variance.template get_multi_ptr<sycl::access::decorated::no>().get();
+    float* s_variance_ptr = vllm::xpu::scratch_ptr<float>();
     float variance = 0.0f;
 
     auto* __restrict__ input_v = reinterpret_cast<vec_t*>(input);
     auto* __restrict__ residual_v = reinterpret_cast<vec_t*>(residual);
     auto* __restrict__ weight_v = reinterpret_cast<const vec_t*>(weight);
+
+    if constexpr (KeepVecs > 0) {
+      const int lid = item_ct1.get_local_id(2);
+      const int lrange = item_ct1.get_local_range(2);
+      const int64_t row = item_ct1.get_group(2);
+      vec_t cached[KeepVecs];
+#pragma unroll
+      for (int j = 0; j < KeepVecs; j++) {
+        const int idx = lid + j * lrange;
+        if (idx < vec_hidden_size) {
+          vec_t temp = input_v[row * vec_input_stride + idx];
+          vec_t res = residual_v[row * vec_hidden_size + idx];
+#pragma unroll
+          for (int i = 0; i < width; i++) {
+            temp.val[i] += res.val[i];
+            float x = static_cast<float>(temp.val[i]);
+            variance += x * x;
+          }
+          residual_v[row * vec_hidden_size + idx] = temp;
+          cached[j] = temp;
+        }
+      }
+
+      variance = sycl::reduce_over_group(
+          sycl::ext::oneapi::this_work_item::get_work_group<3>(),
+          variance,
+          sycl::plus<>());
+      const float s_var = sycl::rsqrt(variance / hidden_size + epsilon);
+
+#pragma unroll
+      for (int j = 0; j < KeepVecs; j++) {
+        const int idx = lid + j * lrange;
+        if (idx < vec_hidden_size) {
+          vec_t w;
+          if constexpr (HasWeight) {
+            w = weight_v[idx];
+          }
+          vec_t out;
+#pragma unroll
+          for (int i = 0; i < width; i++) {
+            float x = static_cast<float>(cached[j].val[i]);
+            if constexpr (HasWeight) {
+              out.val[i] = static_cast<scalar_t>(
+                  x * s_var * (static_cast<float>(w.val[i]) + weight_bias));
+            } else {
+              out.val[i] = static_cast<scalar_t>(x * s_var);
+            }
+          }
+          input_v[row * vec_input_stride + idx] = out;
+        }
+      }
+      return;
+    }
 
     for (int idx = item_ct1.get_local_id(2); idx < vec_hidden_size;
          idx += item_ct1.get_local_range(2)) {
@@ -681,11 +743,11 @@ class fused_add_rms_norm_kernel {
   const int num_tokens;
   const int hidden_size;
   const float weight_bias;
-  sycl::local_accessor<float, 1> s_variance;  // local memory for variance
 };
 
 template <typename scalar_t, bool HasWeight>
-class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight> {
+class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight, 0>
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   fused_add_rms_norm_kernel(
       scalar_t* __restrict__ input_,     // [..., hidden_size]
@@ -695,7 +757,6 @@ class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight> {
       const float epsilon_,
       const int num_tokens_,
       const int hidden_size_,
-      sycl::local_accessor<float, 1> s_variance_,
       const float weight_bias_ = 0.0f)
       : input(input_),
         residual(residual_),
@@ -704,13 +765,17 @@ class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight> {
         epsilon(epsilon_),
         num_tokens(num_tokens_),
         hidden_size(hidden_size_),
-        weight_bias(weight_bias_),
-        s_variance(s_variance_) {}
+        weight_bias(weight_bias_) {}
 
-  void operator() [[sycl::reqd_sub_group_size(32)]] (
-      const sycl::nd_item<3>& item_ct1) const {
-    float* s_variance_ptr =
-        s_variance.template get_multi_ptr<sycl::access::decorated::no>().get();
+  size_t sycl_ker_scratch_bytes() const { return sizeof(float); }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item_ct1) const {
+    float* s_variance_ptr = vllm::xpu::scratch_ptr<float>();
     float variance = 0.0f;
 
     for (int idx = item_ct1.get_local_id(2); idx < hidden_size;
@@ -756,7 +821,6 @@ class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight> {
   const int num_tokens;
   const int hidden_size;
   const float weight_bias;
-  sycl::local_accessor<float, 1> s_variance;  // local memory for variance
 };
 
 template <typename scalar_t, bool HasWeight>
@@ -790,41 +854,60 @@ void call_fused_add_rms_norm_kernel(
   sycl::range<3> grid(1, 1, num_tokens);
   auto& queue = vllm::xpu::vllmGetQueue();
 
+  auto launch_vec = [&](auto keep_vecs, int block_size) {
+    sycl::range<3> block(1, 1, block_size);
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid * block, block),
+        fused_add_rms_norm_kernel<
+            sycl_t,
+            vector_width,
+            HasWeight,
+            decltype(keep_vecs)::value>(
+            (sycl_t*)input_ptr,
+            (sycl_t*)residual_ptr,
+            input_stride,
+            (const sycl_t*)weight_ptr,
+            epsilon,
+            num_tokens,
+            hidden_size,
+            weight_bias));
+  };
+
   if (can_vec) {
-    sycl::range<3> block(
-        1, 1, std::min(hidden_size / vector_width, max_block_size));
-    queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<float, 1> s_variance(sycl::range<1>(1), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid * block, block),
-          fused_add_rms_norm_kernel<sycl_t, vector_width, HasWeight>(
-              (sycl_t*)input_ptr,
-              (sycl_t*)residual_ptr,
-              input_stride,
-              (const sycl_t*)weight_ptr,
-              epsilon,
-              num_tokens,
-              hidden_size,
-              s_variance,
-              weight_bias));
-    });
+    const int vec_hidden_size = hidden_size / vector_width;
+    // Keep the summed vectors in registers to skip re-reading residual.
+    // Work-groups of at most 512 SIMD16 work-items give the best mixed
+    // read/write bandwidth on CRI. It only gains once each tensor outgrows
+    // the cache (~24 MiB on CRI); below that the residual re-read is cheap and
+    // the SIMD32 kernel is faster (CRI, 512 x 4096 bf16: 6.9 us vs 10.5 us).
+    constexpr int64_t kKeepVecsMinBytes = int64_t{24} << 20;
+    const bool keep_vecs =
+        static_cast<int64_t>(num_tokens) * hidden_size * sizeof(scalar_t) >=
+        kKeepVecsMinBytes;
+    if (vec_hidden_size <= 512 && keep_vecs) {
+      launch_vec(std::integral_constant<int, 1>{}, vec_hidden_size);
+    } else if (vec_hidden_size <= 1024 && keep_vecs) {
+      launch_vec(std::integral_constant<int, 2>{}, (vec_hidden_size + 1) / 2);
+    } else {
+      launch_vec(
+          std::integral_constant<int, 0>{},
+          std::min(vec_hidden_size, max_block_size));
+    }
   } else {
     sycl::range<3> block(1, 1, std::min(hidden_size, max_block_size));
-    queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<float, 1> s_variance(sycl::range<1>(1), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid * block, block),
-          fused_add_rms_norm_kernel<sycl_t, 0, HasWeight>(
-              (sycl_t*)input_ptr,
-              (sycl_t*)residual_ptr,
-              input_stride,
-              (const sycl_t*)weight_ptr,
-              epsilon,
-              num_tokens,
-              hidden_size,
-              s_variance,
-              weight_bias));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid * block, block),
+        fused_add_rms_norm_kernel<sycl_t, 0, HasWeight>(
+            (sycl_t*)input_ptr,
+            (sycl_t*)residual_ptr,
+            input_stride,
+            (const sycl_t*)weight_ptr,
+            epsilon,
+            num_tokens,
+            hidden_size,
+            weight_bias));
   }
 }
 

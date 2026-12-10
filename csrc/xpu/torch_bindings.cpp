@@ -97,7 +97,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "Tensor rms_norm_weight, float rms_norm_eps, Tensor cos_sin_cache, "
       "Tensor! k_cache, Tensor kv_slot_mapping, int kv_cache_block_size, "
       "int compress_ratio, int overlap, int rope_head_dim, int token_stride, "
-      "int scale_dim, int kv_block_stride) -> ()");
+      "int scale_dim, int kv_block_stride, Tensor(a!)? workspace=None) -> ()");
   xpu_ops.impl(
       "fused_kv_compress_norm_rope_insert_sparse_attn",
       torch::kXPU,
@@ -376,6 +376,21 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "deepseek_fused_indexer_q_rope_fp8",
       torch::kXPU,
       &deepseek_fused_indexer_q_rope_fp8);
+
+  // Indexer Q prep above + K LayerNorm/RoPE/FP8 quant + paged-cache insert.
+  // rope_first: RoPE on the first 64 dims (DeepSeek-V3.2 / GLM-5), not the
+  // last 64 (HY V4).
+  xpu_ops.def(
+      "deepseek_fused_indexer_qk_rope_fp8_cache(Tensor q, Tensor positions, "
+      "Tensor cos_sin_cache, Tensor index_weights, float softmax_scale, "
+      "float head_scale, Tensor! q_fp8, Tensor! weights_out, Tensor k, "
+      "Tensor k_norm_weight, Tensor k_norm_bias, float k_norm_eps, "
+      "Tensor! kv_cache, Tensor slot_mapping, Tensor!? k_out=None, "
+      "bool rope_first=False) -> ()");
+  xpu_ops.impl(
+      "deepseek_fused_indexer_qk_rope_fp8_cache",
+      torch::kXPU,
+      &deepseek_fused_indexer_qk_rope_fp8_cache);
 
   xpu_ops.def(
       "deepseek_fused_indexer_q_rope_mxfp4(Tensor q, Tensor positions, "

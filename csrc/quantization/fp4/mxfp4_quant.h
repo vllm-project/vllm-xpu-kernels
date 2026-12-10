@@ -3,6 +3,7 @@
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/bfloat16.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
@@ -12,6 +13,7 @@
 
 #include "quantization/fp4/mxfp4_quant_asm.h"
 #include "quant_ns.h"
+#include "sycl_launch.h"
 
 namespace vllm {
 namespace mxfp4 {
@@ -188,6 +190,8 @@ class per_token_group_quant_mxfp4_vec_kernel {
   MoEScaleLayout moe_layout;
   // Only read with FUSE_SILU_MUL and CLAMP.
   float swiglu_limit;
+  // Device count of the leading rows that hold data; null means num_rows.
+  const int* num_valid_tokens_ptr;
 
  public:
   per_token_group_quant_mxfp4_vec_kernel(
@@ -202,7 +206,8 @@ class per_token_group_quant_mxfp4_vec_kernel {
       const int num_rows_,
       const int rows_per_wg_,
       MoEScaleLayout moe_layout_ = {},
-      float swiglu_limit_ = kSwigluLimitDisabled)
+      float swiglu_limit_ = kSwigluLimitDisabled,
+      const int* num_valid_tokens_ptr_ = nullptr)
       : out(out_),
         scale(scale_),
         input(input_),
@@ -214,10 +219,31 @@ class per_token_group_quant_mxfp4_vec_kernel {
         num_rows(num_rows_),
         rows_per_wg(rows_per_wg_),
         moe_layout(moe_layout_),
-        swiglu_limit(swiglu_limit_) {}
+        swiglu_limit(swiglu_limit_),
+        num_valid_tokens_ptr(num_valid_tokens_ptr_) {}
 
   void operator()
       [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<1> item) const {
+    if constexpr (FLAT_GROUPS) {
+      quant_row(item, static_cast<int>(item.get_global_id(0)), num_rows);
+    } else {
+      const int rows =
+          num_valid_tokens_ptr != nullptr
+              ? std::min(std::max(*num_valid_tokens_ptr, 0), num_rows)
+              : num_rows;
+      for (int first = static_cast<int>(item.get_group(0)) * rows_per_wg;
+           first < rows;
+           first += static_cast<int>(item.get_group_range(0)) * rows_per_wg) {
+        quant_row(item, first, rows);
+      }
+    }
+  }
+
+ private:
+  // first_row is this work-group's first row (the work-item's own row under
+  // FLAT_GROUPS); rows past `rows` are skipped.
+  void quant_row(
+      const sycl::nd_item<1>& item, const int first_row, const int rows) const {
     const int tid = static_cast<int>(item.get_local_id(0));
     const int local_range = static_cast<int>(item.get_local_range(0));
     auto sg = item.get_sub_group();
@@ -239,19 +265,19 @@ class per_token_group_quant_mxfp4_vec_kernel {
     int t0;
     if constexpr (FLAT_GROUPS) {
       stride = 1;
-      row_idx = static_cast<int>(item.get_global_id(0));
+      row_idx = first_row;
       t0 = 0;
-      if (row_idx >= num_rows) return;
+      if (row_idx >= rows) return;
     } else if constexpr (!MULTI_ROW) {
+      // One row per work-group; the caller only passes first_row < rows.
       stride = local_range;
-      row_idx = static_cast<int>(item.get_group(0));
+      row_idx = first_row;
       t0 = tid;
     } else {
       stride = local_range / rows_per_wg;
-      row_idx =
-          static_cast<int>(item.get_group(0)) * rows_per_wg + tid / stride;
+      row_idx = first_row + tid / stride;
       t0 = tid % stride;
-      if (row_idx >= num_rows) return;
+      if (row_idx >= rows) return;
     }
 
     // With FUSE_SILU_MUL the row holds gate and up back to back, so it is
@@ -563,12 +589,13 @@ class per_token_group_quant_mxfp4_flat_kernel {
 // The scale-tile write-out order (col_major) and the scale dtype (float or
 // e8m0, staged as float in SLM) are uniform runtime switches (binary size).
 template <typename scalar_t>
-class per_token_group_quant_mxfp4_tile_kernel {
+class per_token_group_quant_mxfp4_tile_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  private:
   uint8_t* __restrict__ out;
   void* __restrict__ scale;
   scalar_t const* __restrict__ input;
-  sycl::local_accessor<float, 1> tile;
+  const int tile_capacity;
   const int groups_per_row;
   const int groups_per_wg;
   float eps;
@@ -584,7 +611,7 @@ class per_token_group_quant_mxfp4_tile_kernel {
       uint8_t* out_,
       void* scale_,
       scalar_t const* input_,
-      sycl::local_accessor<float, 1> tile_,
+      const int tile_capacity_,
       const int groups_per_row_,
       const int groups_per_wg_,
       float eps_,
@@ -597,7 +624,7 @@ class per_token_group_quant_mxfp4_tile_kernel {
       : out(out_),
         scale(scale_),
         input(input_),
-        tile(tile_),
+        tile_capacity(tile_capacity_),
         groups_per_row(groups_per_row_),
         groups_per_wg(groups_per_wg_),
         eps(eps_),
@@ -608,8 +635,17 @@ class per_token_group_quant_mxfp4_tile_kernel {
         col_major(col_major_),
         scale_e8m0(scale_e8m0_) {}
 
-  void operator()
-      [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<2> item) const {
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(tile_capacity) * sizeof(float);
+  }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(sycl::nd_item<2> item) const {
+    float* tile = vllm::xpu::scratch_ptr<float>();
     const int tid = static_cast<int>(item.get_local_id(1));
     const int local_range = static_cast<int>(item.get_local_range(1));
     const int row_base = static_cast<int>(item.get_group(0)) * rows_per_wg;
@@ -670,11 +706,12 @@ class per_token_group_quant_mxfp4_tile_kernel {
 // stages its bytes in SLM, then re-maps lanes so the row index varies fastest
 // and each sub-group writes a contiguous run. Requires CPT*VEC == group_size.
 template <typename scalar_t, int CPT>
-class per_token_group_quant_mxfp4_moe_slm_kernel {
+class per_token_group_quant_mxfp4_moe_slm_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  private:
   uint8_t* __restrict__ out;
   scalar_t const* __restrict__ input;
-  sycl::local_accessor<uint8_t, 1> tile;
+  const int tile_capacity;
   const int hidden_size;
   float eps;
   const int num_rows;
@@ -685,7 +722,7 @@ class per_token_group_quant_mxfp4_moe_slm_kernel {
   per_token_group_quant_mxfp4_moe_slm_kernel(
       uint8_t* out_,
       scalar_t const* input_,
-      sycl::local_accessor<uint8_t, 1> tile_,
+      const int tile_capacity_,
       const int hidden_size_,
       float eps_,
       const int num_rows_,
@@ -693,15 +730,24 @@ class per_token_group_quant_mxfp4_moe_slm_kernel {
       MoEScaleLayout moe_layout_)
       : out(out_),
         input(input_),
-        tile(tile_),
+        tile_capacity(tile_capacity_),
         hidden_size(hidden_size_),
         eps(eps_),
         num_rows(num_rows_),
         rows_per_wg(rows_per_wg_),
         moe_layout(moe_layout_) {}
 
-  void operator()
-      [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<1> item) const {
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(tile_capacity) * sizeof(uint8_t);
+  }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(32)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    uint8_t* tile = vllm::xpu::scratch_ptr<uint8_t>();
     constexpr int VEC = 16 / sizeof(scalar_t);
     constexpr int OUT_VEC = CPT * VEC / 2;
 

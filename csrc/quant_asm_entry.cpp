@@ -13,6 +13,7 @@
 
 #include "quantization/fp4/mxfp4_quant.cpp"
 #include "quantization/fp8/fp8_quant.cpp"
+#include "quantization/fused_kernels/fused_gelu_mxfp8_quant.cpp"
 #include "quantization/fused_kernels/fused_silu_mul_block_quant.cpp"
 #include "quantization/fused_kernels/fused_silu_mul_mxfp4_quant.cpp"
 #include "layernorm_quant.cpp"

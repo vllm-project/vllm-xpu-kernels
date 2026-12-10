@@ -98,7 +98,8 @@ def _alloc_mx_act_scale(x, scale_k, expert_scale_desc, scale_rows,
             x.shape[:-1] + (scale_k, ),
             device=x.device,
             dtype=torch.float8_e8m0fnu if e8m0 else torch.float32)
-    return torch.zeros((scale_rows, scale_k),
+    # The kernel zeroes each expert's M padding itself.
+    return torch.empty((scale_rows, scale_k),
                        device=x.device,
                        dtype=torch.float8_e8m0fnu)
 
@@ -247,11 +248,26 @@ def _fused_silu_mul_per_block_quant(gate_up,
                                     scales,
                                     scale_ue8m0,
                                     expert_scale_desc,
-                                    swiglu_limit=None):
+                                    swiglu_limit=None,
+                                    num_valid_tokens=None):
     inter_size = gate_up.shape[-1] // 2
     x_q = torch.empty((gate_up.shape[0], inter_size),
                       device=gate_up.device,
                       dtype=torch.float8_e4m3fn)
+    if num_valid_tokens is not None:
+        assert expert_scale_desc is None
+        torch.ops._C.masked_silu_and_mul_per_block_quant(
+            x_q,
+            gate_up,
+            scales,
+            group_size,
+            num_valid_tokens,
+            None,  # scale_ub
+            False,  # is_scale_transposed
+            scale_ue8m0,
+            swiglu_limit,
+        )
+        return x_q
     torch.ops._C.silu_and_mul_per_block_quant(
         x_q,
         gate_up,
@@ -288,7 +304,8 @@ def _fused_silu_mul_quant_fp8block_xpu(gate_up,
                                        expert_scale_desc=None,
                                        scale_rows=0,
                                        static_scale=None,
-                                       swiglu_limit=None):
+                                       swiglu_limit=None,
+                                       num_valid_tokens=None):
     assert expert_scale_desc is None, \
         "fp8block activation scales do not use the padded per-expert layout"
     inter_size = gate_up.shape[-1] // 2
@@ -296,7 +313,7 @@ def _fused_silu_mul_quant_fp8block_xpu(gate_up,
                       device=gate_up.device,
                       dtype=torch.float32)
     x_q = _fused_silu_mul_per_block_quant(gate_up, 128, x_s, False, None,
-                                          swiglu_limit)
+                                          swiglu_limit, num_valid_tokens)
     return x_q, x_s
 
 
@@ -331,7 +348,8 @@ def _fused_silu_mul_quant_mxfp4_xpu(gate_up,
 def _fused_silu_mul_quant_fp8_xpu(gate_up,
                                   expert_scale_desc=None,
                                   scale_rows=0,
-                                  static_scale=None):
+                                  static_scale=None,
+                                  num_valid_tokens=None):
     if static_scale is None or expert_scale_desc is not None:
         return None
     inter_size = gate_up.shape[-1] // 2
@@ -339,7 +357,11 @@ def _fused_silu_mul_quant_fp8_xpu(gate_up,
                       device=gate_up.device,
                       dtype=torch.float8_e4m3fn)
     x_s = static_scale.float().reshape(1)
-    torch.ops._C.silu_and_mul_quant(x_q, gate_up, x_s)
+    if num_valid_tokens is None:
+        torch.ops._C.silu_and_mul_quant(x_q, gate_up, x_s)
+    else:
+        torch.ops._C.masked_silu_and_mul_quant(x_q, gate_up, x_s,
+                                               num_valid_tokens)
     return x_q, x_s
 
 
@@ -371,17 +393,22 @@ def fused_act_quant_xpu(activation,
                         expert_scale_desc=None,
                         scale_rows=0,
                         static_scale=None,
-                        swiglu_limit=None):
+                        swiglu_limit=None,
+                        num_valid_tokens=None):
     fn = _FUSED_ACT_QUANT_KERNELS.get(
         (canonical_activation(activation), recipe))
     if fn is None:
         return None
+    kwargs = {}
     if swiglu_limit is not None:
         assert fused_act_quant_applies_swiglu_limit(activation, recipe), \
             f"the fused {activation}/{recipe} act+quant kernel cannot clamp"
-        return fn(gate_up, expert_scale_desc, scale_rows, static_scale,
-                  swiglu_limit=swiglu_limit)
-    return fn(gate_up, expert_scale_desc, scale_rows, static_scale)
+        kwargs["swiglu_limit"] = swiglu_limit
+    # The mx kernels bound their rows by expert_scale_desc; the fp8 recipes
+    # have no descriptor, so they take the routed row count instead.
+    if num_valid_tokens is not None and recipe in ("fp8block", "fp8"):
+        kwargs["num_valid_tokens"] = num_valid_tokens
+    return fn(gate_up, expert_scale_desc, scale_rows, static_scale, **kwargs)
 
 
 def fused_silu_mul_quant_act_xpu(gate_up,

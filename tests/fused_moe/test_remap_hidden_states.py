@@ -145,9 +145,12 @@ def test_remap_hidden_states(num_rows, hidden_size, total_experts_num, topk,
     if scale_dtype is not None:
         remapped_scales = torch.empty_like(scales).repeat_interleave(topk,
                                                                      dim=0)
-    rows_per_expert = torch.zeros((local_experts_num),
-                                            dtype=torch.int32,
-                                            device=DEVICE)
+    # The op writes every entry of rows_per_expert, so it needs no zero fill;
+    # poison it to check that.
+    rows_per_expert = torch.full((local_experts_num, ),
+                                 -1,
+                                 dtype=torch.int32,
+                                 device=DEVICE)
     unpermuted_row_to_permuted_row = torch.empty((num_rows, topk),
                                                  dtype=torch.int32,
                                                  device=DEVICE)
@@ -486,12 +489,16 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
         out_hs = torch.empty((num_moe_inputs, hidden_size),
                              dtype=hidden_states.dtype,
                              device=DEVICE)
-        out_s = torch.zeros((rows, scale_k),
-                            dtype=torch.uint8,
-                            device=DEVICE)
-        rows_per_expert = torch.zeros((total_experts_num),
-                                      dtype=torch.int32,
-                                      device=DEVICE)
+        # Poisoned (0xFF = NaN): the kernel must write every byte of each
+        # expert's block, including its M padding.
+        out_s = torch.full((rows, scale_k),
+                           0xFF,
+                           dtype=torch.uint8,
+                           device=DEVICE)
+        rows_per_expert = torch.full((total_experts_num, ),
+                                     -1,
+                                     dtype=torch.int32,
+                                     device=DEVICE)
         row_map = torch.empty((num_rows, topk),
                               dtype=torch.int32,
                               device=DEVICE)
@@ -544,7 +551,13 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
             ld = int(padded_rpe[e])
             idx = base + torch.arange(scale_k) * ld + m_local
             expected[idx] = src[r]
-    torch.testing.assert_close(fused_flat, expected, rtol=0, atol=0)
+    # Only the per-expert blocks are written; the slack past the last block is
+    # never read by the grouped GEMM.
+    blocks = int(scale_prefix_c[-1]) * scale_k
+    torch.testing.assert_close(fused_flat[:blocks],
+                               expected[:blocks],
+                               rtol=0,
+                               atol=0)
 
     # ---- Non-padded (expert_scale_desc=None) path + reorder_mxfp_scales ----
     # A second run exercises the desc=None scale output (written row-major and
@@ -590,3 +603,29 @@ def test_remap_hidden_states_mn_major_padded(num_rows, hidden_size,
 def test_remap_hidden_states_split_padded(hidden_size):
     # Existing padded cases use <=257 rows, so they miss the split inverse map.
     test_remap_hidden_states_mn_major_padded(513, hidden_size, 32, 8)
+
+
+@pytest.mark.parametrize("num_rows", [1, 51, 52, 257])
+def test_qwen38_remap_local_count_boundary(num_rows):
+    # Top-10 switches from one local-count kernel to global counting after
+    # 512 token/expert pairs; exercise both sides with all 512 experts.
+    test_remap_hidden_states_mn_major_padded(num_rows, 128, 512, 10)
+
+
+def test_qwen38_remap_empty_outputs():
+    hidden = torch.empty((0, 128), dtype=torch.float8_e4m3fn,
+                         device=DEVICE)
+    output = torch.empty_like(hidden)
+    scales = torch.empty((0, 4), dtype=torch.float8_e8m0fnu,
+                         device=DEVICE)
+    output_scales = torch.empty((1536, 4), dtype=scales.dtype,
+                                device=DEVICE)
+    ids = torch.empty((0, 10), dtype=torch.int32, device=DEVICE)
+    row_map = torch.empty_like(ids)
+    counts = torch.full((512,), -1, dtype=torch.int32, device=DEVICE)
+    desc = torch.full((2, 513), -1, dtype=torch.int32, device=DEVICE)
+    torch.ops._moe_C.remap_hidden_states(
+        hidden, scales, output, output_scales, None, counts, row_map, ids,
+        512, 512, desc)
+    torch.testing.assert_close(counts, torch.zeros_like(counts))
+    torch.testing.assert_close(desc, torch.zeros_like(desc))

@@ -14,6 +14,7 @@
 #include "dispatch_utils.h"
 #include "utils.h"
 #include "sycl_launch.h"
+#include "topk_per_row_prune.hpp"
 
 namespace vllm {
 
@@ -1502,46 +1503,50 @@ static bool topKPerRowReduce(
     return (k < numChunks ? k : k - numChunks) * kChunk;
   };
   auto loadChunk =
-      [&](int chunk, float (&val)[kMaxRegItems], int (&off)[kMaxRegItems]) {
-        if (vecLoads) {
-          const float* body = rowBase + head;
+      // Must be inlined: val/off are passed by reference, so an outlined call
+      // forces them into private (global) memory. IGC 26.44 stopped inlining
+      // this on its own, which made the prefill kernel ~12x slower.
+      [&](int chunk, float (&val)[kMaxRegItems], int (&off)[kMaxRegItems])
+          __attribute__((always_inline)) {
+            if (vecLoads) {
+              const float* body = rowBase + head;
 #pragma unroll
-          for (int j = 0; j < kMaxRegItems / 4; ++j) {
-            const int o = chunk + (threadIdx_x + j * kThreadsPerRow) * 4;
-            if (o + 3 < bodyLen) {
-              const sycl::float4 w =
-                  *reinterpret_cast<const sycl::float4*>(body + o);
-              val[4 * j] = w.x();
-              val[4 * j + 1] = w.y();
-              val[4 * j + 2] = w.z();
-              val[4 * j + 3] = w.w();
+              for (int j = 0; j < kMaxRegItems / 4; ++j) {
+                const int o = chunk + (threadIdx_x + j * kThreadsPerRow) * 4;
+                if (o + 3 < bodyLen) {
+                  const sycl::float4 w =
+                      *reinterpret_cast<const sycl::float4*>(body + o);
+                  val[4 * j] = w.x();
+                  val[4 * j + 1] = w.y();
+                  val[4 * j + 2] = w.z();
+                  val[4 * j + 3] = w.w();
+                } else {
+#pragma unroll
+                  for (int e = 0; e < 4; ++e) {
+                    val[4 * j + e] = o + e < bodyLen ? body[o + e] : 0.f;
+                  }
+                }
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                  off[4 * j + e] = o + e < bodyLen ? head + o + e : rowLen;
+                }
+              }
+            } else if (stride1 == 1) {
+#pragma unroll
+              for (int i = 0; i < kMaxRegItems; ++i) {
+                off[i] = chunk + threadIdx_x + i * kThreadsPerRow;
+                val[i] = off[i] < rowLen ? rowBase[off[i]] : 0.f;
+                off[i] = off[i] < rowLen ? off[i] : rowLen;
+              }
             } else {
 #pragma unroll
-              for (int e = 0; e < 4; ++e) {
-                val[4 * j + e] = o + e < bodyLen ? body[o + e] : 0.f;
+              for (int i = 0; i < kMaxRegItems; ++i) {
+                off[i] = chunk + threadIdx_x + i * kThreadsPerRow;
+                val[i] = off[i] < rowLen ? rowBase[off[i] * stride1] : 0.f;
+                off[i] = off[i] < rowLen ? off[i] : rowLen;
               }
             }
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-              off[4 * j + e] = o + e < bodyLen ? head + o + e : rowLen;
-            }
-          }
-        } else if (stride1 == 1) {
-#pragma unroll
-          for (int i = 0; i < kMaxRegItems; ++i) {
-            off[i] = chunk + threadIdx_x + i * kThreadsPerRow;
-            val[i] = off[i] < rowLen ? rowBase[off[i]] : 0.f;
-            off[i] = off[i] < rowLen ? off[i] : rowLen;
-          }
-        } else {
-#pragma unroll
-          for (int i = 0; i < kMaxRegItems; ++i) {
-            off[i] = chunk + threadIdx_x + i * kThreadsPerRow;
-            val[i] = off[i] < rowLen ? rowBase[off[i] * stride1] : 0.f;
-            off[i] = off[i] < rowLen ? off[i] : rowLen;
-          }
-        }
-      };
+          };
 
   {
     int zero[kBinsPerThread * kCopies] = {};
@@ -2135,7 +2140,8 @@ template <
     bool mergeBlocks = false>
 static void topKPerRowJob(
     const sycl::nd_item<3>& item,
-    sycl::local_accessor<char, 1> slm,
+    char* smem_buf,
+    size_t slmBytes,
     const int* indices,
     const float* logits,
     int rowStart,
@@ -2147,9 +2153,6 @@ static void topKPerRowJob(
   sycl::group group = item.get_group();
   auto sg = item.get_sub_group();
   auto threadIdx_x = item.get_local_id(0);
-
-  char* smem_buf =
-      slm.template get_multi_ptr<sycl::access::decorated::no>().get();
 
   size_t sharedStatesOffsetBytes =
       sharedStatesOffset(topK, multipleBlocksPerRow);
@@ -2166,7 +2169,7 @@ static void topKPerRowJob(
   int* smemFoundTopKValues = sharedStates->smemFoundTopKValues;
   // Whether the host allocated the kLongHistCopies copies, see hasLongHist().
   const bool longHist =
-      slm.size() >= sharedMemorySize(topK, multipleBlocksPerRow);
+      slmBytes >= sharedMemorySize(topK, multipleBlocksPerRow);
 
   // The length of the row.
   int rowLen = rowEnd - rowStart;
@@ -2641,10 +2644,11 @@ static bool topKPerRowGroupReduce(
 // threads each of them can afford, and the group never has to straddle two
 // cases.
 template <int kNumThreadsPerBlock>
-class top_k_per_row_prefill_group_kernel {
+class top_k_per_row_prefill_group_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   top_k_per_row_prefill_group_kernel(
-      sycl::local_accessor<char, 1>& slm,
+      size_t slmBytes,
       const int32_t* indices,
       const float* logits,
       const int32_t* rowStart,
@@ -2653,7 +2657,7 @@ class top_k_per_row_prefill_group_kernel {
       const int64_t stride1,
       const int64_t topK,
       const int64_t offsetIndex)
-      : slm_(slm),
+      : slmBytes_(slmBytes),
         indices_(indices),
         logits_(logits),
         rowStart_(rowStart),
@@ -2672,8 +2676,13 @@ class top_k_per_row_prefill_group_kernel {
   // average the imbalance out; owning both ends makes every work-group's share
   // of the triangle equal by construction, which is what lets kRowsPerGroup
   // grow.
-  void operator() [[sycl::reqd_sub_group_size(SUBGROUP_SIZE)]] (
-      const sycl::nd_item<3>& item) const {
+  size_t sycl_ker_scratch_bytes() const { return slmBytes_; }
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(SUBGROUP_SIZE)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item) const {
     const int64_t numBlocks = item.get_group_range(0);
     const int64_t blockIdx_x = item.get_group(0);
     const int64_t block = (blockIdx_x & 1) ? numBlocks - 1 - (blockIdx_x >> 1)
@@ -2697,8 +2706,7 @@ class top_k_per_row_prefill_group_kernel {
       maxLen = std::max(maxLen, len);
     }
 
-    char* smem_buf =
-        slm_.template get_multi_ptr<sycl::access::decorated::no>().get();
+    char* smem_buf = vllm::xpu::scratch_ptr<char>();
     SharedStates* sharedStates =
         reinterpret_cast<SharedStates*>(smem_buf + sharedStatesOffset(topK));
 
@@ -2776,7 +2784,8 @@ class top_k_per_row_prefill_group_kernel {
       const int rowIdx = firstRow + r;
       topKPerRowJob<kNumThreadsPerBlock, kNumBins, false, false, false>(
           item,
-          slm_,
+          vllm::xpu::scratch_ptr<char>(),
+          slmBytes_,
           /*indices=*/nullptr,
           logits_ + static_cast<int64_t>(rowIdx) * stride0_,
           rowStart_[rowIdx],
@@ -2789,7 +2798,7 @@ class top_k_per_row_prefill_group_kernel {
     }
   }
 
-  sycl::local_accessor<char, 1> slm_;
+  size_t slmBytes_;
   const int32_t* indices_;
   const float* logits_;
   const int32_t* rowStart_;
@@ -2801,10 +2810,11 @@ class top_k_per_row_prefill_group_kernel {
 };
 
 template <int kNumThreadsPerBlock, bool useRadixSort>
-class top_k_per_row_prefill_kernel {
+class top_k_per_row_prefill_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   top_k_per_row_prefill_kernel(
-      sycl::local_accessor<char, 1>& slm,
+      size_t slmBytes,
       const int32_t* indices,
       const float* logits,
       const int32_t* rowStart,
@@ -2815,7 +2825,7 @@ class top_k_per_row_prefill_kernel {
       const int64_t offsetIndex,
       const int32_t* seqLens = nullptr,
       const int64_t next_n = 1)
-      : slm_(slm),
+      : slmBytes_(slmBytes),
         indices_(indices),
         logits_(logits),
         rowStart_(rowStart),
@@ -2826,8 +2836,13 @@ class top_k_per_row_prefill_kernel {
         offsetIndex_(offsetIndex),
         seqLens_(seqLens),
         next_n_(next_n) {}
-  void operator() [[sycl::reqd_sub_group_size(SUBGROUP_SIZE)]] (
-      const sycl::nd_item<3>& item) const {
+  size_t sycl_ker_scratch_bytes() const { return slmBytes_; }
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(SUBGROUP_SIZE)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item) const {
     int64_t group_idx = item.get_group(0);
     int64_t local_idx = item.get_local_id(0);
     int local_range = item.get_local_range(0);
@@ -2867,7 +2882,8 @@ class top_k_per_row_prefill_kernel {
     // Launch the top-k per row job
     topKPerRowJob<kNumThreadsPerBlock, kNumBins, useRadixSort, false, false>(
         item,
-        slm_,
+        vllm::xpu::scratch_ptr<char>(),
+        slmBytes_,
         /*indices=*/nullptr,
         logits,
         rowStart,
@@ -2879,7 +2895,7 @@ class top_k_per_row_prefill_kernel {
   }
 
  private:
-  sycl::local_accessor<char, 1> slm_;
+  size_t slmBytes_;
   const int32_t* indices_;   // [num_tokens, topK]
   const float* logits_;      // [num_tokens, num_max_logits]
   const int32_t* rowStart_;  // [num_tokens]
@@ -2897,10 +2913,11 @@ template <
     bool useRadixSort,
     bool multipleBlocksPerRow = false,
     bool mergeBlocks = false>
-class top_k_per_row_decode_kernel {
+class top_k_per_row_decode_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   top_k_per_row_decode_kernel(
-      sycl::local_accessor<char, 1>& slm,
+      size_t slmBytes,
       const float* logits,
       const int32_t* seqLens,
       int32_t* outIndices,
@@ -2911,7 +2928,7 @@ class top_k_per_row_decode_kernel {
       float* outLogits = nullptr,
       const int numBlocksToMerge = 0,
       const int32_t* indices = nullptr)
-      : slm_(slm),
+      : slmBytes_(slmBytes),
         logits_(logits),
         seqLens_(seqLens),
         outIndices_(outIndices),
@@ -2923,8 +2940,13 @@ class top_k_per_row_decode_kernel {
         numBlocksToMerge_(numBlocksToMerge),
         indices_(indices) {}
 
-  void operator() [[sycl::reqd_sub_group_size(SUBGROUP_SIZE)]] (
-      const sycl::nd_item<3>& item) const {
+  size_t sycl_ker_scratch_bytes() const { return slmBytes_; }
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(SUBGROUP_SIZE)};
+  }
+
+  void operator()(const sycl::nd_item<3>& item) const {
     auto blockIdx_x = item.get_group(0);
     auto blockIdx_y = item.get_group(1);
     auto gridDim_y = item.get_group_range(1);
@@ -2966,7 +2988,8 @@ class top_k_per_row_decode_kernel {
         multipleBlocksPerRow,
         mergeBlocks>(
         item,
-        slm_,
+        vllm::xpu::scratch_ptr<char>(),
+        slmBytes_,
         indices,
         logits,
         rowStart,
@@ -2978,7 +3001,7 @@ class top_k_per_row_decode_kernel {
   }
 
  private:
-  sycl::local_accessor<char, 1> slm_;
+  size_t slmBytes_;
   const float* logits_;
   const int32_t* seqLens_;
   int32_t* outIndices_;
@@ -3255,10 +3278,11 @@ splitReserve(const sycl::sub_group& sg, int32_t* cursor, int mine) {
 }
 
 template <int kNumThreadsPerBlock>
-class top_k_per_row_decode_split_kernel {
+class top_k_per_row_decode_split_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   top_k_per_row_decode_split_kernel(
-      sycl::local_accessor<char, 1>& slm,
+      size_t slmBytes,
       const float* logits,
       const int32_t* seqLens,
       int32_t* outIndices,
@@ -3269,7 +3293,7 @@ class top_k_per_row_decode_split_kernel {
       int64_t next_n,
       int splitBlocks,
       int minRowLen)
-      : slm_(slm),
+      : slmBytes_(slmBytes),
         logits_(logits),
         seqLens_(seqLens),
         outIndices_(outIndices),
@@ -3286,11 +3310,13 @@ class top_k_per_row_decode_split_kernel {
   // kernel; the large one brings it back and speeds up the split a little.
   auto get(sycl::ext::oneapi::experimental::properties_tag) const {
     return sycl::ext::oneapi::experimental::properties{
-        sycl::ext::intel::experimental::grf_size<256>};
+        sycl::ext::intel::experimental::grf_size<256>,
+        VLLM_SUB_GROUP_SIZE_PROP(SUBGROUP_SIZE)};
   }
 
-  void operator() [[sycl::reqd_sub_group_size(SUBGROUP_SIZE)]] (
-      const sycl::nd_item<3>& item) const {
+  size_t sycl_ker_scratch_bytes() const { return slmBytes_; }
+
+  void operator()(const sycl::nd_item<3>& item) const {
     // Rows vary fastest in the launch order, so the groups of slice 0 - the
     // only ones busy in a short row - are adjacent, as in the established
     // kernel, rather than one in every splitBlocks.
@@ -3310,7 +3336,7 @@ class top_k_per_row_decode_split_kernel {
     // copies so that the threads of a group spread their atomics over separate
     // words. A group that selects in SLM keeps a single copy and puts the keys
     // after it, over the copies it does not use.
-    int32_t* smem = reinterpret_cast<int32_t*>(&slm_[0]);
+    int32_t* smem = vllm::xpu::scratch_ptr<int32_t>();
     int32_t* smemHist = smem + 8;
     int32_t* smemKeys = smemHist + kSplitBins1;
 
@@ -3680,7 +3706,8 @@ class top_k_per_row_decode_split_kernel {
     if (rowLen < minRowLen_ ? sliceIdx == 0 : splitRow())
       topKPerRowJob<kNumThreadsPerBlock, kNumBins, false>(
           item,
-          slm_,
+          vllm::xpu::scratch_ptr<char>(),
+          slmBytes_,
           nullptr,
           rowBase,
           0,
@@ -3731,7 +3758,7 @@ class top_k_per_row_decode_split_kernel {
     }
   }
 
-  sycl::local_accessor<char, 1> slm_;
+  size_t slmBytes_;
   const float* logits_;
   const int32_t* seqLens_;
   int32_t* outIndices_;
@@ -4004,6 +4031,19 @@ void top_k_per_row_decode(
     return;
   }
 
+  if (vllm::topk_prune::use_for_decode(numRows, topK, stride1)) {
+    vllm::topk_prune::launch_decode(
+        queue,
+        logits.data_ptr<float>(),
+        seqLens.data_ptr<int>(),
+        indices.data_ptr<int>(),
+        numRows,
+        stride0,
+        static_cast<int>(topK),
+        static_cast<int>(next_n));
+    return;
+  }
+
   // Rows long enough that one work-group per row leaves the machine idle are
   // split over several groups that cooperate inside a single launch.
   // The split path's SLM, or the single-group job's for a short row.
@@ -4016,23 +4056,21 @@ void top_k_per_row_decode(
     int32_t* workspace = vllm::splitRowWorkspace(logits.device(), numRows);
     sycl::range<3> grid(splitBlocks, numRows, 1);
     sycl::range<3> block(kNumThreadsPerBlock, 1, 1);
-    queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<char, 1> slm(sycl::range<1>(splitSlmBytes), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid * block, block),
-          vllm::top_k_per_row_decode_split_kernel<kNumThreadsPerBlock>(
-              slm,
-              logits.data_ptr<float>(),
-              seqLens.data_ptr<int>(),
-              indices.data_ptr<int>(),
-              workspace,
-              stride0,
-              stride1,
-              topK,
-              next_n,
-              splitBlocks,
-              vllm::splitMinRowLen(numRows)));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid * block, block),
+        vllm::top_k_per_row_decode_split_kernel<kNumThreadsPerBlock>(
+            splitSlmBytes,
+            logits.data_ptr<float>(),
+            seqLens.data_ptr<int>(),
+            indices.data_ptr<int>(),
+            workspace,
+            stride0,
+            stride1,
+            topK,
+            next_n,
+            splitBlocks,
+            vllm::splitMinRowLen(numRows)));
     return;
   }
 
@@ -4041,49 +4079,41 @@ void top_k_per_row_decode(
     sycl::range<3> grid(numRows, 1, 1);
     sycl::range<3> block(kNumThreadsPerBlock, 1, 1);
     size_t dynamic_smem_in_bytes = vllm::deviceSharedMemorySize(longHist, topK);
-    queue.submit([&](sycl::handler& cgh) {
-      // SLM allocation
-      sycl::local_accessor<char, 1> slm(
-          sycl::range<1>(dynamic_smem_in_bytes), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid * block, block),
-          vllm::top_k_per_row_prefill_kernel<kNumThreadsPerBlock, false>(
-              slm,
-              indices.data_ptr<int>(),
-              logits.data_ptr<float>(),
-              /*rowStart=*/nullptr,
-              /*rowEnd=*/nullptr,
-              stride0,
-              stride1,
-              topK,
-              /*offsetIndex=*/0,
-              seqLens.data_ptr<int>(),
-              next_n));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid * block, block),
+        vllm::top_k_per_row_prefill_kernel<kNumThreadsPerBlock, false>(
+            dynamic_smem_in_bytes,
+            indices.data_ptr<int>(),
+            logits.data_ptr<float>(),
+            /*rowStart=*/nullptr,
+            /*rowEnd=*/nullptr,
+            stride0,
+            stride1,
+            topK,
+            /*offsetIndex=*/0,
+            seqLens.data_ptr<int>(),
+            next_n));
   } else if (numColumns < kSplitWorkThreshold) {
     // From this threshold, use radix sort instead
     sycl::range<3> grid(numRows, 1, 1);
     sycl::range<3> block(kNumThreadsPerBlock, 1, 1);
     size_t dynamic_smem_in_bytes = vllm::deviceSharedMemorySize(longHist, topK);
-    queue.submit([&](sycl::handler& cgh) {
-      // SLM allocation
-      sycl::local_accessor<char, 1> slm(
-          sycl::range<1>(dynamic_smem_in_bytes), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid * block, block),
-          vllm::top_k_per_row_prefill_kernel<kNumThreadsPerBlock, false>(
-              slm,
-              indices.data_ptr<int>(),
-              logits.data_ptr<float>(),
-              /*rowStart=*/nullptr,
-              /*rowEnd=*/nullptr,
-              stride0,
-              stride1,
-              topK,
-              /*offsetIndex=*/0,
-              seqLens.data_ptr<int>(),
-              next_n));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid * block, block),
+        vllm::top_k_per_row_prefill_kernel<kNumThreadsPerBlock, false>(
+            dynamic_smem_in_bytes,
+            indices.data_ptr<int>(),
+            logits.data_ptr<float>(),
+            /*rowStart=*/nullptr,
+            /*rowEnd=*/nullptr,
+            stride0,
+            stride1,
+            topK,
+            /*offsetIndex=*/0,
+            seqLens.data_ptr<int>(),
+            next_n));
   } else {
     // Long sequences are run in two steps
     constexpr auto multipleBlocksPerRowConfig = 10;
@@ -4099,55 +4129,47 @@ void top_k_per_row_decode(
     sycl::range<3> grid_step1(numRows, multipleBlocksPerRowConfig, 1);
     sycl::range<3> block_step1(kNumThreadsPerBlock, 1, 1);
     size_t dynamic_smem_in_bytes_step1 = vllm::stepSharedMemorySize(topK, true);
-    queue.submit([&](sycl::handler& cgh) {
-      // SLM allocation
-      sycl::local_accessor<char, 1> slm(
-          sycl::range<1>(dynamic_smem_in_bytes_step1), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid_step1 * block_step1, block_step1),
-          vllm::top_k_per_row_decode_kernel<
-              kNumThreadsPerBlock,
-              false /*TODO true*/,
-              true>(
-              slm,
-              logits.data_ptr<float>(),
-              seqLens.data_ptr<int>(),
-              outIndicesAux.data_ptr<int>(),
-              stride0,
-              stride1,
-              topK,
-              next_n,
-              outLogitsAux.data_ptr<float>()));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid_step1 * block_step1, block_step1),
+        vllm::top_k_per_row_decode_kernel<
+            kNumThreadsPerBlock,
+            false /*TODO true*/,
+            true>(
+            dynamic_smem_in_bytes_step1,
+            logits.data_ptr<float>(),
+            seqLens.data_ptr<int>(),
+            outIndicesAux.data_ptr<int>(),
+            stride0,
+            stride1,
+            topK,
+            next_n,
+            outLogitsAux.data_ptr<float>()));
 
     // Step 2: merge the results from multiple blocks
     constexpr int kNumThreadsPerBlockMerge = 1024;
     sycl::range<3> grid_step2(numRows, 1, 1);
     sycl::range<3> block_step2(kNumThreadsPerBlockMerge, 1, 1);
     size_t dynamic_smem_in_bytes_step2 = vllm::stepSharedMemorySize(topK);
-    queue.submit([&](sycl::handler& cgh) {
-      // SLM allocation
-      sycl::local_accessor<char, 1> slm(
-          sycl::range<1>(dynamic_smem_in_bytes_step2), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid_step2 * block_step2, block_step2),
-          vllm::top_k_per_row_decode_kernel<
-              kNumThreadsPerBlockMerge,
-              false /*TODO true*/,
-              false,
-              true>(
-              slm,
-              outLogitsAux.data_ptr<float>(),
-              seqLens.data_ptr<int32_t>(),
-              indices.data_ptr<int32_t>(),
-              outLogitsAux.stride(0),
-              1,
-              topK,
-              next_n,
-              /*outLogits=*/nullptr,
-              multipleBlocksPerRowConfig,
-              outIndicesAux.data_ptr<int32_t>()));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid_step2 * block_step2, block_step2),
+        vllm::top_k_per_row_decode_kernel<
+            kNumThreadsPerBlockMerge,
+            false /*TODO true*/,
+            false,
+            true>(
+            dynamic_smem_in_bytes_step2,
+            outLogitsAux.data_ptr<float>(),
+            seqLens.data_ptr<int32_t>(),
+            indices.data_ptr<int32_t>(),
+            outLogitsAux.stride(0),
+            1,
+            topK,
+            next_n,
+            /*outLogits=*/nullptr,
+            multipleBlocksPerRowConfig,
+            outIndicesAux.data_ptr<int32_t>()));
   }
   return;
 }
@@ -4208,23 +4230,19 @@ void top_k_per_row_prefill(
   sycl::range<3> grid(std::max(numInsertionBlocks, 1), 1, 1);
   sycl::range<3> block(kNumThreadsPerBlock, 1, 1);
   if (numInsertionBlocks > 0) {
-    queue.submit([&](sycl::handler& cgh) {
-      // SLM allocation
-      sycl::local_accessor<char, 1> slm(
-          sycl::range<1>(dynamic_smem_in_bytes), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid * block, block),
-          vllm::top_k_per_row_prefill_kernel<kNumThreadsPerBlock, false>(
-              slm,
-              indices.data_ptr<int32_t>(),
-              logits.data_ptr<float>(),
-              rowStarts.data_ptr<int32_t>(),
-              rowEnds.data_ptr<int32_t>(),
-              stride0,
-              stride1,
-              topK,
-              rowOffset));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid * block, block),
+        vllm::top_k_per_row_prefill_kernel<kNumThreadsPerBlock, false>(
+            dynamic_smem_in_bytes,
+            indices.data_ptr<int32_t>(),
+            logits.data_ptr<float>(),
+            rowStarts.data_ptr<int32_t>(),
+            rowEnds.data_ptr<int32_t>(),
+            stride0,
+            stride1,
+            topK,
+            rowOffset));
   }
 
   // For large input sizes, we launch radix sort kernels for the remaining
@@ -4232,22 +4250,18 @@ void top_k_per_row_prefill(
     int numRadixBlocks = numRows - kSortingAlgorithmThreshold;
     sycl::range<3> grid_radix(numRadixBlocks, 1, 1);
     sycl::range<3> block_radix(kNumThreadsPerBlock, 1, 1);
-    queue.submit([&](sycl::handler& cgh) {
-      // SLM allocation
-      sycl::local_accessor<char, 1> slm(
-          sycl::range<1>(dynamic_smem_in_bytes), cgh);
-      cgh.parallel_for(
-          sycl::nd_range<3>(grid_radix * block_radix, block_radix),
-          vllm::top_k_per_row_prefill_kernel<kNumThreadsPerBlock, false>(
-              slm,
-              indices.data_ptr<int32_t>(),
-              logits.data_ptr<float>(),
-              rowStarts.data_ptr<int32_t>(),
-              rowEnds.data_ptr<int32_t>(),
-              stride0,
-              stride1,
-              topK,
-              kSortingAlgorithmThreshold));
-    });
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::nd_range<3>(grid_radix * block_radix, block_radix),
+        vllm::top_k_per_row_prefill_kernel<kNumThreadsPerBlock, false>(
+            dynamic_smem_in_bytes,
+            indices.data_ptr<int32_t>(),
+            logits.data_ptr<float>(),
+            rowStarts.data_ptr<int32_t>(),
+            rowEnds.data_ptr<int32_t>(),
+            stride0,
+            stride1,
+            topK,
+            kSortingAlgorithmThreshold));
   }
 }

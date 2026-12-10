@@ -140,6 +140,13 @@ def written_slots(inp: Inputs):
     return slots
 
 
+def fp8_ordinal(raw: torch.Tensor) -> torch.Tensor:
+    """E4M3 bytes as signed ordinals: adjacent codes differ by exactly 1."""
+    b = raw.to(torch.int32)
+    mag = b & 0x7F
+    return torch.where(b & 0x80 != 0, -mag, mag)
+
+
 def quantize_nope(nope: torch.Tensor):
     """Quantize the NOPE half to FP8 bytes plus one ue8m0 scale per block."""
     fp8_bytes = torch.empty(NOPE_HEAD_DIM, dtype=torch.uint8)
@@ -225,19 +232,8 @@ def reference_kv_compress_insert(inp: Inputs) -> None:
         raw[scale_off + REAL_SCALES] = 0
 
 
-@pytest.mark.parametrize("config", LAYER_CONFIGS, ids=["cr4", "cr128"])
-@pytest.mark.parametrize("num_tokens", [1, 5, 16, 33])
-@pytest.mark.parametrize("case", list(CASES))
-@torch.inference_mode()
-def test_correctness(config, num_tokens, case):
-    """Test written cache bytes and untouched bytes against the reference."""
-    inp = make_inputs(config, num_tokens, case)
-    # Same seed, so the CPU inputs are bit-identical, with a zeroed cache.
-    ref = make_inputs(config, num_tokens, case, device="cpu")
-
-    torch.ops._xpu_C.fused_kv_compress_norm_rope_insert_sparse_attn(*inp)
-    reference_kv_compress_insert(ref)
-
+def check_against_reference(inp: Inputs, ref: Inputs) -> None:
+    """Compare the kernel's cache bytes in ``inp`` with the reference."""
     out_raw = inp.k_cache.cpu().reshape(-1)
     ref_raw = ref.k_cache.reshape(-1)
 
@@ -247,27 +243,140 @@ def test_correctness(config, num_tokens, case):
         untouched[token_off:token_off + TOKEN_STRIDE] = False
         untouched[scale_off:scale_off + SCALE_DIM] = False
 
-        # FP8 NOPE payload and ue8m0 scales must match byte for byte
-        assert torch.equal(
-            out_raw[token_off:token_off + NOPE_HEAD_DIM],
-            ref_raw[token_off:token_off + NOPE_HEAD_DIM],
-        ), f"FP8 NOPE mismatch at slot {kv_slot}"
+        # Scales must match byte for byte. The FP8 NOPE payload may differ by
+        # one code: the kernel sums in a different order than the reference, and
+        # a value rounded to bf16 can land exactly on an fp8 rounding midpoint.
+        nope = slice(token_off, token_off + NOPE_HEAD_DIM)
+        code_diff = (fp8_ordinal(out_raw[nope]) - fp8_ordinal(ref_raw[nope]))
+        assert code_diff.abs().max().item() <= 1, (
+            f"FP8 NOPE mismatch at slot {kv_slot}")
         assert torch.equal(
             out_raw[scale_off:scale_off + SCALE_DIM],
             ref_raw[scale_off:scale_off + SCALE_DIM],
         ), f"Scale mismatch at slot {kv_slot}"
 
         # Rope tail: the SYCL online softmax accumulates in a different order
-        # than the reference, so compare bf16 values instead of raw bytes
+        # than the reference, so compare bf16 values instead of raw bytes,
+        # allowing one bf16 ulp for values above 1
         rope = slice(token_off + NOPE_HEAD_DIM, token_off + TOKEN_STRIDE)
         torch.testing.assert_close(
             out_raw[rope].view(torch.bfloat16).float(),
             ref_raw[rope].view(torch.bfloat16).float(),
-            rtol=0, atol=1e-2,
+            rtol=2**-7, atol=1e-2,
         )
 
     assert torch.equal(out_raw[untouched], ref_raw[untouched]), (
         "Kernel wrote outside the expected slots")
+
+
+@pytest.mark.parametrize("config", LAYER_CONFIGS, ids=["cr4", "cr128"])
+@pytest.mark.parametrize("num_tokens", [1, 5, 16, 33, 200, 777])
+@pytest.mark.parametrize("case", list(CASES))
+@pytest.mark.parametrize("use_workspace", [False, True],
+                         ids=["no_workspace", "workspace"])
+@torch.inference_mode()
+def test_correctness(config, num_tokens, case, use_workspace):
+    """Test written cache bytes and untouched bytes against the reference."""
+    inp = make_inputs(config, num_tokens, case)
+    # Same seed, so the reference inputs are bit-identical, with a zeroed
+    # cache.
+    ref = make_inputs(config, num_tokens, case, device="cpu")
+    workspace = (torch.zeros(num_tokens, dtype=torch.int32, device=DEVICE)
+                 if use_workspace else None)
+
+    torch.ops._xpu_C.fused_kv_compress_norm_rope_insert_sparse_attn(
+        *inp, workspace)
+    reference_kv_compress_insert(ref)
+    check_against_reference(inp, ref)
+    if workspace is not None:
+        # Reused by the next call, so the op must leave it zeroed.
+        assert not workspace.any()
+
+
+def make_prefill_inputs(config, query_lens, starts, seed=7, device=DEVICE,
+                        state_pad=0):
+    """Contiguous per-request positions, as vLLM schedules a prefill batch:
+    only every compress_ratio-th token is a boundary. ``state_pad`` floats of
+    padding follow each half (kv / score) of a state row."""
+    compress_ratio, overlap, kv_blk, state_blk_sz = config
+    state_width = (1 + overlap) * HEAD_SIZE + state_pad
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    max_len = max(s + q for s, q in zip(starts, query_lens))
+
+    positions = torch.cat([
+        torch.arange(s, s + q) for s, q in zip(starts, query_lens)])
+    token_to_req = torch.cat([
+        torch.full((q, ), r, dtype=torch.int32)
+        for r, q in enumerate(query_lens)])
+    num_tokens = positions.numel()
+    is_boundary = (positions + 1) % compress_ratio == 0
+    kv_slot_mapping = torch.full((num_tokens, ), -1, dtype=torch.int64)
+    kv_slot_mapping[is_boundary] = torch.arange(int(is_boundary.sum()))
+
+    state_cache = (torch.randn(NUM_BLOCKS, state_blk_sz, 2 * state_width,
+                               generator=gen) * 0.1)
+    block_table = torch.randint(0, NUM_BLOCKS,
+                                (len(query_lens), max_len // state_blk_sz + 1),
+                                dtype=torch.int32, generator=gen)
+    half = ROPE_HEAD_DIM // 2
+    freq = torch.arange(half, dtype=torch.float32) / half
+    base = torch.arange(max_len + 1, dtype=torch.float32).unsqueeze(1)
+    cos_sin_cache = torch.cat([
+        torch.cos(base * (10000 ** (-freq))),
+        torch.sin(base * (10000 ** (-freq))),
+    ], dim=1)
+    k_cache = torch.zeros(max(NUM_BLOCKS, -(-int(is_boundary.sum()) // kv_blk)),
+                          kv_blk, TOKEN_STRIDE + SCALE_DIM, dtype=torch.uint8)
+    rms_norm_weight = 1 + 0.1 * torch.randn(HEAD_SIZE, generator=gen)
+
+    t = lambda x: x.to(device)  # noqa: E731
+    return Inputs(
+        t(state_cache), t(token_to_req), t(positions),
+        t(torch.arange(num_tokens, dtype=torch.int64)), t(block_table),
+        t(rms_norm_weight), RMS_EPS, t(cos_sin_cache), t(k_cache),
+        t(kv_slot_mapping), kv_blk, compress_ratio, overlap, ROPE_HEAD_DIM,
+        TOKEN_STRIDE, SCALE_DIM, int(k_cache.stride(0)),
+    )
+
+
+@pytest.mark.parametrize("query_lens,starts", [
+    ([3000, 1100], [0, 500]),
+    # > 8192 tokens: the bandwidth-bound launch shapes (2 splits, then 1).
+    ([9000, 7000], [0, 300]),
+    ([131072, 131072], [0, 5]),
+], ids=["4k", "16k", "256k"])
+@torch.inference_mode()
+def test_contiguous_prefill_cr128(query_lens, starts):
+    """Long contiguous prefill: each kernel slot scans many token windows."""
+    config = LAYER_CONFIGS[1]
+    inp = make_prefill_inputs(config, query_lens, starts)
+    ref = make_prefill_inputs(config, query_lens, starts, device="cpu")
+
+    torch.ops._xpu_C.fused_kv_compress_norm_rope_insert_sparse_attn(*inp)
+    reference_kv_compress_insert(ref)
+    check_against_reference(inp, ref)
+
+
+@pytest.mark.parametrize("query_lens,starts", [
+    ([8], [120]),
+    ([128], [0]),
+    ([3000, 1100], [0, 500]),
+    ([131072, 131072], [0, 5]),
+], ids=["8", "128", "4k", "256k"])
+@torch.inference_mode()
+def test_padded_state_cr128(query_lens, starts):
+    """State rows padded to 2 x 516 floats: the score half is only 16-byte
+    aligned, the minimum the op accepts, across all cr=128 launch shapes."""
+    config = LAYER_CONFIGS[1]
+    inp = make_prefill_inputs(config, query_lens, starts, state_pad=4)
+    ref = make_prefill_inputs(config, query_lens, starts, device="cpu",
+                              state_pad=4)
+    workspace = torch.zeros(sum(query_lens), dtype=torch.int32, device=DEVICE)
+
+    torch.ops._xpu_C.fused_kv_compress_norm_rope_insert_sparse_attn(
+        *inp, workspace)
+    reference_kv_compress_insert(ref)
+    check_against_reference(inp, ref)
 
 
 _ROPE_ERR = r"rope_head_dim must be a multiple of 4 and in \[0, 512\]"

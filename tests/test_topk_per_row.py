@@ -186,6 +186,34 @@ def test_medium_topk_decode_mtp_reused_output():
         _assert_exact_rows(logits, output, starts, ends, top_k)
 
 
+@pytest.mark.parametrize("top_k", [512, 1024])
+@pytest.mark.parametrize("fill", ["equal", "two_values"])
+def test_pruned_topk_decode_ties_short_rows_and_offset_rows(top_k, fill):
+    """The 32+ row decode path: crowded ties, rows no longer than top_k, and a
+    row stride that leaves rows unaligned."""
+    next_n, width, rows = 1, 40000, 40
+    torch.manual_seed(31)
+    logits = torch.randn(rows, width + 3, device=DEVICE)
+    if fill == "equal":
+        logits[:8] = 0.5
+    else:
+        logits[:8] = (torch.rand(8, width + 3, device=DEVICE) < 0.1).float()
+    # Offsetting the start by one float leaves every row 4-byte aligned only.
+    view = logits.to(KERNEL_DEVICE)[:, 1:width + 1]
+    lengths = [width] * rows
+    lengths[8:12] = [top_k, top_k - 7, 1, top_k + 1]
+    seq_lens = torch.tensor(lengths, dtype=torch.int32, device=DEVICE)
+    starts = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
+    output = torch.full((rows, top_k), -777, dtype=torch.int32,
+                        device=KERNEL_DEVICE)
+    torch.ops._C.top_k_per_row_decode(view, next_n,
+                                      seq_lens.to(KERNEL_DEVICE), output,
+                                      rows, view.stride(0), view.stride(1),
+                                      top_k)
+    _assert_exact_rows(logits[:, 1:width + 1], output, starts, seq_lens,
+                       top_k)
+
+
 # This file is same as
 # https://github.com/vllm-project/vllm/blob/main/tests/kernels/test_top_k_per_row.py
 # with modification of testing XPU platform. Here just for quick testing, in
@@ -204,7 +232,7 @@ MINI_PYTEST_PARAMS = {
 
 # Test parameters
 NUM_ROWS = [1, 32, 2050, 8239]
-TOP_K_VALUES = [2048, 3000]
+TOP_K_VALUES = [512, 1024, 2048, 3000]
 BATCH_SIZE = [1, 2, 512]
 NEXT_N = [1, 8]
 DATA_GENERATION = ["random", "10LSBits"]

@@ -190,4 +190,28 @@ inline void dispatch_quant_chunks(
   }
 }
 
+// A row is owned by one work-group of whole sub-groups. When the row is
+// narrower than a sub-group, halve CPT while that leaves fewer of its lanes
+// idle, then call launch_cpt with the chosen CPT tag.
+template <typename CptTag, typename Fn>
+inline void
+launch_with_row_fill_cpt(CptTag cpt_tag, int64_t num_chunks, Fn&& launch_cpt) {
+  auto fill = [&](int64_t cpt) {
+    const int64_t lanes = num_chunks / cpt;
+    return static_cast<double>(lanes) / ((lanes + 31) / 32 * 32);
+  };
+  constexpr int CPT = CptTag::value;
+  if constexpr (CPT >= 2) {
+    if (num_chunks / CPT < 32 && fill(CPT / 2) > fill(CPT)) {
+      if (CPT == 4 && fill(1) <= fill(2)) {
+        launch_cpt(std::integral_constant<int, 2>{});
+      } else {
+        launch_cpt(std::integral_constant<int, 1>{});
+      }
+      return;
+    }
+  }
+  launch_cpt(cpt_tag);
+}
+
 }  // namespace vllm
