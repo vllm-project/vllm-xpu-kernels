@@ -7,9 +7,9 @@
 # mechanism (csrc/xpu/attn/.../paged_decode_configure.cmake).
 #
 # Entry point: gate_up_configure(<target>) Generates the TUs, adds them to
-# <target>, defines GATE_UP_HAS_<ACT>_<CLAMP> for the built triples, and writes
-# a generated header listing the built set (consumed by the
-# cutlass_grouped_gemm_gate_up_supported op).
+# <target>, defines GATE_UP_HAS_<ACT>_<CLAMP> on each dtype's switch TU for the
+# triples built for that dtype, and writes a generated header listing the built
+# set (consumed by the cutlass_grouped_gemm_gate_up_supported op).
 #
 # Config selection (first match wins): -DVLLM_GATE_UP_CONFIG=<path|preset>
 # explicit file or preset name GATE_UP_ACTS env var                  dev
@@ -35,12 +35,22 @@ set(_GATE_UP_TRAITS_mxfp4 greedy_mxfp4_traits.hpp)
 set(_GATE_UP_TRAITS_mxfp4_fp8 greedy_traits_w4a8.hpp)
 
 # activation token (as written in the .conf) -> MoEActivationType enum name.
-# relu2_no_mul is intentionally unmapped: it is never fused.
+# relu2_no_mul is intentionally unmapped: it is never fused. swigluoai is never
+# fused either: swigluoai_and_mul reads interleaved gate/up channels, while the
+# fused kernel pairs the first and second halves of w13 and prepacking does not
+# de-interleave them. Config lines naming it are skipped with a warning.
 set(_GATE_UP_ACT_ENUM_silu SILU)
 set(_GATE_UP_ACT_ENUM_gelu GELU)
 set(_GATE_UP_ACT_ENUM_gelu_tanh GELU_TANH)
-set(_GATE_UP_ACT_ENUM_swigluoai SWIGLUOAI)
 set(_GATE_UP_ACT_ENUM_swiglustep SWIGLUSTEP)
+# dtype token -> the switch TU (under runner/) that dispatches its kernels.
+set(_GATE_UP_SWITCH_bf16 gate_up_bf16.cpp)
+set(_GATE_UP_SWITCH_fp16 gate_up_fp16.cpp)
+set(_GATE_UP_SWITCH_fp8 gate_up_fp8_tensor.cpp)
+set(_GATE_UP_SWITCH_fp8block gate_up_fp8_block.cpp)
+set(_GATE_UP_SWITCH_mxfp8 gate_up_mxfp8.cpp)
+set(_GATE_UP_SWITCH_mxfp4 gate_up_mxfp4.cpp)
+set(_GATE_UP_SWITCH_mxfp4_fp8 gate_up_w4a8.cpp)
 
 set(_GATE_UP_ALL_DTYPES
     bf16
@@ -50,7 +60,7 @@ set(_GATE_UP_ALL_DTYPES
     mxfp8
     mxfp4
     mxfp4_fp8)
-set(_GATE_UP_ALL_ACTS silu gelu gelu_tanh swigluoai swiglustep)
+set(_GATE_UP_ALL_ACTS silu gelu gelu_tanh swiglustep)
 set(_GATE_UP_ALL_CLAMPS false true)
 
 # ---------------------------------------------------------------------------
@@ -144,6 +154,11 @@ function(_gate_up_parse_config CONFIG_FILE OUT_TRIPLES)
     else()
       message(FATAL_ERROR "Invalid gate/up config line: '${_line}'")
     endif()
+    if("${_acts}" STREQUAL "swigluoai")
+      message(WARNING "Skipping gate/up config line '${_line}': swigluoai is "
+                      "never fused and always takes the non-fused path.")
+      continue()
+    endif()
 
     foreach(_dt ${_dtypes})
       if(NOT _dt IN_LIST _GATE_UP_ALL_DTYPES)
@@ -216,7 +231,9 @@ function(gate_up_configure TARGET)
 
   set(_gen_srcs)
   set(_heavy_srcs)
-  set(_has_macros)
+  foreach(_dt ${_GATE_UP_ALL_DTYPES})
+    set(_has_macros_${_dt})
+  endforeach()
   # "dtype_enum act_enum clamp01" lines for the generated header
   set(_supported_rows)
   set(_heavy_dtypes mxfp8 mxfp4 mxfp4_fp8 fp8 fp8block)
@@ -250,10 +267,12 @@ function(gate_up_configure TARGET)
       list(APPEND _heavy_srcs "${_src}")
     endif()
 
-    # GATE_UP_HAS_<ACT>_<CLAMP>, e.g. GATE_UP_HAS_SILU_NOCLAMP. The switch only
-    # references a kernel when its macro is defined, so leaving a triple out of
-    # the whitelist cannot create an undefined reference.
-    list(APPEND _has_macros "GATE_UP_HAS_${GATE_UP_ACT_ENUM}_${_clamp_tag}=1")
+    # GATE_UP_HAS_<ACT>_<CLAMP>, e.g. GATE_UP_HAS_SILU_NOCLAMP, collected per
+    # dtype. Its switch TU only references a kernel when the macro is defined,
+    # so leaving a triple out of the whitelist cannot create an undefined
+    # reference.
+    list(APPEND _has_macros_${_dt}
+         "GATE_UP_HAS_${GATE_UP_ACT_ENUM}_${_clamp_tag}=1")
     list(
       APPEND
       _supported_rows
@@ -261,14 +280,22 @@ function(gate_up_configure TARGET)
     )
   endforeach()
 
-  list(REMOVE_DUPLICATES _has_macros)
   list(REMOVE_DUPLICATES _supported_rows)
   list(LENGTH _gen_srcs _ngen)
   message(STATUS "Fused gate/up: generating ${_ngen} kernel TU(s)")
 
   target_sources(${TARGET} PRIVATE ${_gen_srcs})
-  foreach(_m ${_has_macros})
-    target_compile_definitions(${TARGET} PRIVATE "${_m}")
+  # Define each dtype's macros only on that dtype's switch TU: a target-wide
+  # definition would make every switch reference kernels that were built for
+  # another dtype only.
+  foreach(_dt ${_GATE_UP_ALL_DTYPES})
+    if(_has_macros_${_dt})
+      list(REMOVE_DUPLICATES _has_macros_${_dt})
+      set_property(
+        SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/runner/${_GATE_UP_SWITCH_${_dt}}"
+        APPEND
+        PROPERTY COMPILE_DEFINITIONS ${_has_macros_${_dt}})
+    endif()
   endforeach()
 
   # Generated header listing the built (dtype, act, clamp) set, consumed by the

@@ -244,23 +244,34 @@ def ref_fused_moe(recipe,
                                          w13_scales[expert_id, :, :])
         ###
 
-        w1, w3 = torch.split(expert_w13,
-                             int(list(expert_w13.shape)[0] / 2),
-                             dim=0)
-        if w13_bias is not None:
-            w1_bias, w3_bias = w13_bias[expert_id, :].chunk(2)
-        act_fn = torch.nn.SiLU()
+        if activation == "swigluoai":
+            # swigluoai_and_mul reads interleaved gate/up channels.
+            w1, w3 = expert_w13[0::2], expert_w13[1::2]
+            if w13_bias is not None:
+                w1_bias = w13_bias[expert_id, 0::2]
+                w3_bias = w13_bias[expert_id, 1::2]
+        else:
+            w1, w3 = torch.split(expert_w13,
+                                 int(list(expert_w13.shape)[0] / 2),
+                                 dim=0)
+            if w13_bias is not None:
+                w1_bias, w3_bias = w13_bias[expert_id, :].chunk(2)
         gemm1 = _ref_matmul(expert_tokens, w1)
         if w13_bias is not None:
             gemm1 += w1_bias.to(torch.float32)
 
-        gate = act_fn(gemm1)
         up = _ref_matmul(expert_tokens, w3)
         if w13_bias is not None:
             up += w3_bias.to(torch.float32)
 
         ### quant act for gemm2 and dequant weight 2
-        gemm2_input = gate * up
+        if activation == "swigluoai":
+            # swigluoai_and_mul defaults: alpha 1.702, limit 7.0.
+            gate = gemm1.clamp(max=7.0)
+            gemm2_input = ((up.clamp(min=-7.0, max=7.0) + 1) * gate *
+                           torch.sigmoid(1.702 * gate))
+        else:
+            gemm2_input = torch.nn.functional.silu(gemm1) * up
         expert_w2 = w2[expert_id, :, :]
         if recipe == "fp8block":
             expert_w2 = hp_from_128x128(w2[expert_id, :, :],
@@ -668,6 +679,82 @@ def test_fused_moe_bias_with_padding_routes(routing, recipe, fused_gate_up,
     assert torch.isfinite(out).all()
     assert (out[pad] == 0).all(), "padding tokens must produce 0"
     torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("recipe", ["bf16", "mxfp4"])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_fused_moe_swigluoai_interleaved(recipe, has_bias, monkeypatch):
+    """swigluoai_and_mul reads interleaved gate/up channels, while the fused
+    gate/up kernel pairs the two halves of w13. A call that is eligible for
+    the fused path must still match the interleaved reference."""
+    import vllm_xpu_kernels.fused_moe_interface as fmi
+    if recipe == "mxfp4" and torch.ops._xpu_C.is_nvl_p(0):
+        pytest.skip(reason="MXFP4 is not supported on NVL_P")
+    monkeypatch.delenv(REF_FUSED_MOE_ENV, raising=False)
+    monkeypatch.setenv(USE_MXFP4_FP8_ENV, "0")
+    monkeypatch.setattr(fmi, "GATE_UP_MIN_ROWS", 1)
+
+    seed_everything(7)
+    m, n, k, e, topk = 256, 256, 512, 8, 2
+    data_dtype, _ = RECIPE_TO_DTYPE[recipe]
+    data_factor = 1.0 / math.sqrt(k)
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float32) * data_factor
+    w13 = torch.randn(
+        (e, 2 * n, k), device=DEVICE, dtype=torch.float32) * data_factor
+    w2 = torch.randn(
+        (e, k, n), device=DEVICE, dtype=torch.float32) * data_factor
+    w13_bias = w2_bias = None
+    if has_bias:
+        w13_bias = torch.randn((e, 2 * n), device=DEVICE) / 16
+        w2_bias = torch.randn((e, k), device=DEVICE) / 16
+    if recipe == "bf16":
+        x, w13, w2 = x.to(data_dtype), w13.to(data_dtype), w2.to(data_dtype)
+        if has_bias:
+            w13_bias = w13_bias.to(data_dtype)
+            w2_bias = w2_bias.to(data_dtype)
+        w13_scales = w2_scales = None
+    else:
+        w13, w13_scales = quant_mxfp_weight(w13, recipe)
+        w2, w2_scales = quant_mxfp_weight(w2, recipe)
+        # The kernel quantizes bf16 activations; round once so the reference
+        # quantizes the same values.
+        x = x.to(torch.bfloat16).to(torch.float32)
+
+    scores = torch.randn((m, e), device=DEVICE, dtype=torch.float32)
+    topk_weights, topk_ids = torch.topk(scores, k=topk, dim=-1, sorted=False)
+    ref_out = ref_fused_moe(recipe, x, w13, w13_scales, w13_bias, w2,
+                            w2_scales, w2_bias, topk_weights, topk_ids, topk,
+                            "swigluoai", e)
+
+    hidden_states, a1q_scale = _to_kernel(x), None
+    if recipe != "bf16":
+        hidden_states, a1q_scale = quant_act_xpu(
+            hidden_states.to(torch.bfloat16), recipe)
+    moe = XpuFusedMoe(w13=_to_kernel(w13),
+                      w13_scales=_to_kernel(w13_scales),
+                      w13_bias=_to_kernel(w13_bias),
+                      w2=_to_kernel(w2),
+                      w2_scales=_to_kernel(w2_scales),
+                      w2_bias=_to_kernel(w2_bias),
+                      n_experts_per_token=topk,
+                      activation="swigluoai",
+                      num_experts=e,
+                      is_mxfp4=(recipe == "mxfp4"),
+                      gemm1_clamp_limit=7.0)
+    moe.prepack_weights()
+    assert moe.recipe == recipe
+    assert not moe._use_ref
+
+    out = torch.empty((m, k), dtype=x.dtype, device=KERNEL_DEVICE)
+    moe.apply(output=out,
+              hidden_states=hidden_states,
+              topk_weights=_to_kernel(topk_weights),
+              topk_ids=_to_kernel(topk_ids),
+              a1q_scale=a1q_scale)
+    torch.xpu.synchronize()
+
+    torch.testing.assert_close(out.to(DEVICE), ref_out, rtol=2e-2, atol=2e-2)
+    assert not moe._use_gate_up, "swigluoai must take the non-fused path"
 
 
 @pytest.mark.parametrize("m", [64, 384, 640, 2048])

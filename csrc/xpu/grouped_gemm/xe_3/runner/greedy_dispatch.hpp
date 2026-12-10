@@ -339,8 +339,9 @@ struct GateUpArguments {
 // per-(dtype,act,clamp) instantiation TU can reference it without instantiating
 // the CuTe kernel in every translation unit (that is what caused the build
 // OOM). Which triples are actually instantiated is driven by the
-// kernel_configs whitelist; the build defines GATE_UP_HAS_<ACT>_<CLAMP> for the
-// ones it generated so the switch only references those.
+// kernel_configs whitelist; the build defines GATE_UP_HAS_<ACT>_<CLAMP> on each
+// dtype's switch TU for the ones it generated for that dtype, so the switch
+// only references those.
 template <GreedyDtype Dtype, MoEActivationType Act, bool HasClamp>
 void launch_gate_up_act_clamp(sycl::queue& stream, GateUpArguments args);
 

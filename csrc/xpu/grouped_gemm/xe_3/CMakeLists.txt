@@ -28,8 +28,10 @@ target_link_options(grouped_gemm_xe_3 PRIVATE -Xs
 # Which triples are built is a whitelist (kernel_configs/gate_up_*.conf), so a
 # deployment only compiles the kernels it will actually dispatch. gate_up_
 # configure() parses the whitelist, generates the TUs, defines
-# GATE_UP_HAS_<ACT>_<CLAMP> for the built triples, routes the heavy ones through
-# the heavy_compile job pool, and writes the generated supported-set header.
+# GATE_UP_HAS_<ACT>_<CLAMP> on each dtype's switch TU for that dtype's built
+# triples, routes the heavy ones through the heavy_compile job pool, and writes
+# the generated supported-set header.
+#
 # -DVLLM_GATE_UP_CONFIG=gate_up_full   # or a path; default is gate_up_default
 # export GATE_UP_ACTS=silu             # dev override: build a subset of acts
 # ---------------------------------------------------------------------------

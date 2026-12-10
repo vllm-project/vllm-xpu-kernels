@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the fused MoE gate/up (gemm1 + activation) Xe3 kernel.
 
-For each recipe/activation/clamp, checks cutlass_grouped_gemm_gate_up_interface
-against the non-fused path it replaces (the fusion-correctness signal) and an
-fp32 reference (the quant-error bound). Companion to test_fused_moe_xe3.py.
+For each recipe and clamp setting, checks
+cutlass_grouped_gemm_gate_up_interface against the non-fused path it replaces
+(the fusion-correctness signal) and an fp32 reference (the quant-error bound).
+Companion to test_fused_moe_xe3.py.
 """
 import math
 
@@ -33,12 +34,6 @@ pytestmark = pytest.mark.skipif(
 
 DEVICE = KERNEL_DEVICE
 SILU = 0  # MoEActivationKind id for silu
-SWIGLUOAI = 3  # MoEActivationKind id for swigluoai (always clamped; limit 7.0)
-# swigluoai's own hardcoded constants (see moe_swigluoai_and_mul in
-# xe_moe_activation.hpp): glu = clamp(gate,+a)·sigmoid(1.702·clamp(gate,+a)),
-# out = (clamp(up,±a) + 1)·glu, with a = 7.0.
-SWIGLUOAI_ALPHA = 1.702
-SWIGLUOAI_LIMIT = 7.0
 
 # (m, inter, hidden). m is total tokens * topk after routing; these are the
 # small prefill-ish shapes the correctness suite exercises, plus one wider one.
@@ -60,12 +55,6 @@ def _apply_gate_up_act(gate, up, act_id):
     """fp32 reference of moe_apply_activation for the gate/up pair."""
     if act_id == SILU:
         return torch.nn.functional.silu(gate) * up
-    if act_id == SWIGLUOAI:
-        a = SWIGLUOAI_LIMIT
-        cg = gate.clamp(max=a)
-        cu = up.clamp(min=-a, max=a)
-        glu = cg * torch.sigmoid(cg * SWIGLUOAI_ALPHA)
-        return (cu + 1.0) * glu
     raise ValueError(f"unhandled activation id {act_id}")
 
 
@@ -77,9 +66,8 @@ def _ref_gate_up(a_f32, w13_f32, counts, bias_f32, clamp=0.0, act_id=SILU):
     bias_f32 : [E, 2*inter] or None
     clamp    : epilogue SwiGLU limit; 0 disables. Applied after bias, before the
                activation, matching the kernel's epilogue: gate is capped at
-               +limit, up is clamped to [-limit, +limit]. (swigluoai applies its
-               own hardcoded 7.0 clamp inside the activation, on top of this.)
-    act_id   : MoEActivationKind id (SILU or SWIGLUOAI).
+               +limit, up is clamped to [-limit, +limit].
+    act_id   : MoEActivationKind id (SILU).
     """
     inter = w13_f32.shape[1] // 2
     out = torch.empty((a_f32.shape[0], inter), dtype=torch.float32,
@@ -258,46 +246,33 @@ def _warm_up():
 @pytest.mark.parametrize("recipe", RECIPES)
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("clamp", [0.0, 0.5])
-@pytest.mark.parametrize("activation", ["silu", "swigluoai"])
 def test_fused_gate_up(m, inter, hidden, e, recipe, has_bias, clamp,
-                       activation, monkeypatch):
+                       monkeypatch):
     if recipe in ("mxfp4", "mxfp4_fp8") and torch.ops._xpu_C.is_nvl_p(0):
         pytest.skip("MXFP4 is not supported on NVL_P")
     if recipe == "fp8block" and (hidden % 128 or (2 * inter) % 128):
         pytest.skip("fp8block needs N and K divisible by 128")
-    # swigluoai is only ever built (and used) clamped; its kernel applies its
-    # own hardcoded 7.0 limit, and the epilogue clamp_limit stacks on top. Skip
-    # the unclamped swigluoai combo, which has no kernel.
-    if activation == "swigluoai" and clamp == 0.0:
-        pytest.skip("swigluoai is always clamped; no unclamped kernel")
     # Skip recipe/shape combos this build did not compile a fused kernel for.
     # The clamp (SwiGLU-limit) variant is a separate compiled kernel, so gate
-    # on the actual (activation, clamp) pair.
-    act_id = _gate_up_activation_id(activation)
-    if not _gate_up_kernel_built(recipe, act_id, clamp=clamp > 0):
+    # on the actual clamp setting.
+    if not _gate_up_kernel_built(recipe, SILU, clamp=clamp > 0):
         pytest.skip(f"no fused gate/up kernel built for "
-                    f"{recipe}/{activation}/clamp={clamp > 0}")
+                    f"{recipe}/silu/clamp={clamp > 0}")
 
     seed_everything(7)
-    x = _build(recipe, m, inter, hidden, e, has_bias, clamp, act_id)
+    x = _build(recipe, m, inter, hidden, e, has_bias, clamp)
 
-    fused = _run_fused(x, clamp, act_id).float()
-    unfused = _run_unfused(x, clamp, act_id).float()
+    fused = _run_fused(x, clamp).float()
+    unfused = _run_unfused(x, clamp).float()
     ref = x["ref"]
 
     # Fusion correctness: fused and non-fused are the same gemm1 and quant,
     # differing only in the activation fold, so they must agree tightly. This
-    # is the real fusion signal and stays tight for every activation.
+    # is the real fusion signal.
     torch.testing.assert_close(fused, unfused, rtol=2e-2, atol=2e-2)
 
     # Both must also track the fp32 reference within the recipe's quant noise.
-    # swigluoai's (up + 1)·glu offset amplifies the gemm1 rounding error (fused
-    # and unfused match to ~1e-7 above, so this is fp precision, not fusion);
-    # give it a wider bound, wider still with a bias widening the gemm1 range.
     rtol, atol = _REF_TOL[recipe]
-    if activation == "swigluoai":
-        rtol = max(rtol, 1e-1)
-        atol = max(atol, 3e-1 if has_bias else 1.5e-1)
     torch.testing.assert_close(fused, ref, rtol=rtol, atol=atol)
 
 

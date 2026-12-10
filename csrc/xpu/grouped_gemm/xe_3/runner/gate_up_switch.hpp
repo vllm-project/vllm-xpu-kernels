@@ -3,9 +3,10 @@
 // Lightweight activation + clamp switch for the fused gate/up launcher. Sees
 // only the *declaration* of launch_gate_up_act_clamp, so it instantiates no
 // kernel (each (dtype,act,clamp) triple lives in its own generated TU to bound
-// compile memory). The build defines GATE_UP_HAS_<ACT>_<CLAMP> for exactly the
-// whitelisted triples; the switch only references those, and the Python side
-// falls back to the non-fused path for anything not built.
+// compile memory). The build defines GATE_UP_HAS_<ACT>_<CLAMP> on each dtype's
+// switch TU (runner/gate_up_<dtype>.cpp) for exactly that dtype's whitelisted
+// triples; the switch only references those, and the Python side falls back to
+// the non-fused path for anything not built.
 #pragma once
 
 #include <c10/util/Exception.h>
@@ -16,8 +17,7 @@
 namespace gpu::cutlass_kernel::grouped_gemm {
 
 // Emit a clamp case for (ACT_KIND -> ACT_ENUM) only if its triple was built;
-// the two clamp variants are guarded independently (swigluoai is always
-// clamped in practice).
+// the two clamp variants are guarded independently.
 #define GATE_UP_CLAMP_CASE(DTYPE, ACT_ENUM, CLAMP_TAG, HAS_CLAMP)          \
   launch_gate_up_act_clamp<DTYPE, MoEActivationType::ACT_ENUM, HAS_CLAMP>( \
       stream, args)
