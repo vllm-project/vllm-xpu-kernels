@@ -135,6 +135,41 @@ def test_init_accepts_non_contiguous_and_prepacked_weights(monkeypatch):
     assert moe_reloaded.inter_size == inter_size
 
 
+def _bf16_moe(num_experts=2, inter_size=16, hidden_size=32):
+    return XpuFusedMoe(
+        w13=torch.randn(num_experts, 2 * inter_size, hidden_size,
+                        dtype=torch.bfloat16),
+        w13_scales=None,
+        w13_bias=None,
+        w2=torch.randn(num_experts, hidden_size, inter_size,
+                       dtype=torch.bfloat16),
+        w2_scales=None,
+        w2_bias=None,
+        n_experts_per_token=1,
+        activation="silu",
+        num_experts=num_experts,
+    )
+
+
+@pytest.mark.parametrize("uses_xe2", [True, False])
+def test_uses_xe2_grouped_gemm_reports_kernel_choice(monkeypatch, uses_xe2):
+    monkeypatch.setattr(fmi, "_uses_xe2_grouped_gemm", lambda _: uses_xe2)
+
+    moe = _bf16_moe()
+
+    assert moe.uses_xe2_grouped_gemm is uses_xe2
+    with pytest.raises(AttributeError):
+        moe.uses_xe2_grouped_gemm = not uses_xe2
+
+
+def test_uses_xe2_grouped_gemm_follows_force_xe3p_kernel(monkeypatch):
+    # FORCE_XE3P_KERNEL selects xe_3 before any device query, so this holds
+    # on every device, Xe2 included.
+    monkeypatch.setenv("FORCE_XE3P_KERNEL", "1")
+
+    assert _bf16_moe().uses_xe2_grouped_gemm is False
+
+
 @pytest.mark.parametrize("uses_xe2", [True, False])
 def test_prepack_block_fp8_scales(monkeypatch, uses_xe2):
     monkeypatch.setattr(fmi, "_uses_xe2_grouped_gemm", lambda _: uses_xe2)
