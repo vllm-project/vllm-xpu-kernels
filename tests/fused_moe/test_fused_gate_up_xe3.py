@@ -387,3 +387,30 @@ def test_fused_gate_up_narrow_inter(m, inter, has_bias):
     torch.testing.assert_close(fused, _run_unfused(x).float(), rtol=2e-2,
                                atol=2e-2)
     torch.testing.assert_close(fused, x["ref"], rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.parametrize("op_name", [
+    "cutlass_grouped_gemm_interface", "cutlass_grouped_gemm_w2_interface",
+    "cutlass_grouped_gemm_gate_up_interface"
+])
+def test_grouped_gemm_schema(op_name):
+    """The ops write ptr_D and return it, which their schemas must declare:
+    graph passes may drop a call to a functional op whose result is unused."""
+    gate_up = op_name == "cutlass_grouped_gemm_gate_up_interface"
+    if gate_up and not _gate_up_kernel_built("bf16", SILU, clamp=False):
+        pytest.skip("no fused gate/up kernel built for bf16/silu")
+    seed_everything(7)
+    m, inter, hidden, e = 256, 256, 512, 8
+    x = _build("bf16", m, inter, hidden, e, has_bias=False)
+    n = inter if gate_up else 2 * inter
+    kwargs = dict(ptr_A=x["a"], ptr_A_scale=None, ptr_B=x["w13"],
+                  ptr_B_scale=None, ptr_bias=None,
+                  ptr_D=torch.empty((m, n), dtype=torch.bfloat16,
+                                    device=DEVICE),
+                  rows_per_expert=x["rows"], K=hidden, num_experts=e,
+                  num_tokens=m, b_prepacked=x["b_prepacked"])
+    kwargs.update(dict(inter=inter, activation=SILU) if gate_up else dict(N=n))
+    # Schema checking can't compare FP4/e8m0 inputs, so the ptr_D_scale
+    # (MX output) path is left to the declaration.
+    torch.library.opcheck(getattr(torch.ops._xpu_C, op_name).default, (),
+                          kwargs, test_utils="test_schema")

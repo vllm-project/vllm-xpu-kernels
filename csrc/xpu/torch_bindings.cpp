@@ -60,10 +60,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
 #ifdef VLLM_MOE_ENABLED
   xpu_ops.def(
       "cutlass_grouped_gemm_interface(Tensor ptr_A, Tensor? ptr_A_scale, "
-      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor ptr_D, "
-      "Tensor rows_per_expert, int N, int K, int num_experts, str "
+      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor(a!) "
+      "ptr_D, Tensor rows_per_expert, int N, int K, int num_experts, str "
       "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
-      "Tensor(a!)? expert_plan=None, bool expert_plan_ready=False) -> Tensor");
+      "Tensor(b!)? expert_plan=None, bool expert_plan_ready=False) -> "
+      "Tensor(a)");
   xpu_ops.impl(
       "cutlass_grouped_gemm_interface",
       torch::kXPU,
@@ -72,10 +73,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
   // The MoE down projection (w2): same signature, its own kernels.
   xpu_ops.def(
       "cutlass_grouped_gemm_w2_interface(Tensor ptr_A, Tensor? ptr_A_scale, "
-      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor(b!) ptr_D, "
-      "Tensor rows_per_expert, int N, int K, int num_experts, str "
+      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor(a!) "
+      "ptr_D, Tensor rows_per_expert, int N, int K, int num_experts, str "
       "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
-      "Tensor(a!)? expert_plan=None, bool expert_plan_ready=False) -> Tensor(b)");
+      "Tensor(b!)? expert_plan=None, bool expert_plan_ready=False) -> "
+      "Tensor(a)");
   xpu_ops.impl(
       "cutlass_grouped_gemm_w2_interface",
       torch::kXPU,
@@ -94,10 +96,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
   xpu_ops.def(
       "cutlass_grouped_gemm_gate_up_interface(Tensor ptr_A, Tensor? "
       "ptr_A_scale, Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, "
-      "Tensor ptr_D, Tensor rows_per_expert, int inter, int K, int "
+      "Tensor(a!) ptr_D, Tensor rows_per_expert, int inter, int K, int "
       "num_experts, int activation, float clamp_limit=0.0, str "
       "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
-      "Tensor? ptr_D_scale=None, int routed_rows=0) -> Tensor");
+      "Tensor(b!)? ptr_D_scale=None, int routed_rows=0) -> Tensor(a)");
   xpu_ops.impl(
       "cutlass_grouped_gemm_gate_up_interface",
       torch::kXPU,
