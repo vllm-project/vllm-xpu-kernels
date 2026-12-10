@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
 import time
 
 import pytest
@@ -85,3 +86,98 @@ def test_vmm_reports_errors() -> None:
             ops.vmm_granularity(device)
         with pytest.raises(RuntimeError, match="Invalid XPU device index"):
             ops.vmm_tensor_from_ptr(0, 0, device)
+    if not DEVICES:
+        return
+    granularity = ops.vmm_granularity(DEVICES[0])
+    handle = ops.vmm_create(granularity, DEVICES[0])
+    try:
+        with pytest.raises(RuntimeError, match="exportable=True"):
+            ops.vmm_export_fd(handle)
+    finally:
+        ops.vmm_release(handle)
+    with pytest.raises(RuntimeError, match="Invalid file descriptor"):
+        ops.vmm_import_fd(-1, granularity, DEVICES[0])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_vmm_export_import_fd_shares_memory(device) -> None:
+    """Import the dma-buf of an exportable allocation at a second address;
+    both mappings must see each other's writes."""
+    granularity = ops.vmm_granularity(device, True)
+    size = 2 * granularity
+    src_handle = ops.vmm_create(size, device, True)
+    try:
+        fd = ops.vmm_export_fd(src_handle)
+        assert fd >= 0
+        dst_handle = ops.vmm_import_fd(fd, size, device)
+        os.close(fd)
+        try:
+            src_base = ops.vmm_reserve(size)
+            dst_base = ops.vmm_reserve(size)
+            try:
+                ops.vmm_map(src_base, size, src_handle)
+                ops.vmm_map(dst_base, size, dst_handle)
+                try:
+                    ops.vmm_set_access(src_base, size, device)
+                    ops.vmm_set_access(dst_base, size, device)
+                    src = ops.vmm_tensor_from_ptr(src_base, size, device)
+                    dst = ops.vmm_tensor_from_ptr(dst_base, size, device)
+                    assert src.data_ptr() != dst.data_ptr()
+                    src.view(torch.int32).copy_(
+                        torch.arange(size // 4, dtype=torch.int32,
+                                     device=src.device))
+                    dst[:256].fill_(7)
+                    torch.xpu.synchronize(device)
+                    assert torch.equal(dst, src)
+                    assert int(src[:256].sum()) == 7 * 256
+                    del src, dst
+                finally:
+                    ops.vmm_unmap(src_base, size)
+                    ops.vmm_unmap(dst_base, size)
+            finally:
+                ops.vmm_free_reserved(src_base, size)
+                ops.vmm_free_reserved(dst_base, size)
+        finally:
+            ops.vmm_release(dst_handle)
+    finally:
+        ops.vmm_release(src_handle)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_vmm_owning_tensor_releases_on_last_view(device) -> None:
+    """The owning tensor keeps the mapping alive for views and unmaps,
+    releases and frees once the last view is gone."""
+    size = ops.vmm_granularity(device)
+    handle = ops.vmm_create(size, device)
+    base = ops.vmm_reserve(size)
+    ops.vmm_map(base, size, handle)
+    ops.vmm_set_access(base, size, device)
+    owner = ops.vmm_owning_tensor(base, size, device, handle)
+    view = owner[: size // 2].view(torch.int32)
+    del owner
+    view.fill_(3)
+    torch.xpu.synchronize(device)
+    assert int(view.sum()) == 3 * (size // 8)
+    del view
+    with pytest.raises(RuntimeError, match="Unknown VMM handle"):
+        ops.vmm_release(handle)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_vmm_exportable_granularity(device) -> None:
+    """Sizes rounded to the exportable granularity are accepted by
+    vmm_create(exportable=True); sizes that only meet the plain
+    granularity are not."""
+    plain = ops.vmm_granularity(device)
+    exportable = ops.vmm_granularity(device, True)
+    assert exportable % plain == 0
+    if exportable == plain:
+        pytest.skip("device has a single page size")
+    # Qwen3-8B embedding, 64 KiB aligned but not 2 MiB aligned
+    size = 1244659712
+    assert size % plain == 0 and size % exportable != 0
+    with pytest.raises(RuntimeError, match="zePhysicalMemCreate"):
+        ops.vmm_create(size, device, True)
+    handle = ops.vmm_create(
+        (size + exportable - 1) // exportable * exportable, device, True)
+    ops.vmm_release(handle)
