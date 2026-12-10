@@ -540,6 +540,116 @@ function(define_gpu_extension_target GPU_MOD_NAME)
 endfunction()
 
 #
+# Resolve SYCL AOT compile and link flags for a comma-separated device list.
+#
+# Supported Intel GPU devices (BMG, CRI, NVL-P, PTL) are mapped directly to
+# -fsycl-targets=intel_gpu_<arch>,... (deduplicated), avoiding the deprecated
+# spir64_gen backend and enabling per-arch target macros. Other devices or
+# stepping-specific overrides (for example "pvc", "bmg-g21-a0", or a hex ID)
+# fall back to spir64_gen with -Xsycl-target-backend=spir64_gen "-device
+# <remaining>". An empty device list yields no target flags (JIT, generic
+# spir64). The SPIR-V extensions in SYCL_SPIRV_EXT_FLAGS (if set) are forwarded
+# to llvm-spirv for every target.
+#
+# Usage: resolve_sycl_aot_flags("<devices_csv>" COMPILE_FLAGS_OUT <out_var>
+# LINK_FLAGS_OUT <out_var>)
+#
+function(resolve_sycl_aot_flags DEVICES_CSV)
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "COMPILE_FLAGS_OUT;LINK_FLAGS_OUT"
+                        "")
+
+  set(_compile_flags "")
+  set(_link_flags "")
+
+  # Normalize: collapse empty entries and strip leading/trailing commas.
+  set(_devices "${DEVICES_CSV}")
+  string(REGEX REPLACE ",+" "," _devices "${_devices}")
+  string(REGEX REPLACE "^,|,$" "" _devices "${_devices}")
+
+  set(_arch_targets "")
+  set(_spirgen_devices "")
+  string(REPLACE "," ";" _dev_list "${_devices}")
+  foreach(_dev IN LISTS _dev_list)
+    string(STRIP "${_dev}" _dev)
+    if(NOT _dev)
+      continue()
+    endif()
+    string(TOLOWER "${_dev}" _dev_lower)
+    set(_mapped "")
+    if(_dev_lower MATCHES "^intel_gpu_")
+      set(_mapped "${_dev_lower}")
+    elseif(_dev_lower STREQUAL "cri" OR _dev_lower STREQUAL "cri-a0")
+      set(_mapped "intel_gpu_cri")
+    elseif(
+      _dev_lower STREQUAL "nvl-p"
+      OR _dev_lower STREQUAL "nvl_p"
+      OR _dev_lower STREQUAL "nvl-p-a0")
+      set(_mapped "intel_gpu_nvl_p")
+    elseif(_dev_lower STREQUAL "bmg")
+      set(_mapped "intel_gpu_bmg")
+    elseif(_dev_lower STREQUAL "bmg-g21" OR _dev_lower STREQUAL "bmg_g21")
+      set(_mapped "intel_gpu_bmg_g21")
+    elseif(_dev_lower STREQUAL "bmg-g31" OR _dev_lower STREQUAL "bmg_g31")
+      set(_mapped "intel_gpu_bmg_g31")
+    elseif(_dev_lower STREQUAL "ptl-h" OR _dev_lower STREQUAL "ptl_h")
+      set(_mapped "intel_gpu_ptl_h")
+    elseif(_dev_lower STREQUAL "ptl-u" OR _dev_lower STREQUAL "ptl_u")
+      set(_mapped "intel_gpu_ptl_u")
+    endif()
+
+    if(_mapped)
+      list(APPEND _arch_targets "${_mapped}")
+    else()
+      list(APPEND _spirgen_devices "${_dev}")
+    endif()
+  endforeach()
+  if(_arch_targets)
+    list(REMOVE_DUPLICATES _arch_targets)
+  endif()
+  if(_spirgen_devices)
+    list(REMOVE_DUPLICATES _spirgen_devices)
+  endif()
+
+  set(_targets "")
+  if(_spirgen_devices)
+    list(APPEND _targets "spir64_gen")
+  endif()
+  list(APPEND _targets ${_arch_targets})
+
+  if(_targets)
+    string(REPLACE ";" "," _targets_csv "${_targets}")
+    list(APPEND _compile_flags "-fsycl-targets=${_targets_csv}")
+    list(APPEND _link_flags "-fsycl-targets=${_targets_csv}")
+  endif()
+  # llvm-spirv options: the implicit -Xspirv-translator form only works with a
+  # single target, so pass them explicitly for each -fsycl-targets entry. SHELL:
+  # keeps each pair together; target_link_options de-duplicates bare options.
+  if(SYCL_SPIRV_EXT_FLAGS)
+    if(_targets)
+      foreach(_target IN LISTS _targets)
+        list(APPEND _link_flags
+             "SHELL:-Xspirv-translator=${_target} ${SYCL_SPIRV_EXT_FLAGS}")
+      endforeach()
+    else()
+      list(APPEND _link_flags
+           "SHELL:-Xspirv-translator ${SYCL_SPIRV_EXT_FLAGS}")
+    endif()
+  endif()
+  if(_spirgen_devices)
+    string(REPLACE ";" "," _spirgen_csv "${_spirgen_devices}")
+    list(APPEND _link_flags "-Xsycl-target-backend=spir64_gen"
+         "-device ${_spirgen_csv}")
+  endif()
+
+  set(${ARG_COMPILE_FLAGS_OUT}
+      "${_compile_flags}"
+      PARENT_SCOPE)
+  set(${ARG_LINK_FLAGS_OUT}
+      "${_link_flags}"
+      PARENT_SCOPE)
+endfunction()
+
+#
 # Create a static library for XE2 kernels with common configuration.
 #
 # Arguments: LIBRARY_NAME: Name of the library to create (e.g.,
@@ -579,9 +689,15 @@ function(add_xe2_kernel_library LIBRARY_NAME)
   # Set C++ standard
   set_property(TARGET ${LIBRARY_NAME} PROPERTY CXX_STANDARD 20)
 
+  # Resolve XE2-only AOT flags so XE2 kernels never compile for XE3 targets.
+  resolve_sycl_aot_flags(
+    "${XE2_AOT_DEVICES}" COMPILE_FLAGS_OUT XE2_AOT_COMPILE_FLAGS LINK_FLAGS_OUT
+    XE2_AOT_LINK_FLAGS)
+
   # Set compile options and definitions
-  target_compile_options(${LIBRARY_NAME}
-                         PRIVATE ${SYCL_TLA_KERNELS_COMPILE_FLAGS} -fPIC)
+  target_compile_options(
+    ${LIBRARY_NAME} PRIVATE ${SYCL_TLA_KERNELS_COMPILE_FLAGS}
+                            ${XE2_AOT_COMPILE_FLAGS} -fPIC)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE -DVLLM_XPU_ENABLE_XE2)
   target_include_directories(${LIBRARY_NAME} PRIVATE ${SYCL_TLA_INCLUDE_DIRS})
 
@@ -598,15 +714,9 @@ function(add_xe2_kernel_library LIBRARY_NAME)
   install(TARGETS ${LIBRARY_NAME} LIBRARY DESTINATION ${ARG_DESTINATION}
                                           COMPONENT ${LIBRARY_NAME})
 
-  # Set link options for XE2 devices
-  set(XE2_GPU_LINK_FLAGS ${SYCL_DEVICE_LINK_FLAGS})
-  if(XE2_AOT_DEVICES)
-    list(
-      APPEND
-      XE2_GPU_LINK_FLAGS
-      "-device ${XE2_AOT_DEVICES} -internal_options -cl-intel-256-GRF-per-thread"
-    )
-  endif()
+  # Set link options for XE2 devices. The register budget is selected per kernel
+  # through the SYCL maximum_registers property, not IGC internal options.
+  set(XE2_GPU_LINK_FLAGS ${SYCL_DEVICE_LINK_FLAGS} ${XE2_AOT_LINK_FLAGS})
   target_link_options(${LIBRARY_NAME} PRIVATE ${XE2_GPU_LINK_FLAGS})
 endfunction()
 
@@ -655,21 +765,24 @@ function(add_xe3_kernel_library LIBRARY_NAME)
   # Set C++ standard
   set_property(TARGET ${LIBRARY_NAME} PROPERTY CXX_STANDARD 20)
 
+  # Resolve XE3-only AOT flags so XE3 kernels never compile for XE2 targets.
+  resolve_sycl_aot_flags(
+    "${XE3_AOT_DEVICES}" COMPILE_FLAGS_OUT XE3_AOT_COMPILE_FLAGS LINK_FLAGS_OUT
+    XE3_AOT_LINK_FLAGS)
+
   # Set compile options and definitions
   target_compile_options(
     ${LIBRARY_NAME}
-    PRIVATE ${SYCL_TLA_KERNELS_COMPILE_FLAGS} -fPIC -Wno-c++20-extensions
-            -Wno-intel-compat -Wno-pragma-once-outside-header)
+    PRIVATE ${SYCL_TLA_KERNELS_COMPILE_FLAGS} ${XE3_AOT_COMPILE_FLAGS} -fPIC
+            -Wno-c++20-extensions -Wno-intel-compat
+            -Wno-pragma-once-outside-header)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE -DSYCL_INTEL_TARGET=35
                                                      -DVLLM_XPU_ENABLE_XE3P)
-  # GRF size: Xe3p prefers 512-GRF per thread. NVL uses 256, and toolchains
-  # whose SYCL grf_size property does not accept 512 fall back to 256 (detected
-  # by the top-level build as VLLM_XPU_XE3P_GRF_SIZE) so the kernels still
-  # build.
+  # GRF size: Xe3p GEMM kernels (MoE GEMM, attention) use 512-GRF per thread;
+  # NVL uses 256. Applied per kernel through the SYCL maximum_registers
+  # property.
   if(BUILD_ON_NVL)
     set(_xe3_grf_size 256)
-  elseif(DEFINED VLLM_XPU_XE3P_GRF_SIZE)
-    set(_xe3_grf_size ${VLLM_XPU_XE3P_GRF_SIZE})
   else()
     set(_xe3_grf_size 512)
   endif()
@@ -691,21 +804,6 @@ function(add_xe3_kernel_library LIBRARY_NAME)
                                           COMPONENT ${LIBRARY_NAME})
 
   # Set link options for XE3 devices
-  set(XE3_GPU_LINK_FLAGS ${SYCL_DEVICE_LINK_FLAGS})
-  if(_xe3_grf_size EQUAL 256)
-    list(
-      APPEND
-      XE3_GPU_LINK_FLAGS
-      -Xsycl-target-backend=spir64_gen
-      "-device ${XE3_AOT_DEVICES} -internal_options -cl-intel-256-GRF-per-thread"
-    )
-  else()
-    list(
-      APPEND
-      XE3_GPU_LINK_FLAGS
-      -Xsycl-target-backend=spir64_gen
-      "-device ${XE3_AOT_DEVICES} -internal_options -cl-intel-512-GRF-per-thread"
-    )
-  endif()
+  set(XE3_GPU_LINK_FLAGS ${SYCL_DEVICE_LINK_FLAGS} ${XE3_AOT_LINK_FLAGS})
   target_link_options(${LIBRARY_NAME} PRIVATE ${XE3_GPU_LINK_FLAGS})
 endfunction()

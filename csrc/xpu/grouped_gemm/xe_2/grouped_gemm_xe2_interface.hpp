@@ -40,7 +40,7 @@
 #include <random>
 
 #include <cute/util/compat.hpp>
-#include "csrc/xpu/grf_mode.hpp"
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 #include <sycl/sycl.hpp>
 
 #include <cute/tensor.hpp>
@@ -129,7 +129,7 @@ void MoEGEMMLauncher(
   namespace intelex = sycl::ext::intel::experimental;
 
   syclex::properties kernel_props{
-      syclex::sub_group_size<16>, VLLM_GRF_PROP(256)};
+      syclex::sub_group_size<16>, intelex::maximum_registers<256>};
 
   using GmemTiledCopyA = typename policy::GmemTiledCopyA;
   using GmemTiledCopyB = typename policy::GmemTiledCopyB;

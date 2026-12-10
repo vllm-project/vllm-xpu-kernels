@@ -275,8 +275,9 @@ void launch_mxfp8_decode_tiles(
   const int slots = int(live + (args.total_rows - live) / ChunkM);
   const size_t wgs = size_t(slots) * n_tiles;
   namespace oneapi = sycl::ext::oneapi::experimental;
+  namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

@@ -348,8 +348,9 @@ void launch_mxfp4_decode_kgroups(
           ? size_t(KGroups - 1) * kMxfp4DecodeW13MaxRows * (kThreads / KGroups)
           : 1;
   namespace oneapi = sycl::ext::oneapi::experimental;
+  namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_floats), handler);
 #pragma clang diagnostic push
@@ -417,8 +418,9 @@ void launch_mxfp4_decode_wide(
   const int max_active = int(std::min<int64_t>(args.groups, args.total_rows));
   const size_t shared_bytes = greedy::decode_shared_bytes(args.groups);
   namespace oneapi = sycl::ext::oneapi::experimental;
+  namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<char, 1> storage(
         sycl::range<1>(shared_bytes), handler);

@@ -9,14 +9,13 @@
 #include <cstdint>
 #include <type_traits>
 #include <c10/util/Exception.h>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #include "../runner/greedy_dispatch.hpp"
 #include "../runner/moe_types.hpp"
 #include "../mainloop/xe_moe_mainloop_gate_up.hpp"
 #include "xe_moe_tile_policy.hpp"
 #include "xe_moe_greedy_plan.hpp"
-
-#include "csrc/xpu/grf_mode.hpp"
 
 namespace gpu::cutlass_kernel::grouped_gemm {
 
@@ -406,8 +405,9 @@ void launch_gate_up_general(sycl::queue& stream, GateUpArguments args) {
 
   const size_t shared_bytes = greedy::plan_bytes(args.groups);
   namespace oneapi = sycl::ext::oneapi::experimental;
+  namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<char, 1> storage(
         sycl::range<1>(shared_bytes), handler);
@@ -623,8 +623,9 @@ void launch_gate_up_half(sycl::queue& stream, GateUpArguments args) {
   constexpr size_t kQuantSlmElems =
       QuantD ? size_t(16) * kQuantSlmRows * 32 : 1;
   namespace oneapi = sycl::ext::oneapi::experimental;
+  namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<char, 1> storage(
         sycl::range<1>(shared_bytes), handler);

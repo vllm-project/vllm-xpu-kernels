@@ -23,15 +23,13 @@
 #include <utility>
 #include <vector>
 #include <c10/util/Exception.h>
-
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 #include "../runner/greedy_dispatch.hpp"
 #include "../mainloop/xe_moe_mainloop.hpp"
 #include "../mainloop/xe_moe_scale_copy.hpp"
 #include "../runner/moe_types.hpp"
 #include "xe_moe_greedy_plan.hpp"
 #include "xe_moe_tile_policy.hpp"
-
-#include "csrc/xpu/grf_mode.hpp"
 
 namespace gpu::cutlass_kernel::grouped_gemm {
 
@@ -561,7 +559,7 @@ void launch_decode_tile(
   namespace oneapi = sycl::ext::oneapi::experimental;
   namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<char, 1> storage(
         sycl::range<1>(shared_bytes), handler);
@@ -570,8 +568,8 @@ void launch_decode_tile(
     // The positional-properties parallel_for overload is deprecated, but its
     // replacements can't carry these launch properties on a lambda kernel:
     // launch_config rejects compile-time kernel-effect properties
-    // (sub_group_size/grf_size) and get(properties_tag) requires a named
-    // functor. Suppress locally until these lambdas are refactored into
+    // (sub_group_size/maximum_registers) and get(properties_tag) requires a
+    // named functor. Suppress locally until these lambdas are refactored into
     // functors.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -739,8 +737,9 @@ void launch_decode_noplan_readin(
   const size_t wgs =
       size_t(std::min<int64_t>(args.groups, args.total_rows)) * size_t(n_tiles);
   namespace oneapi = sycl::ext::oneapi::experimental;
+  namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -845,12 +844,12 @@ void launch_decode_noplan(
   namespace oneapi = sycl::ext::oneapi::experimental;
   namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
   // The positional-properties parallel_for overload is deprecated, but its
   // replacements can't carry these launch properties on a lambda kernel:
   // launch_config rejects compile-time kernel-effect properties
-  // (sub_group_size/grf_size) and get(properties_tag) requires a named
+  // (sub_group_size/maximum_registers) and get(properties_tag) requires a named
   // functor. Suppress locally until these lambdas are refactored into
   // functors.
 #pragma clang diagnostic push
@@ -1001,7 +1000,7 @@ void launch_decode_noplan_packed(
   namespace oneapi = sycl::ext::oneapi::experimental;
   namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<char, 1> storage(
         sycl::range<1>(shared_bytes), handler);
@@ -1010,8 +1009,8 @@ void launch_decode_noplan_packed(
     // The positional-properties parallel_for overload is deprecated, but its
     // replacements can't carry these launch properties on a lambda kernel:
     // launch_config rejects compile-time kernel-effect properties
-    // (sub_group_size/grf_size) and get(properties_tag) requires a named
-    // functor. Suppress locally until these lambdas are refactored into
+    // (sub_group_size/maximum_registers) and get(properties_tag) requires a
+    // named functor. Suppress locally until these lambdas are refactored into
     // functors.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -1753,7 +1752,7 @@ void launch_greedy_general(
   namespace oneapi = sycl::ext::oneapi::experimental;
   namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<char, 1> storage(
         sycl::range<1>(shared_bytes), handler);
@@ -1762,8 +1761,8 @@ void launch_greedy_general(
     // The positional-properties parallel_for overload is deprecated, but its
     // replacements can't carry these launch properties on a lambda kernel:
     // launch_config rejects compile-time kernel-effect properties
-    // (sub_group_size/grf_size) and get(properties_tag) requires a named
-    // functor. Suppress locally until these lambdas are refactored into
+    // (sub_group_size/maximum_registers) and get(properties_tag) requires a
+    // named functor. Suppress locally until these lambdas are refactored into
     // functors.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -2168,7 +2167,7 @@ void launch_greedy_whole_n(sycl::queue& stream, GreedyArguments host_args) {
   namespace oneapi = sycl::ext::oneapi::experimental;
   namespace intel = sycl::ext::intel::experimental;
   const oneapi::properties properties{
-      oneapi::sub_group_size<16>, VLLM_GRF_PROP(VLLM_GRF_SIZE)};
+      oneapi::sub_group_size<16>, intel::maximum_registers<VLLM_GRF_SIZE>};
   stream.submit([&](sycl::handler& handler) {
     sycl::local_accessor<char, 1> storage(
         sycl::range<1>(shared_bytes), handler);
@@ -2177,8 +2176,8 @@ void launch_greedy_whole_n(sycl::queue& stream, GreedyArguments host_args) {
     // The positional-properties parallel_for overload is deprecated, but its
     // replacements can't carry these launch properties on a lambda kernel:
     // launch_config rejects compile-time kernel-effect properties
-    // (sub_group_size/grf_size) and get(properties_tag) requires a named
-    // functor. Suppress locally until these lambdas are refactored into
+    // (sub_group_size/maximum_registers) and get(properties_tag) requires a
+    // named functor. Suppress locally until these lambdas are refactored into
     // functors.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
