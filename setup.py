@@ -490,7 +490,7 @@ if envs.VLLM_USE_PRECOMPILED:
     print(f"version: get_vllm_version()={get_vllm_version()}")
     wheel_location = os.getenv(
         "VLLM_PRECOMPILED_WHEEL_LOCATION",
-        f"./vllm_xpu_kernels-{get_vllm_version()}-cp312-cp312-linux_x86_64.whl"
+        f"./vllm_xpu_kernels-{get_vllm_version()}-cp38-abi3-linux_x86_64.whl"
     )
     if wheel_location is not None:
         wheel_url = wheel_location
@@ -598,4 +598,5 @@ setup(
     ext_modules=ext_modules,
     cmdclass=cmdclass,
     package_data=package_data,
+    options={"bdist_wheel": {"py_limited_api": "cp38"}},
 )
