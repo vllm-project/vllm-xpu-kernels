@@ -1,4 +1,4 @@
-FROM ubuntu:24.04 AS vllm-base
+FROM ubuntu:26.04 AS vllm-base
 
 WORKDIR /workspace/
 
@@ -22,16 +22,14 @@ RUN apt-get update && \
     lsb-release \
     numactl \
     wget \
-    vim \
-    python3.12 \
-    python3.12-dev && \
+    vim && \
     rm -rf /var/lib/apt/lists/*
 
 RUN \
     curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key | \
         gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg && \
-    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble/intel-omix/${INTEL_OMIX_VERSION} unified" \
-        > /etc/apt/sources.list.d/intel-gpu-noble.list && \
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu resolute/intel-omix/${INTEL_OMIX_VERSION} unified" \
+        > /etc/apt/sources.list.d/intel-gpu-resolute.list && \
     apt-get update -o APT::Update::Error-Mode=any && \
     apt-get install -y --no-install-recommends intel-omix-dev && \
     /opt/intel/oneapi/compiler/latest/bin/icpx --version && \
