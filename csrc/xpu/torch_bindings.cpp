@@ -72,10 +72,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
   // The MoE down projection (w2): same signature, its own kernels.
   xpu_ops.def(
       "cutlass_grouped_gemm_w2_interface(Tensor ptr_A, Tensor? ptr_A_scale, "
-      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor ptr_D, "
+      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor(b!) ptr_D, "
       "Tensor rows_per_expert, int N, int K, int num_experts, str "
       "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
-      "Tensor(a!)? expert_plan=None, bool expert_plan_ready=False) -> Tensor");
+      "Tensor(a!)? expert_plan=None, bool expert_plan_ready=False) -> Tensor(b)");
   xpu_ops.impl(
       "cutlass_grouped_gemm_w2_interface",
       torch::kXPU,
