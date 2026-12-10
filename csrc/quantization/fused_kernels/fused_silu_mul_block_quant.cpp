@@ -21,18 +21,13 @@
 
 namespace vllm {
 inline namespace VLLM_QUANT_KERNEL_NS {
-template <
-    typename scalar_t,
-    typename out_t,
-    int CPT,
-    bool CLAMP,
-    bool kBounded,
-    typename scale_t = float>
+template <typename scalar_t, typename out_t, int CPT, bool CLAMP>
 class silu_and_mul_per_block_quant_kernel {
  public:
   silu_and_mul_per_block_quant_kernel(
       out_t* __restrict__ out_,
-      scale_t* __restrict__ scales_,
+      void* __restrict__ scales_,
+      const bool scale_e8m0_,
       const scalar_t* __restrict__ input_,
       const float* scale_ub_,
       const int hidden_size_,
@@ -47,6 +42,7 @@ class silu_and_mul_per_block_quant_kernel {
       const int* num_valid_tokens_ptr_)
       : out(out_),
         scales(scales_),
+        scale_e8m0(scale_e8m0_),
         input(input_),
         scale_ub(scale_ub_),
         hidden_size(hidden_size_),
@@ -62,16 +58,16 @@ class silu_and_mul_per_block_quant_kernel {
 
   void operator()
       [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<1> item) const {
-    // A separate instantiation keeps the unbounded kernel's codegen as is.
-    if constexpr (!kBounded) {
-      quant_row(item, static_cast<int>(item.get_group(0)));
-    } else {
-      const int64_t row_bound =
-          std::min<int64_t>(std::max(*num_valid_tokens_ptr, 0), num_tokens);
-      for (int64_t row = item.get_group(0); row < row_bound;
-           row += item.get_group_range(0)) {
-        quant_row(item, static_cast<int>(row));
-      }
+    // A null num_valid_tokens_ptr bounds the rows by num_tokens; that launch
+    // has one work-group per row, so the loop runs once. One instantiation
+    // serves both (binary size).
+    const int64_t row_bound =
+        num_valid_tokens_ptr == nullptr
+            ? num_tokens
+            : std::min<int64_t>(std::max(*num_valid_tokens_ptr, 0), num_tokens);
+    for (int64_t row = item.get_group(0); row < row_bound;
+         row += item.get_group_range(0)) {
+      quant_row(item, static_cast<int>(row));
     }
   }
 
@@ -159,7 +155,7 @@ class silu_and_mul_per_block_quant_kernel {
           const int64_t scale_idx =
               static_cast<int64_t>(token_idx) * scale_stride_token +
               static_cast<int64_t>(g_idx) * scale_stride_group;
-          scales[scale_idx] = mx::encode_scale<scale_t>(group_scale);
+          mx::store_scale(scales, scale_idx, scale_e8m0, group_scale);
         }
       }
 
@@ -180,7 +176,8 @@ class silu_and_mul_per_block_quant_kernel {
 
  private:
   out_t* __restrict__ out;
-  scale_t* __restrict__ scales;
+  void* __restrict__ scales;
+  const bool scale_e8m0;
   const scalar_t* __restrict__ input;
   const float* scale_ub;
   const int hidden_size;
@@ -202,13 +199,13 @@ template <
     typename out_t,
     bool kMoE,
     bool CLAMP,
-    bool kBounded,
-    typename scale_t = float>
+    bool kBounded = false>
 class silu_and_mul_mxfp8_quant_kernel {
  public:
   silu_and_mul_mxfp8_quant_kernel(
       out_t* __restrict__ out_,
-      scale_t* __restrict__ scales_,
+      void* __restrict__ scales_,
+      const bool scale_e8m0_,
       const scalar_t* __restrict__ input_,
       const int vecs_per_row_,
       const int num_tokens_,
@@ -220,6 +217,7 @@ class silu_and_mul_mxfp8_quant_kernel {
         vecs_per_row(vecs_per_row_),
         out(out_),
         scales(scales_),
+        scale_e8m0(scale_e8m0_),
         num_tokens(num_tokens_),
         moe_layout(moe_layout_),
         col_major(col_major_),
@@ -230,13 +228,12 @@ class silu_and_mul_mxfp8_quant_kernel {
       [[sycl::reqd_sub_group_size(32),
         sycl::reqd_work_group_size(mx::kWorkGroupSize)]] (
           sycl::nd_item<1> item) const {
-    // A separate instantiation keeps the unbounded kernel's codegen as is.
-    if constexpr (!kBounded) {
-      quant_vec(item, mx::flat_index(item), num_tokens * vecs_per_row);
-    } else {
-      const int row_bound =
-          std::min(std::max(*num_valid_tokens_ptr, 0), num_tokens);
-      const int valid_vecs = row_bound * vecs_per_row;
+    if constexpr (kBounded) {
+      // Device-filling grid striding over the routed rows. The loop costs
+      // the unbounded launch, so it gets its own instantiation.
+      const int valid_vecs =
+          std::min(std::max(*num_valid_tokens_ptr, 0), num_tokens) *
+          vecs_per_row;
       const int stride = static_cast<int>(item.get_global_range(0));
       // The loop bound is uniform across the work-group, so every lane of a
       // sub-group stays in the group_absmax shuffles.
@@ -246,6 +243,20 @@ class silu_and_mul_mxfp8_quant_kernel {
         quant_vec(
             item, base + static_cast<int>(item.get_local_id(0)), valid_vecs);
       }
+    } else {
+      // The grid covers every vector; a bounded launch without its own
+      // instantiation exits the work-groups past the routed rows.
+      int valid_vecs = num_tokens * vecs_per_row;
+      if (num_valid_tokens_ptr != nullptr) {
+        valid_vecs = std::min(std::max(*num_valid_tokens_ptr, 0), num_tokens) *
+                     vecs_per_row;
+        // Uniform across the work-group, so no lane leaves the shuffles early.
+        if (static_cast<int>(item.get_group(0)) * mx::kWorkGroupSize >=
+            valid_vecs) {
+          return;
+        }
+      }
+      quant_vec(item, mx::flat_index(item), valid_vecs);
     }
   }
 
@@ -279,13 +290,18 @@ class silu_and_mul_mxfp8_quant_kernel {
     absmax = mx::group_absmax(item.get_sub_group(), absmax, mx::kLanesPerGroup);
     float inv_scale;
     const float y_s = mx::mxfp8_scale<out_t>(absmax, inv_scale);
-    if constexpr (!kMoE && std::is_same_v<scale_t, uint8_t>) {
-      // col_major is uniform, so the whole sub-group takes this branch.
-      if (!col_major) {
+    if constexpr (!kMoE) {
+      // scale_e8m0 and col_major are uniform, so the whole sub-group takes
+      // this branch.
+      if (scale_e8m0 && !col_major) {
         // Byte-sized scattered scale stores are slow; pack the 4 consecutive
         // group scales held by lanes v, v+4, v+8, v+12 into one uint32 store.
         mx::store_e8m0_row_major_packed(
-            item.get_sub_group(), scales, v, valid_vecs, y_s);
+            item.get_sub_group(),
+            static_cast<uint8_t*>(scales),
+            v,
+            valid_vecs,
+            y_s);
         if (!active) return;
         reinterpret_cast<mx::fp8x8_t*>(out)[v] =
             mx::mxfp8_pack8<out_t>(res, inv_scale);
@@ -298,11 +314,14 @@ class silu_and_mul_mxfp8_quant_kernel {
       if constexpr (kMoE) {
         moe_layout.store(token, col / mx::kLanesPerGroup, y_s);
       } else if (col_major) {
-        scales[(col / mx::kLanesPerGroup) * num_tokens + token] =
-            mx::encode_scale<scale_t>(y_s);
+        mx::store_scale(
+            scales,
+            static_cast<int64_t>(col / mx::kLanesPerGroup) * num_tokens + token,
+            scale_e8m0,
+            y_s);
       } else {
         // Row-major: group v / 4.
-        scales[v / mx::kLanesPerGroup] = mx::encode_scale<scale_t>(y_s);
+        mx::store_scale(scales, v / mx::kLanesPerGroup, scale_e8m0, y_s);
       }
     }
     reinterpret_cast<mx::fp8x8_t*>(out)[v] =
@@ -313,7 +332,8 @@ class silu_and_mul_mxfp8_quant_kernel {
   const scalar_t* __restrict__ input;
   const int vecs_per_row;
   out_t* __restrict__ out;
-  scale_t* __restrict__ scales;
+  void* __restrict__ scales;
+  const bool scale_e8m0;
   const int num_tokens;
   const MoEScaleLayout moe_layout;
   const bool col_major;
@@ -321,12 +341,13 @@ class silu_and_mul_mxfp8_quant_kernel {
   const int* num_valid_tokens_ptr;
 };
 
-template <typename scalar_t, typename out_t, int CPT, typename scale_t = float>
+template <typename scalar_t, typename out_t, int CPT>
 class sigmoid_and_mul_per_block_quant_kernel {
  public:
   sigmoid_and_mul_per_block_quant_kernel(
       out_t* __restrict__ out_,
-      scale_t* __restrict__ scales_,
+      void* __restrict__ scales_,
+      const bool scale_e8m0_,
       const scalar_t* __restrict__ input_,
       const scalar_t* __restrict__ gate_,
       const int hidden_size_,
@@ -338,6 +359,7 @@ class sigmoid_and_mul_per_block_quant_kernel {
       const bool scale_ue8m0_)
       : out(out_),
         scales(scales_),
+        scale_e8m0(scale_e8m0_),
         input(input_),
         gate(gate_),
         hidden_size(hidden_size_),
@@ -422,7 +444,7 @@ class sigmoid_and_mul_per_block_quant_kernel {
         const int64_t scale_idx =
             static_cast<int64_t>(token_idx) * scale_stride_token +
             static_cast<int64_t>(g_idx) * scale_stride_group;
-        scales[scale_idx] = mx::encode_scale<scale_t>(group_scale);
+        mx::store_scale(scales, scale_idx, scale_e8m0, group_scale);
       }
 
       if (active) {
@@ -442,7 +464,8 @@ class sigmoid_and_mul_per_block_quant_kernel {
 
  private:
   out_t* __restrict__ out;
-  scale_t* __restrict__ scales;
+  void* __restrict__ scales;
+  const bool scale_e8m0;
   const scalar_t* __restrict__ input;
   const scalar_t* __restrict__ gate;
   const int hidden_size;
@@ -675,57 +698,56 @@ void silu_and_mul_per_block_quant(
                       reinterpret_cast<uintptr_t>(out.data_ptr()) % 8 == 0;
   if (use_mx) {
     const int64_t wg_size = vllm::mx::kWorkGroupSize;
-    const int64_t mx_num_wgs =
-        launch_wgs((mx_num_vecs + wg_size - 1) / wg_size, wg_size);
+    const int64_t mx_num_wgs = (mx_num_vecs + wg_size - 1) / wg_size;
     VLLM_DISPATCH_HALF_TYPES(
         input.scalar_type(), "silu_and_mul_mxfp8_quant", [&] {
           using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
           const auto* input_ptr =
               reinterpret_cast<const sycl_t*>(input.data_ptr<scalar_t>());
-          auto launch_bounded =
-              [&](auto out_ptr, auto moe_tag, auto* scales_ptr, auto bounded) {
-                using out_t = std::remove_pointer_t<decltype(out_ptr)>;
-                using scale_t = std::remove_pointer_t<decltype(scales_ptr)>;
-                vllm::dispatch_swiglu_limit(limit, [&](auto clamp_tag) {
-                  queue.submit([&](sycl::handler& h) {
-                    h.parallel_for(
-                        sycl::nd_range<1>(mx_num_wgs * wg_size, wg_size),
-                        vllm::silu_and_mul_mxfp8_quant_kernel<
-                            sycl_t,
-                            out_t,
-                            decltype(moe_tag)::value,
-                            decltype(clamp_tag)::value,
-                            decltype(bounded)::value,
-                            scale_t>(
-                            out_ptr,
-                            scales_ptr,
-                            input_ptr,
-                            static_cast<int>(hidden_size / vllm::mx::kVec),
-                            static_cast<int>(num_tokens),
-                            moe_layout,
-                            is_scale_transposed,
-                            vllm::swiglu_limit_as<scalar_t>(limit),
-                            num_valid_tokens_ptr));
-                  });
+          auto launch = [&](auto out_ptr, auto moe_tag) {
+            using out_t = std::remove_pointer_t<decltype(out_ptr)>;
+            // Only the common bf16 -> e4m3 routed case gets the dedicated
+            // bounded kernel (binary size); the rest exit unrouted groups.
+            constexpr bool kBoundedOk =
+                std::is_same_v<scalar_t, at::BFloat16> &&
+                std::is_same_v<out_t, at::Float8_e4m3fn>;
+            vllm::dispatch_swiglu_limit(limit, [&](auto clamp_tag) {
+              auto submit = [&](auto bounded_tag, int64_t num_wgs) {
+                queue.submit([&](sycl::handler& h) {
+                  h.parallel_for(
+                      sycl::nd_range<1>(num_wgs * wg_size, wg_size),
+                      vllm::silu_and_mul_mxfp8_quant_kernel<
+                          sycl_t,
+                          out_t,
+                          decltype(moe_tag)::value,
+                          decltype(clamp_tag)::value,
+                          decltype(bounded_tag)::value>(
+                          out_ptr,
+                          moe_layout.enabled() ? nullptr : scales.data_ptr(),
+                          scale_is_e8m0,
+                          input_ptr,
+                          static_cast<int>(hidden_size / vllm::mx::kVec),
+                          static_cast<int>(num_tokens),
+                          moe_layout,
+                          is_scale_transposed,
+                          vllm::swiglu_limit_as<scalar_t>(limit),
+                          num_valid_tokens_ptr));
                 });
               };
-          auto launch = [&](auto out_ptr, auto moe_tag, auto* scales_ptr) {
-            if (num_valid_tokens_ptr != nullptr) {
-              launch_bounded(out_ptr, moe_tag, scales_ptr, std::true_type{});
-            } else {
-              launch_bounded(out_ptr, moe_tag, scales_ptr, std::false_type{});
-            }
+              if constexpr (kBoundedOk) {
+                if (num_valid_tokens_ptr != nullptr) {
+                  submit(std::true_type{}, launch_wgs(mx_num_wgs, wg_size));
+                  return;
+                }
+              }
+              submit(std::false_type{}, mx_num_wgs);
+            });
           };
           auto dispatch = [&](auto out_ptr) {
             if (moe_layout.enabled()) {
-              launch(out_ptr, std::true_type{}, static_cast<float*>(nullptr));
-            } else if (scale_is_e8m0) {
-              launch(
-                  out_ptr,
-                  std::false_type{},
-                  reinterpret_cast<uint8_t*>(scales.data_ptr()));
+              launch(out_ptr, std::true_type{});
             } else {
-              launch(out_ptr, std::false_type{}, scales.data_ptr<float>());
+              launch(out_ptr, std::false_type{});
             }
           };
           if (out.dtype() == torch::kFloat8_e4m3fn) {
@@ -749,9 +771,9 @@ void silu_and_mul_per_block_quant(
         const auto* input_ptr =
             reinterpret_cast<const sycl_t*>(input.data_ptr<scalar_t>());
 
-        auto launch = [&](auto out_ptr, auto cpt_tag, auto* scales_ptr) {
+        void* scales_ptr = moe_layout.enabled() ? nullptr : scales.data_ptr();
+        auto launch = [&](auto out_ptr, auto cpt_tag) {
           using out_t = std::remove_pointer_t<decltype(out_ptr)>;
-          using scale_t = std::remove_pointer_t<decltype(scales_ptr)>;
           vllm::dispatch_swiglu_limit(limit, [&](auto clamp_tag) {
             // The clamped path is rare, so it only gets the CPT = 1
             // instantiation (binary size).
@@ -760,65 +782,41 @@ void silu_and_mul_per_block_quant(
             const int64_t wg_size =
                 vllm::fused_quant_block_size(num_chunks / CPT, 1, false);
             const int64_t num_wgs = launch_wgs(num_tokens, wg_size);
-            auto submit = [&](auto bounded) {
-              queue.submit([&](sycl::handler& h) {
-                h.parallel_for(
-                    sycl::nd_range<1>(num_wgs * wg_size, wg_size),
-                    vllm::silu_and_mul_per_block_quant_kernel<
-                        sycl_t,
-                        out_t,
-                        CPT,
-                        decltype(clamp_tag)::value,
-                        decltype(bounded)::value,
-                        scale_t>(
-                        out_ptr,
-                        scales_ptr,
-                        input_ptr,
-                        scale_ub_ptr,
-                        static_cast<int>(hidden_size),
-                        static_cast<int>(num_groups),
-                        static_cast<int>(group_size),
-                        scale_stride_token,
-                        scale_stride_group,
-                        scale_ue8m0,
-                        moe_layout,
-                        vllm::swiglu_limit_as<scalar_t>(limit),
-                        num_tokens,
-                        num_valid_tokens_ptr));
-              });
-            };
-            if (num_valid_tokens_ptr != nullptr) {
-              submit(std::true_type{});
-            } else {
-              submit(std::false_type{});
-            }
+            queue.submit([&](sycl::handler& h) {
+              h.parallel_for(
+                  sycl::nd_range<1>(num_wgs * wg_size, wg_size),
+                  vllm::silu_and_mul_per_block_quant_kernel<
+                      sycl_t,
+                      out_t,
+                      CPT,
+                      decltype(clamp_tag)::value>(
+                      out_ptr,
+                      scales_ptr,
+                      scale_is_e8m0,
+                      input_ptr,
+                      scale_ub_ptr,
+                      static_cast<int>(hidden_size),
+                      static_cast<int>(num_groups),
+                      static_cast<int>(group_size),
+                      scale_stride_token,
+                      scale_stride_group,
+                      scale_ue8m0,
+                      moe_layout,
+                      vllm::swiglu_limit_as<scalar_t>(limit),
+                      num_tokens,
+                      num_valid_tokens_ptr));
+            });
           });
         };
 
         auto dispatch = [&](auto out_ptr) {
-          using out_t = std::remove_pointer_t<decltype(out_ptr)>;
           vllm::dispatch_quant_chunks(
               num_tokens,
               num_chunks,
               chunks_per_group,
               eu_count,
               [&](auto cpt_tag) {
-                auto launch_cpt = [&](auto cpt) {
-                  if constexpr (!std::is_same_v<out_t, int8_t>) {
-                    if (scale_is_e8m0) {
-                      launch(
-                          out_ptr,
-                          cpt,
-                          reinterpret_cast<uint8_t*>(scales.data_ptr()));
-                      return;
-                    }
-                  }
-                  launch(
-                      out_ptr,
-                      cpt,
-                      moe_layout.enabled() ? nullptr
-                                           : scales.data_ptr<float>());
-                };
+                auto launch_cpt = [&](auto cpt) { launch(out_ptr, cpt); };
                 vllm::launch_with_row_fill_cpt(cpt_tag, num_chunks, launch_cpt);
               });
         };
@@ -1004,22 +1002,18 @@ void sigmoid_and_mul_per_block_quant(
         const auto* gate_ptr =
             reinterpret_cast<const sycl_t*>(gate.data_ptr<scalar_t>());
 
-        auto launch = [&](auto out_ptr, auto cpt_tag, auto* scales_ptr) {
+        auto launch = [&](auto out_ptr, auto cpt_tag) {
           using out_t = std::remove_pointer_t<decltype(out_ptr)>;
-          using scale_t = std::remove_pointer_t<decltype(scales_ptr)>;
           constexpr int CPT = decltype(cpt_tag)::value;
           const int64_t wg_size =
               vllm::fused_quant_block_size(num_chunks / CPT, 1, false);
           vllm::xpu::sycl_kernel_submit(
               queue,
               sycl::nd_range<1>(num_tokens * wg_size, wg_size),
-              vllm::sigmoid_and_mul_per_block_quant_kernel<
-                  sycl_t,
-                  out_t,
-                  CPT,
-                  scale_t>(
+              vllm::sigmoid_and_mul_per_block_quant_kernel<sycl_t, out_t, CPT>(
                   out_ptr,
-                  scales_ptr,
+                  scales.data_ptr(),
+                  scale_is_e8m0,
                   input_ptr,
                   gate_ptr,
                   static_cast<int>(hidden_size),
@@ -1038,19 +1032,7 @@ void sigmoid_and_mul_per_block_quant(
               chunks_per_group,
               eu_count,
               [&](auto cpt_tag) {
-                auto launch_cpt = [&](auto cpt) {
-                  using out_t = std::remove_pointer_t<decltype(out_ptr)>;
-                  if constexpr (!std::is_same_v<out_t, int8_t>) {
-                    if (scale_is_e8m0) {
-                      launch(
-                          out_ptr,
-                          cpt,
-                          reinterpret_cast<uint8_t*>(scales.data_ptr()));
-                      return;
-                    }
-                  }
-                  launch(out_ptr, cpt, scales.data_ptr<float>());
-                };
+                auto launch_cpt = [&](auto cpt) { launch(out_ptr, cpt); };
                 vllm::launch_with_row_fill_cpt(cpt_tag, num_chunks, launch_cpt);
               });
         };

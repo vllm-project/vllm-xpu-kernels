@@ -1489,8 +1489,6 @@ void dynamic_scaled_fp8_quant(
   constexpr int kReduceWG = 1024;
   constexpr int kReduceUnroll = 4;
   constexpr int kQuantWG = 256;
-  // Larger tensors amortize the partials fold over more chunks per item.
-  constexpr int64_t kQuantCPT4MinVec = int64_t(1) << 22;
 
   VLLM_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "dynamic_scaled_fp8_quant_scalar_type", [&] {
@@ -1509,18 +1507,22 @@ void dynamic_scaled_fp8_quant(
                 const vllm::dynamic_chunk_index<CONTIG> idx{
                     chunks_per_row, in_row_stride / VEC, out_row_stride / VEC};
 
-                if (num_vec <= kSingleGroupMaxVec) {
-                  const int wg = static_cast<int>(
-                      std::min<int64_t>(kReduceWG, (num_vec + 31) / 32 * 32));
-                  vllm::xpu::sycl_kernel_submit(
-                      queue,
-                      sycl::nd_range<1>(wg, wg),
-                      vllm::dynamic_quant_single_group_kernel<
-                          scalar_t,
-                          fp8_t,
-                          CONTIG,
-                          VEC>(out_ptr, in_ptr, scale_ptr, num_vec, idx));
-                  return;
+                // The rare scalar fallback always takes the two-pass path
+                // (binary size).
+                if constexpr (CONTIG) {
+                  if (num_vec <= kSingleGroupMaxVec) {
+                    const int wg = static_cast<int>(
+                        std::min<int64_t>(kReduceWG, (num_vec + 31) / 32 * 32));
+                    vllm::xpu::sycl_kernel_submit(
+                        queue,
+                        sycl::nd_range<1>(wg, wg),
+                        vllm::dynamic_quant_single_group_kernel<
+                            scalar_t,
+                            fp8_t,
+                            CONTIG,
+                            VEC>(out_ptr, in_ptr, scale_ptr, num_vec, idx));
+                    return;
+                  }
                 }
 
                 const int num_partials = static_cast<int>(std::min<int64_t>(
@@ -1539,8 +1541,10 @@ void dynamic_scaled_fp8_quant(
                         VEC,
                         kReduceUnroll>(partials_ptr, in_ptr, num_vec, idx));
 
-                auto launch_quant = [&](auto cpt_tag) {
-                  constexpr int CPT = decltype(cpt_tag)::value;
+                {
+                  // A single chunks-per-item width keeps the kernel set small
+                  // (binary size).
+                  constexpr int CPT = 2;
                   const int64_t per_group = int64_t(kQuantWG) * CPT;
                   const int64_t quant_groups =
                       (num_vec + per_group - 1) / per_group;
@@ -1562,11 +1566,6 @@ void dynamic_scaled_fp8_quant(
                           num_partials,
                           num_vec,
                           idx));
-                };
-                if (num_vec >= kQuantCPT4MinVec) {
-                  launch_quant(std::integral_constant<int, 4>{});
-                } else {
-                  launch_quant(std::integral_constant<int, 2>{});
                 }
               };
 
@@ -1928,35 +1927,42 @@ void dynamic_per_token_scaled_fp8_quant(
                   (num_chunks + cpt - 1) / cpt <= kMaxWG &&
                   reinterpret_cast<uintptr_t>(in_ptr) % 16 == 0 &&
                   reinterpret_cast<uintptr_t>(out_ptr) % VEC == 0;
-              if (vectorizable) {
-                const int wg = std::min(
-                    kMaxWG, ((num_chunks + cpt - 1) / cpt + 31) / 32 * 32);
-                auto launch = [&](auto cpt_tag) {
-                  vllm::xpu::sycl_kernel_submit(
-                      queue,
-                      sycl::nd_range<1>(
-                          static_cast<size_t>(num_tokens) * wg, wg),
-                      vllm::dynamic_per_token_scaled_fp8_quant_vec_kernel<
-                          scalar_t,
-                          fp8_t,
-                          VEC,
-                          decltype(cpt_tag)::value>(
-                          out_ptr,
-                          scales_ptr,
-                          in_ptr,
-                          scale_ub_ptr,
-                          hidden_size));
-                };
-                switch (cpt) {
-                  case 1:
+              // Only 16-bit inputs get the vectorized kernels; fp32 keeps the
+              // scalar per-token kernel (binary size). The generic lambda
+              // keeps the fp32 instantiation out of the discarded branch.
+              auto try_vec = [&](auto* in) {
+                using in_t = std::remove_pointer_t<decltype(in)>;
+                if constexpr (sizeof(in_t) == 2) {
+                  if (!vectorizable) return false;
+                  const int wg = std::min(
+                      kMaxWG, ((num_chunks + cpt - 1) / cpt + 31) / 32 * 32);
+                  auto launch = [&](auto cpt_tag) {
+                    vllm::xpu::sycl_kernel_submit(
+                        queue,
+                        sycl::nd_range<1>(
+                            static_cast<size_t>(num_tokens) * wg, wg),
+                        vllm::dynamic_per_token_scaled_fp8_quant_vec_kernel<
+                            in_t,
+                            fp8_t,
+                            VEC,
+                            decltype(cpt_tag)::value>(
+                            out_ptr,
+                            scales_ptr,
+                            in,
+                            scale_ub_ptr,
+                            hidden_size));
+                  };
+                  if (cpt == 1) {
                     launch(std::integral_constant<int, 1>{});
-                    break;
-                  default:
+                  } else {
                     launch(std::integral_constant<int, 2>{});
-                    break;
+                  }
+                  return true;
+                } else {
+                  return false;
                 }
-                return;
-              }
+              };
+              if (try_vec(in_ptr)) return;
 
               auto kernel = vllm::
                   dynamic_per_token_scaled_fp8_quant_kernel<scalar_t, fp8_t>(

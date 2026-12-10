@@ -42,27 +42,25 @@ inline float fused_gelu_mxfp8_value(float x) {
 
 // One lane reads eight FP16/BF16 values as a 16-byte vector and writes eight
 // FP8 values as one packed store. Four adjacent lanes form a 32-value MX group.
-template <
-    typename scalar_t,
-    typename out_t,
-    mx::ScaleLayout LAYOUT,
-    bool TANH_APPROX,
-    typename scale_t>
+// The scale layout is a uniform runtime switch (binary size).
+template <typename scalar_t, typename out_t, bool TANH_APPROX>
 class fused_gelu_mxfp8_quant_kernel {
  public:
   fused_gelu_mxfp8_quant_kernel(
       out_t* __restrict__ out_,
-      scale_t* __restrict__ scales_,
+      uint8_t* __restrict__ scales_,
       const scalar_t* __restrict__ input_,
       int num_vecs_,
       int vecs_per_row_,
-      int num_tokens_)
+      int num_tokens_,
+      bool col_major_)
       : out(out_),
         scales(scales_),
         input(input_),
         num_vecs(num_vecs_),
         vecs_per_row(vecs_per_row_),
-        num_tokens(num_tokens_) {}
+        num_tokens(num_tokens_),
+        col_major(col_major_) {}
 
   void operator()
       [[sycl::reqd_sub_group_size(32),
@@ -94,9 +92,7 @@ class fused_gelu_mxfp8_quant_kernel {
     float inv_scale;
     const float y_s = mx::mxfp8_scale<out_t>(absmax, inv_scale);
 
-    if constexpr (
-        LAYOUT == mx::ScaleLayout::kRowMajor &&
-        std::is_same_v<scale_t, uint8_t>) {
+    if (!col_major) {
       // Avoid scattered byte stores: pack four adjacent e8m0 scales into
       // one uint32 store where possible. All subgroup lanes must call this,
       // including inactive lanes at the end of the tensor.
@@ -112,16 +108,11 @@ class fused_gelu_mxfp8_quant_kernel {
     if (!active) return;
 
     if (v % mx::kLanesPerGroup == 0) {
-      if constexpr (LAYOUT == mx::ScaleLayout::kColMajor) {
-        const int token = v / vecs_per_row;
-        const int col = v - token * vecs_per_row;
-        const int group = col / mx::kLanesPerGroup;
-
-        scales[static_cast<int64_t>(group) * num_tokens + token] =
-            mx::encode_scale<scale_t>(y_s);
-      } else {
-        scales[v / mx::kLanesPerGroup] = mx::encode_scale<scale_t>(y_s);
-      }
+      const int token = v / vecs_per_row;
+      const int col = v - token * vecs_per_row;
+      const int group = col / mx::kLanesPerGroup;
+      scales[static_cast<int64_t>(group) * num_tokens + token] =
+          mx::encode_scale<uint8_t>(y_s);
     }
 
     reinterpret_cast<mx::fp8x8_t*>(out)[v] =
@@ -130,11 +121,12 @@ class fused_gelu_mxfp8_quant_kernel {
 
  private:
   out_t* __restrict__ out;
-  scale_t* __restrict__ scales;
+  uint8_t* __restrict__ scales;
   const scalar_t* __restrict__ input;
   const int num_vecs;
   const int vecs_per_row;
   const int num_tokens;
+  const bool col_major;
 };
 
 }  // namespace VLLM_QUANT_KERNEL_NS
@@ -229,55 +221,29 @@ void fused_gelu_mxfp8_quant(
     const auto* input_ptr =
         reinterpret_cast<const sycl_t*>(input.data_ptr<scalar_t>());
 
-    auto launch =
-        [&](auto out_ptr, auto layout_tag, auto mode_tag, auto* scales_ptr) {
-          using out_t = std::remove_pointer_t<decltype(out_ptr)>;
-          using scale_t = std::remove_pointer_t<decltype(scales_ptr)>;
-
-          vllm::xpu::sycl_kernel_submit(
-              queue,
-              sycl::nd_range<1>(num_wgs * wg_size, wg_size),
-              vllm::fused_gelu_mxfp8_quant_kernel<
-                  sycl_t,
-                  out_t,
-                  decltype(layout_tag)::value,
-                  decltype(mode_tag)::value,
-                  scale_t>(
-                  out_ptr,
-                  scales_ptr,
-                  input_ptr,
-                  static_cast<int>(num_vecs),
-                  static_cast<int>(vecs_per_row),
-                  static_cast<int>(num_tokens)));
-        };
-
-    auto dispatch = [&](auto out_ptr, auto mode_tag) {
-      using L = vllm::mx::ScaleLayout;
-
-      auto by_layout = [&](auto* scales_ptr) {
-        if (is_scale_transposed) {
-          launch(
+    auto launch = [&](auto out_ptr, auto tanh_tag) {
+      using out_t = std::remove_pointer_t<decltype(out_ptr)>;
+      vllm::xpu::sycl_kernel_submit(
+          queue,
+          sycl::nd_range<1>(num_wgs * wg_size, wg_size),
+          vllm::fused_gelu_mxfp8_quant_kernel<
+              sycl_t,
+              out_t,
+              decltype(tanh_tag)::value>(
               out_ptr,
-              std::integral_constant<L, L::kColMajor>{},
-              mode_tag,
-              scales_ptr);
-        } else {
-          launch(
-              out_ptr,
-              std::integral_constant<L, L::kRowMajor>{},
-              mode_tag,
-              scales_ptr);
-        }
-      };
-
-      by_layout(reinterpret_cast<uint8_t*>(scales.data_ptr()));
+              reinterpret_cast<uint8_t*>(scales.data_ptr()),
+              input_ptr,
+              static_cast<int>(num_vecs),
+              static_cast<int>(vecs_per_row),
+              static_cast<int>(num_tokens),
+              is_scale_transposed));
     };
 
     auto by_mode = [&](auto out_ptr) {
       if (approximate == "tanh") {
-        dispatch(out_ptr, std::true_type{});
+        launch(out_ptr, std::true_type{});
       } else {
-        dispatch(out_ptr, std::false_type{});
+        launch(out_ptr, std::false_type{});
       }
     };
 
