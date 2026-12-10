@@ -187,7 +187,8 @@ struct KernelLauncher {
     ProblemShapeType shape = initialize(args);
 
     typename FMHAKernel::Arguments arguments{
-        {shape,
+        {{},
+         shape,
          reinterpret_cast<ElementQ*>(args.query),
          stride_Q,
          reinterpret_cast<ElementK*>(args.key),
@@ -200,9 +201,7 @@ struct KernelLauncher {
          args.softmax_lse,
          args.lse_stride,
          static_cast<const bool*>(args.is_prefill),
-         args.dynamic_causal,
-         args.bidir_range,
-         args.bidir_clamp},
+         args.dynamic_causal},
         {args.sm_scale,
          args.k_scale,
          args.v_scale,
@@ -215,6 +214,10 @@ struct KernelLauncher {
          args.page_stride_elements},
         {},
         hw_info};
+    if constexpr (FMHAKernel::HasBidirRange) {
+      arguments.kernel.bidir_range = args.bidir_range;
+      arguments.kernel.bidir_clamp = args.bidir_clamp;
+    }
 
     // Define device-global scratch memory
     size_t workspace_size = FMHAKernel::get_workspace_size(arguments);
