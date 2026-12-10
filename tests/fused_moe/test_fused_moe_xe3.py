@@ -753,7 +753,11 @@ def test_fused_moe_swigluoai_interleaved(recipe, has_bias, monkeypatch):
               a1q_scale=a1q_scale)
     torch.xpu.synchronize()
 
-    torch.testing.assert_close(out.to(DEVICE), ref_out, rtol=2e-2, atol=2e-2)
+    # swigluoai's activations are far larger than silu * up at this data
+    # scale, so mxfp4's activation quantization noise needs a wider bound;
+    # the fused path's half split misses by several times more.
+    tol = 2e-2 if recipe == "bf16" else 1e-1
+    torch.testing.assert_close(out.to(DEVICE), ref_out, rtol=tol, atol=tol)
     assert not moe._use_gate_up, "swigluoai must take the non-fused path"
 
 
