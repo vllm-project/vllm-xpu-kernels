@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// AUTO-GENERATED from gate_up_supported_gen.hpp.in by CMake. DO NOT EDIT.
+//
+// X-macro list of the fused gate/up (dtype, activation, clamp) triples this
+// build actually compiled, derived from the kernel_configs whitelist. The
+// cutlass_grouped_gemm_gate_up_supported op expands GATE_UP_SUPPORTED over this
+// list so the Python side can query the built set and fall back to the
+// non-fused path for anything not present.
+//
+// Each row: GATE_UP_SUPPORTED(<GreedyDtype enum>, <MoEActivationType enum>,
+//                             <clamp as 0|1>)
+#pragma once
+
+#define GATE_UP_SUPPORTED_LIST \
+@GATE_UP_SUPPORTED_ROWS@

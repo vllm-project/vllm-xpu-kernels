@@ -109,6 +109,14 @@ Important build environment variables:
 - `VLLM_XPU_AOT_DEVICES` and `VLLM_XPU_XE2_AOT_DEVICES`: override AOT target
   devices. Empty values intentionally disable AOT for the corresponding set.
 - `VLLM_CUTLASS_SRC_DIR`: use a local SYCL-TLA checkout instead of FetchContent.
+- `VLLM_GATE_UP_CONFIG` (CMake `-D` option): selects the Xe3P fused gate/up
+  MoE kernels to compile, as a preset from
+  `csrc/xpu/grouped_gemm/xe_3/kernel_configs/` (`gate_up_default.conf`, the
+  default, or `gate_up_full.conf`) or a config file path. Kernels left out fall
+  back to the non-fused path at runtime. `GATE_UP_ACTS=<act>[,<act>...]` keeps
+  only those activations, for development builds.
+- `VLLM_HEAVY_COMPILE_JOBS` (CMake `-D` option, default 4): caps how many
+  memory-heavy grouped GEMM translation units Ninja compiles at once.
 
 ## Architecture Notes
 

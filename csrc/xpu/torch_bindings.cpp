@@ -60,12 +60,60 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
 #ifdef VLLM_MOE_ENABLED
   xpu_ops.def(
       "cutlass_grouped_gemm_interface(Tensor ptr_A, Tensor? ptr_A_scale, "
-      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor ptr_D, "
-      "Tensor rows_per_expert, int N, int K, int num_experts) -> Tensor");
+      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor(a!) "
+      "ptr_D, Tensor rows_per_expert, int N, int K, int num_experts, str "
+      "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
+      "Tensor(b!)? expert_plan=None, bool expert_plan_ready=False) -> "
+      "Tensor(a)");
   xpu_ops.impl(
       "cutlass_grouped_gemm_interface",
       torch::kXPU,
       &cutlass_grouped_gemm_interface);
+
+  // The MoE down projection (w2): same signature, its own kernels.
+  xpu_ops.def(
+      "cutlass_grouped_gemm_w2_interface(Tensor ptr_A, Tensor? ptr_A_scale, "
+      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor(a!) "
+      "ptr_D, Tensor rows_per_expert, int N, int K, int num_experts, str "
+      "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
+      "Tensor(b!)? expert_plan=None, bool expert_plan_ready=False) -> "
+      "Tensor(a)");
+  xpu_ops.impl(
+      "cutlass_grouped_gemm_w2_interface",
+      torch::kXPU,
+      &cutlass_grouped_gemm_w2_interface);
+
+  // K atoms per prepack group of the Xe3P grouped GEMM weights of a dtype, 0
+  // when the kernel reads them unpacked (or Xe3P is not built).
+  xpu_ops.def("xe3_grouped_gemm_b_prepack_group(str dtype) -> int");
+  xpu_ops.impl(
+      "xe3_grouped_gemm_b_prepack_group", &xe3_grouped_gemm_b_prepack_group);
+
+  // Fused gate/up: grouped gemm1 (w13 = gate+up, 2*inter-wide) with the
+  // gate/up activation folded into the epilogue; writes the activated
+  // inter-wide output. Xe3P only; `activation` is the MoEActivationKind enum
+  // (0 silu, 1 gelu, 2 gelu_tanh, 3 swigluoai, 4 relu2_no_mul, 5 swiglustep).
+  xpu_ops.def(
+      "cutlass_grouped_gemm_gate_up_interface(Tensor ptr_A, Tensor? "
+      "ptr_A_scale, Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, "
+      "Tensor(a!) ptr_D, Tensor rows_per_expert, int inter, int K, int "
+      "num_experts, int activation, float clamp_limit=0.0, str "
+      "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
+      "Tensor(b!)? ptr_D_scale=None, int routed_rows=0) -> Tensor(a)");
+  xpu_ops.impl(
+      "cutlass_grouped_gemm_gate_up_interface",
+      torch::kXPU,
+      &cutlass_grouped_gemm_gate_up_interface);
+
+  // Comma-separated "dtype:activation:clamp" list of the fused gate/up kernels
+  // this build compiled (empty on non-Xe3P builds). dtype is the recipe
+  // string, activation the MoEActivationKind int, clamp 0|1. The Python fused
+  // path uses it to fall back to the non-fused kernel for triples not in the
+  // whitelist.
+  xpu_ops.def("cutlass_grouped_gemm_gate_up_supported() -> str");
+  xpu_ops.impl(
+      "cutlass_grouped_gemm_gate_up_supported",
+      &cutlass_grouped_gemm_gate_up_supported_interface);
 
   #ifdef VLLM_XPU_ENABLE_XE2
   // Fused routed + shared-expert MoE for small-M decode (fp16/bf16 activations,

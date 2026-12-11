@@ -1,7 +1,7 @@
 # Custom kernel inventory
 
 This checkout did not contain an inventory before the Qwen4-Exp work. The
-entries below cover the operators added by that effort.
+entries below cover the operators added by that effort and by later MoE work.
 
 | Extension | Operator | Purpose |
 | --- | --- | --- |
@@ -11,6 +11,10 @@ entries below cover the operators added by that effort.
 | `_xpu_C` | `qwen4_exp_qsa_expand_block_indices` | Expand selected compressed blocks to causal token indices. |
 | `_xpu_C` | `qwen4_exp_qsa_store_cache_rows` | Store fixed-width data or position rows into paged caches. |
 | `_xpu_C` | `qwen4_exp_qsa_compress_groups` | Pool completed raw-key groups and recover their first RoPE positions. |
+| `_xpu_C` | `cutlass_grouped_gemm_w2_interface` | Run the MoE down-projection (w2) grouped GEMM; same arguments as `cutlass_grouped_gemm_interface`. |
+| `_xpu_C` | `cutlass_grouped_gemm_gate_up_interface` | Run the Xe3P gate/up grouped GEMM with the activation (and optionally the gemm2 input quantization) fused into its epilogue. |
+| `_xpu_C` | `cutlass_grouped_gemm_gate_up_supported` | List the fused gate/up (dtype, activation, clamp) kernels this build compiled. |
+| `_xpu_C` | `xe3_grouped_gemm_b_prepack_group` | Report the K-atom group the Xe3P grouped GEMM expects prepacked weights in, or 0 for unpacked. |
 | `_C` | `hisparse_resolve_residency` | Map HiSparse top-k tokens to hot-buffer slots, evict by LRU, and emit the host-to-device swap list. |
 | `_C` | `hisparse_gather_compact` | Copy the compact decode swap list from host KV rows into the hot buffer. |
 | `_C` | `hisparse_gather_plan` | Copy the rows marked in a prefill miss mask from host KV rows into the hot buffer. |
