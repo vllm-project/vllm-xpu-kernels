@@ -60,10 +60,23 @@ enum class B_DTYPE {
   BITS16,
   INT4,
   MXFP4,
+  NVFP4,
   PER_TENSOR_FP8,
   MXFP8,
   BLOCK_FP8,
 };
+
+CUTE_DEVICE float e4m3fn_u8_to_f32(uint8_t sb) {
+  uint32_t sign = static_cast<uint32_t>(sb & 0x80u) << 24;
+  uint32_t exp = (sb >> 3) & 0xFu;
+  uint32_t mant = sb & 0x7u;
+  if (exp != 0u) {
+    uint32_t bits = sign | ((exp + 120u) << 23) | (mant << 20);
+    return sycl::bit_cast<float>(bits);
+  }
+  float v = static_cast<float>(mant) * (1.0f / 512.0f);
+  return (sb & 0x80u) ? -v : v;
+}
 
 template <typename TB>
 CUTE_DEVICE TB apply_scale(TB& x, float& y) {
@@ -265,7 +278,8 @@ CUTE_DEVICE void xe_gemm_4bits(
     const ElementBI* Bias,
     DTensor& C,  // (M,N)
     Coord<int, int, cute::Underscore, int> blk_coord,
-    TiledMMA const& mma) {
+    TiledMMA const& mma,
+    const float* e4m3_lut = nullptr) {
   using TA = typename ATensor::element_type;
   using TB = typename BTensor::element_type;
   static constexpr int group_size = GroupSize;
@@ -361,6 +375,7 @@ CUTE_DEVICE void xe_gemm_4bits(
   // required by the 2D block I/O restrictions (SPV_INTEL_2d_block_io).
   using scaleStoreType = conditional_t<is_same_v<TA, half_t>, half_t, float>;
   scaleStoreType scales[thr_N * channel_num];
+  scaleStoreType scales_hi[thr_N * channel_num];
 
   // A workgroup tile never straddles a 128-wide N block (tile_n is 64 or 128
   // and n_tile_start is a multiple of tile_n), so for block-fp8 the scale is a
@@ -405,6 +420,32 @@ CUTE_DEVICE void xe_gemm_4bits(
           }
         }
         blk_scale_cur = s_new;
+      } else if constexpr (
+          TENSOR_B_DTYPE == B_DTYPE::NVFP4 && group_size == 16 &&
+          tile_k == 32) {
+        // NVFP4 gs=16 with tile_k=32 spans two adjacent E4M3 scales per k_tile.
+        const uint8_t* scales_u8 = reinterpret_cast<const uint8_t*>(Scales);
+        CUTLASS_PRAGMA_UNROLL
+        for (int n = 0; n < thr_N; ++n) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int c = 0; c < channel_num; ++c) {
+            int real_idx = x_idx + c * (sg_local_range / channel_num);
+            int sg_local_n = n * sg_local_range + real_idx;
+            int64_t soff =
+                static_cast<int64_t>(n_tile_start + n_sg_start + sg_local_n) *
+                    group_num +
+                group_idx;
+            uint16_t spair =
+                *reinterpret_cast<const uint16_t*>(scales_u8 + soff);
+            float s0 = e4m3_lut ? e4m3_lut[spair & 0xFFu]
+                                : e4m3fn_u8_to_f32(static_cast<uint8_t>(spair));
+            float s1 = e4m3_lut
+                           ? e4m3_lut[spair >> 8]
+                           : e4m3fn_u8_to_f32(static_cast<uint8_t>(spair >> 8));
+            scales[n * channel_num + c] = static_cast<scaleStoreType>(s0);
+            scales_hi[n * channel_num + c] = static_cast<scaleStoreType>(s1);
+          }
+        }
       } else {
         CUTLASS_PRAGMA_UNROLL
         for (int n = 0; n < thr_N; ++n) {
@@ -417,6 +458,14 @@ CUTE_DEVICE void xe_gemm_4bits(
               scale = Scales
                   [(n_tile_start + n_sg_start + sg_local_n) * group_num +
                    group_idx];
+            } else if constexpr (TENSOR_B_DTYPE == B_DTYPE::NVFP4) {
+              const uint8_t* scales_u8 =
+                  reinterpret_cast<const uint8_t*>(Scales);
+              uint8_t sb = scales_u8
+                  [(n_tile_start + n_sg_start + sg_local_n) * group_num +
+                   group_idx];
+              float sv = e4m3_lut ? e4m3_lut[sb] : e4m3fn_u8_to_f32(sb);
+              scale = static_cast<scaleStoreType>(sv);
             } else if constexpr (
                 std::is_same_v<TB, float_e2m1_t> ||
                 std::is_same_v<TB, float_e4m3_t> ||
@@ -445,7 +494,27 @@ CUTE_DEVICE void xe_gemm_4bits(
     reorder(tArA, tCrA);
     reorder(tBrB, tCrB);
 
-    if constexpr (TENSOR_B_DTYPE != B_DTYPE::BLOCK_FP8) {
+    if constexpr (
+        TENSOR_B_DTYPE == B_DTYPE::NVFP4 && group_size == 16 && tile_k == 32) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int n = 0; n < thr_N; ++n) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int c = 0; c < channel_num; ++c) {
+          auto sub0 = tCrB(cute::tuple(c, _), n, 0);
+          auto sub1 = tCrB(cute::tuple(c, _), n, 1);
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < sub0.size(); ++i) {
+            if constexpr (std::is_same_v<TA, half_t>) {
+              sub0[i] *= scales[n * channel_num + c];
+              sub1[i] *= scales_hi[n * channel_num + c];
+            } else {
+              sub0[i] = apply_scale(sub0[i], scales[n * channel_num + c]);
+              sub1[i] = apply_scale(sub1[i], scales_hi[n * channel_num + c]);
+            }
+          }
+        }
+      }
+    } else if constexpr (TENSOR_B_DTYPE != B_DTYPE::BLOCK_FP8) {
       CUTLASS_PRAGMA_UNROLL
       for (int n = 0; n < thr_N; ++n) {
         CUTLASS_PRAGMA_UNROLL

@@ -4,6 +4,7 @@
 
 #ifdef VLLM_XPU_ENABLE_XE2
   #include "xe_2/grouped_gemm_xe2.h"
+  #include "xe_2/moe_decode_gemv_xe2.h"
 #endif
 #ifdef VLLM_XPU_ENABLE_XE3P
   #include "xe_3/grouped_gemm_xe3.h"
@@ -47,6 +48,18 @@ torch::Tensor cutlass_grouped_gemm_interface(
   // BMG / PVC / LNL and the Xe3 client parts run the xe_2 kernel, which
   // consumes high-precision activations only.
   (void)ptr_A_scale;
+  if (MoE::try_moe_decode_gemv_xe2(
+          ptr_A,
+          ptr_B,
+          ptr_B_scale,
+          ptr_bias,
+          ptr_D,
+          rows_per_expert,
+          N,
+          K,
+          num_experts)) {
+    return ptr_D;
+  }
   return cutlass_grouped_gemm_xe2(
       ptr_A,
       ptr_B,
