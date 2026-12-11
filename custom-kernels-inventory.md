@@ -11,3 +11,7 @@ entries below cover the operators added by that effort.
 | `_xpu_C` | `qwen4_exp_qsa_expand_block_indices` | Expand selected compressed blocks to causal token indices. |
 | `_xpu_C` | `qwen4_exp_qsa_store_cache_rows` | Store fixed-width data or position rows into paged caches. |
 | `_xpu_C` | `qwen4_exp_qsa_compress_groups` | Pool completed raw-key groups and recover their first RoPE positions. |
+| `_C` | `hisparse_resolve_residency` | Map HiSparse top-k tokens to hot-buffer slots, evict by LRU, and emit the host-to-device swap list. |
+| `_C` | `hisparse_gather_compact` | Copy the compact decode swap list from host KV rows into the hot buffer. |
+| `_C` | `hisparse_gather_plan` | Copy the rows marked in a prefill miss mask from host KV rows into the hot buffer. |
+| `_C` | `hisparse_invalidate_written_slots` | Drop hot-buffer entries whose device slots were just overwritten. |
