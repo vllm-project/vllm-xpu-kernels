@@ -3,6 +3,7 @@
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/bfloat16.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
@@ -188,6 +189,8 @@ class per_token_group_quant_mxfp4_vec_kernel {
   MoEScaleLayout moe_layout;
   // Only read with FUSE_SILU_MUL and CLAMP.
   float swiglu_limit;
+  // Device count of the leading rows that hold data; null means num_rows.
+  const int* num_valid_tokens_ptr;
 
  public:
   per_token_group_quant_mxfp4_vec_kernel(
@@ -202,7 +205,8 @@ class per_token_group_quant_mxfp4_vec_kernel {
       const int num_rows_,
       const int rows_per_wg_,
       MoEScaleLayout moe_layout_ = {},
-      float swiglu_limit_ = kSwigluLimitDisabled)
+      float swiglu_limit_ = kSwigluLimitDisabled,
+      const int* num_valid_tokens_ptr_ = nullptr)
       : out(out_),
         scale(scale_),
         input(input_),
@@ -214,10 +218,31 @@ class per_token_group_quant_mxfp4_vec_kernel {
         num_rows(num_rows_),
         rows_per_wg(rows_per_wg_),
         moe_layout(moe_layout_),
-        swiglu_limit(swiglu_limit_) {}
+        swiglu_limit(swiglu_limit_),
+        num_valid_tokens_ptr(num_valid_tokens_ptr_) {}
 
   void operator()
       [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<1> item) const {
+    if constexpr (FLAT_GROUPS) {
+      quant_row(item, static_cast<int>(item.get_global_id(0)), num_rows);
+    } else {
+      const int rows =
+          num_valid_tokens_ptr != nullptr
+              ? std::min(std::max(*num_valid_tokens_ptr, 0), num_rows)
+              : num_rows;
+      for (int first = static_cast<int>(item.get_group(0)) * rows_per_wg;
+           first < rows;
+           first += static_cast<int>(item.get_group_range(0)) * rows_per_wg) {
+        quant_row(item, first, rows);
+      }
+    }
+  }
+
+ private:
+  // first_row is this work-group's first row (the work-item's own row under
+  // FLAT_GROUPS); rows past `rows` are skipped.
+  void quant_row(
+      const sycl::nd_item<1>& item, const int first_row, const int rows) const {
     const int tid = static_cast<int>(item.get_local_id(0));
     const int local_range = static_cast<int>(item.get_local_range(0));
     auto sg = item.get_sub_group();
@@ -237,21 +262,25 @@ class per_token_group_quant_mxfp4_vec_kernel {
     int stride;
     int row_idx;
     int t0;
+    bool row_valid = true;
     if constexpr (FLAT_GROUPS) {
       stride = 1;
-      row_idx = static_cast<int>(item.get_global_id(0));
+      row_idx = first_row;
       t0 = 0;
-      if (row_idx >= num_rows) return;
+      if (row_idx >= rows) return;
     } else if constexpr (!MULTI_ROW) {
+      // One row per work-group; the caller only passes first_row < rows.
       stride = local_range;
-      row_idx = static_cast<int>(item.get_group(0));
+      row_idx = first_row;
       t0 = tid;
     } else {
       stride = local_range / rows_per_wg;
-      row_idx =
-          static_cast<int>(item.get_group(0)) * rows_per_wg + tid / stride;
+      row_idx = first_row + tid / stride;
       t0 = tid % stride;
-      if (row_idx >= num_rows) return;
+      // Lanes past the last row share sub-groups with valid rows, so they
+      // stay for the absmax shuffles and only skip their loads and stores.
+      row_valid = row_idx < rows;
+      if (!row_valid) row_idx = first_row;
     }
 
     // With FUSE_SILU_MUL the row holds gate and up back to back, so it is
@@ -268,7 +297,7 @@ class per_token_group_quant_mxfp4_vec_kernel {
 
     for (int base = 0; base < threads_per_row; base += stride) {
       const int t = base + t0;
-      const bool active = t < threads_per_row;
+      const bool active = row_valid && t < threads_per_row;
       const int c0 = t * CPT;
 
       float val[CPT][VEC];

@@ -589,17 +589,33 @@ class XpuFusedMoe:
         if clamp_limit is not None and not clamp_in_act:
             self._apply_swiglu_limit(gemm1_output, clamp_limit)
 
+        # Dynamic per-tensor fp8 reduces
+        # its scale over every row of act_output, so it keeps the full pass.
+        dynamic_tensor_scale = (act_quant and recipe == "fp8"
+                                and a2_scale is None)
+        num_valid_tokens = None
+        if expert_map is not None and not dynamic_tensor_scale:
+            if expert_scale_desc is not None:
+                # Row 0 is the prefix sum of rows_per_expert.
+                num_valid_tokens = expert_scale_desc[0, -1:]
+            else:
+                num_valid_tokens = rows_per_expert.sum(
+                    dtype=torch.int32).view(1)
+
         # act. When the recipe has a fused SiLU+quant kernel the bf16
         # intermediate is never materialized, so the activation and the gemm2
         # input quantization cost a single pass instead of two.
         fused_act = None
         if act_quant:
-            fused_act = fused_act_quant_xpu(self.activation, gemm1_output,
-                                            recipe, expert_scale_desc,
-                                            padded_scale_rows,
-                                            static_scale=a2_scale,
-                                            swiglu_limit=clamp_limit
-                                            if clamp_in_act else None)
+            fused_act = fused_act_quant_xpu(
+                self.activation,
+                gemm1_output,
+                recipe,
+                expert_scale_desc,
+                padded_scale_rows,
+                static_scale=a2_scale,
+                swiglu_limit=clamp_limit if clamp_in_act else None,
+                num_valid_tokens=num_valid_tokens)
         if fused_act is None:
             if clamp_in_act:
                 # The fused kernel declined this shape, so clamp eagerly.
@@ -608,7 +624,27 @@ class XpuFusedMoe:
                 (num_moe_inputs, self.inter_size * self.inter_size_scale),
                 dtype=gemm1_output.dtype,
                 device=gemm1_output.device)
-            self.act_func(act_output, gemm1_output)
+            if num_valid_tokens is None:
+                self.act_func(act_output, gemm1_output)
+            else:
+                name = canonical_activation(self.activation)
+                # Same clamp_limit / alpha as the self.act_func defaults.
+                clamp, alpha = {
+                    "swigluoai": (7.0, 1.702),
+                    "swiglustep": (7.0, 1.0),
+                }.get(name, (0.0, 1.0))
+                situ_kwargs = {}
+                if name == "situ":
+                    # Same betas self.act_func binds for SITU.
+                    situ_kwargs = dict(
+                        situ_beta=self.activation_situ_beta,
+                        situ_linear_beta=(
+                            -1.0 if self.activation_situ_linear_beta is None
+                            else self.activation_situ_linear_beta))
+                torch.ops._C.masked_moe_activation(act_output, gemm1_output,
+                                                   num_valid_tokens, name,
+                                                   clamp, alpha,
+                                                   **situ_kwargs)
 
         ########### gemm2 ##################
         gemm2_output = torch.empty((num_moe_inputs, gemm_hidden_size),

@@ -1,7 +1,6 @@
 # Custom kernel inventory
 
-This checkout did not contain an inventory before the Qwen4-Exp work. The
-entries below cover the operators added by that effort.
+This inventory tracks Python-visible custom operators added to this repository.
 
 | Extension | Operator | Purpose |
 | --- | --- | --- |
@@ -11,6 +10,7 @@ entries below cover the operators added by that effort.
 | `_xpu_C` | `qwen4_exp_qsa_expand_block_indices` | Expand selected compressed blocks to causal token indices. |
 | `_xpu_C` | `qwen4_exp_qsa_store_cache_rows` | Store fixed-width data or position rows into paged caches. |
 | `_xpu_C` | `qwen4_exp_qsa_compress_groups` | Pool completed raw-key groups and recover their first RoPE positions. |
+| `_C` | `fused_gelu_mxfp8_quant` | Fuse GELU activation (`none` or `tanh`) with 32-element-group MXFP8 quantization, producing FP8 values and e8m0 scales; supports transposed scale storage. |
 | `_C` | `hisparse_resolve_residency` | Map HiSparse top-k tokens to hot-buffer slots, evict by LRU, and emit the host-to-device swap list. |
 | `_C` | `hisparse_gather_compact` | Copy the compact decode swap list from host KV rows into the hot buffer. |
 | `_C` | `hisparse_gather_plan` | Copy the rows marked in a prefill miss mask from host KV rows into the hot buffer. |

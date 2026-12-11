@@ -917,8 +917,9 @@ FUSED_MOE_MNK_FACTORS = [
 @pytest.mark.parametrize("dtype", [torch.float16], ids=format_tc)
 @pytest.mark.parametrize("w_dtype", [torch.float8_e5m2, None], ids=format_tc)
 @pytest.mark.parametrize("has_bias", [True, False])
+@pytest.mark.parametrize("activation", ["silu", "situ"])
 def test_fused_moe_ep(m, n, k, e, topk, ep_rank, ep_size, dtype, w_dtype,
-                      has_bias):
+                      has_bias, activation):
     seed_everything(7)
 
     input_len = m
@@ -995,7 +996,7 @@ def test_fused_moe_ep(m, n, k, e, topk, ep_rank, ep_size, dtype, w_dtype,
 
     ref_out = ref_fused_moe(ref_a, ref_w13, w13_bias, ref_w2, w2_bias,
                             flat_expert_weights, flat_expert_indices, topk,
-                            "silu", e, ep_rank, ep_size)
+                            activation, e, ep_rank, ep_size)
 
     expert_start_id = e * ep_rank
     expert_end_id = expert_start_id + e
@@ -1013,7 +1014,10 @@ def test_fused_moe_ep(m, n, k, e, topk, ep_rank, ep_size, dtype, w_dtype,
                 w2_bias=w2_bias[expert_start_id:expert_end_id]
                 if w2_bias is not None else None,
                 n_experts_per_token=topk,
-                activation="silu",
+                activation=activation,
+                activation_situ_beta=4.0 if activation == "situ" else None,
+                activation_situ_linear_beta=(
+                    25.0 if activation == "situ" else None),
                 num_experts=e,
                 ep_rank=ep_rank,
                 ep_size=ep_size,

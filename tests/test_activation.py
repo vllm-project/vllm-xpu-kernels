@@ -8,7 +8,7 @@ from tests.allclose_default import get_default_atol, get_default_rtol
 from tests.ops.activation_op import (FastGELU, FatreluAndMul, GeluAndMul,
                                      MulAndSilu, NewGELU, QuickGELU,
                                      Relu2NoMul, SiluAndMul)
-from tests.utils import opcheck, seed_everything
+from tests.utils import KERNEL_DEVICE, opcheck, seed_everything
 
 DTYPES = [torch.half, torch.bfloat16, torch.float]
 NUM_TOKENS = [7, 83, 2048]  # Arbitrary values for testing
@@ -252,3 +252,113 @@ def test_silu_and_mul_with_clamp(
 
     opcheck(torch.ops._C.silu_and_mul_with_clamp,
             (out, x, limit, alpha, beta))
+
+
+def _situ_ref(out, x, beta, linear_beta):
+    g, u = x.float().chunk(2, dim=-1)
+    gate = 0.5 * beta * torch.tanh(g / beta) * (1 + torch.tanh(g * 0.5))
+    up = linear_beta * torch.tanh(u / linear_beta) if linear_beta > 0 else u
+    out.copy_(gate * up)
+
+
+def _no_mul_ref(fn):
+    return lambda out, x: out.copy_(fn(x.float()))
+
+
+# name -> (reference op, input dim multiple, masked op params, bit-exact).
+# The params are (clamp_limit, alpha, beta, situ_beta, situ_linear_beta).
+_C = torch.ops._C
+_MASKED_ACTS = {
+    "silu": (_C.silu_and_mul, 2, (), True),
+    "silu_with_clamp":
+    (lambda o, x: _C.silu_and_mul_with_clamp(o, x, 7.0, 1.702, 1.0), 2,
+     (7.0, 1.702, 1.0), True),
+    "swigluoai_uninterleave":
+    (lambda o, x: _C.silu_and_mul_with_clamp(o, x, 7.0, 1.702, 1.0), 2,
+     (7.0, 1.702, 1.0), True),
+    "gelu": (_C.gelu_and_mul, 2, (), True),
+    "gelu_tanh": (_C.gelu_tanh_and_mul, 2, (), True),
+    "situ": (lambda o, x: _situ_ref(o, x, 4.0, 25.0), 2, (0.0, 1.0, 0.0, 4.0,
+                                                          25.0), False),
+    "swigluoai": (_C.swigluoai_and_mul, 2, (7.0, 1.702), True),
+    "swiglustep": (_C.swiglustep_and_mul, 2, (7.0, ), True),
+    "silu_no_mul": (_no_mul_ref(torch.nn.functional.silu), 1, (), False),
+    "gelu_no_mul": (_no_mul_ref(torch.nn.functional.gelu), 1, (), False),
+    "gelu_tanh_no_mul":
+    (_no_mul_ref(lambda x: torch.nn.functional.gelu(x, approximate="tanh")), 1,
+     (), False),
+    "relu2_no_mul": (_C.relu2_no_mul, 1, (), True),
+}
+
+
+# 20000 rows exceed the capped grid, so the grid-stride loop runs more than
+# once per work-group; a count past the row count or below zero must clamp.
+# Odd d forces the scalar (VEC_SIZE=1) path. A list of counts selects the
+# batched [E, T, D] layout with one count per expert.
+@pytest.mark.parametrize("activation", list(_MASKED_ACTS))
+@pytest.mark.parametrize("d", [99, 256])
+@pytest.mark.parametrize("num_tokens, counts", [(83, 0), (83, 38), (83, 120),
+                                                (20000, 13010),
+                                                (83, [0, 38, 120, -5])])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float])
+@torch.inference_mode()
+def test_masked_moe_activation(activation: str, d: int, num_tokens: int,
+                               counts, dtype: torch.dtype) -> None:
+    """Only each expert's valid row prefix is written."""
+    seed_everything(0)
+    op, in_mult, params, exact = _MASKED_ACTS[activation]
+    counts = counts if isinstance(counts, list) else [counts]
+    batched = len(counts) > 1
+    lead = (len(counts), num_tokens) if batched else (num_tokens, )
+    x = torch.randn(*lead, in_mult * d, dtype=dtype, device=KERNEL_DEVICE)
+    ref = torch.empty(*lead, d, dtype=dtype, device=KERNEL_DEVICE)
+    op(ref.view(-1, d), x.clone().view(-1, in_mult * d))
+    out = torch.full_like(ref, 1024.0)
+    valid = torch.tensor(counts, dtype=torch.int32, device=KERNEL_DEVICE)
+    torch.ops._C.masked_moe_activation(out, x.clone(), valid, activation,
+                                       *params)
+    tol = {} if not exact else {"rtol": 0, "atol": 0}
+    for e, count in enumerate(counts):
+        o, r = (out[e], ref[e]) if batched else (out, ref)
+        rows = max(0, min(count, num_tokens))
+        torch.testing.assert_close(o[:rows], r[:rows], **tol)
+        assert bool((o[rows:] == 1024.0).all())
+
+
+# A one-element storage offset keeps d divisible by the vector width but
+# breaks the 16-byte alignment the vectorized path needs.
+@pytest.mark.parametrize("activation", ["silu", "silu_no_mul"])
+@pytest.mark.parametrize("misaligned", ["input", "out"])
+@torch.inference_mode()
+def test_masked_moe_activation_misaligned(activation: str,
+                                          misaligned: str) -> None:
+    seed_everything(0)
+    op, in_mult, params, _ = _MASKED_ACTS[activation]
+    num_tokens, d, count = 83, 256, 38
+    x_buf = torch.randn(num_tokens * in_mult * d + 1,
+                        dtype=torch.bfloat16,
+                        device=KERNEL_DEVICE)
+    out_buf = torch.full((num_tokens * d + 1, ),
+                         1024.0,
+                         dtype=torch.bfloat16,
+                         device=KERNEL_DEVICE)
+    x_off = 1 if misaligned == "input" else 0
+    out_off = 1 if misaligned == "out" else 0
+    x = x_buf[x_off:x_off + num_tokens * in_mult * d].view(
+        num_tokens, in_mult * d)
+    out = out_buf[out_off:out_off + num_tokens * d].view(num_tokens, d)
+    ref = torch.empty(num_tokens, d, dtype=x.dtype, device=KERNEL_DEVICE)
+    op(ref, x.clone())
+    valid = torch.tensor([count], dtype=torch.int32, device=KERNEL_DEVICE)
+    torch.ops._C.masked_moe_activation(out, x, valid, activation, *params)
+    torch.testing.assert_close(out[:count], ref[:count], rtol=0, atol=0)
+    assert bool((out[count:] == 1024.0).all())
+
+
+@torch.inference_mode()
+def test_masked_moe_activation_rejects_out_on_other_device() -> None:
+    x = torch.randn(4, 64, dtype=torch.bfloat16, device=KERNEL_DEVICE)
+    out = torch.empty(4, 32, dtype=torch.bfloat16)
+    valid = torch.tensor([2], dtype=torch.int32, device=KERNEL_DEVICE)
+    with pytest.raises(RuntimeError, match="same XPU device"):
+        torch.ops._C.masked_moe_activation(out, x, valid, "silu")
