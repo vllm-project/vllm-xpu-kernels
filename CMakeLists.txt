@@ -262,8 +262,8 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
   # VLLM_XPU_AOT_DEVICES and VLLM_XPU_XE2_AOT_DEVICES Example: export
   # VLLM_XPU_AOT_DEVICES="pvc,bmg-g21-a0" export
   # VLLM_XPU_XE2_AOT_DEVICES="pvc,bmg-g31-a0"
-  set(AOT_DEVICES "pvc,bmg,bmg-g21-a0,bmg-g31-a0")
-  set(XE2_AOT_DEVICES "pvc,bmg,bmg-g21-a0,bmg-g31-a0")
+  set(AOT_DEVICES "pvc,bmg")
+  set(XE2_AOT_DEVICES "pvc,bmg")
   # XE3 (Xe3p / CRI) AOT targets. Only used when VLLM_XPU_ENABLE_XE3P is ON;
   # add_xe3_kernel_library links the XE3 kernel lib for these devices.
   set(XE3_AOT_DEVICES "cri,cri-a0")
@@ -294,7 +294,7 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
 
   # Resolve AOT compile and link flags for the combined AOT_DEVICES list:
   # supported Intel GPUs map to -fsycl-targets=intel_gpu_<arch>,..., anything
-  # else (e.g. pvc or stepping-specific names) falls back to spir64_gen.
+  # else (e.g. stepping-specific names) falls back to spir64_gen.
   resolve_sycl_aot_flags(
     "${AOT_DEVICES}" COMPILE_FLAGS_OUT AOT_SYCL_COMPILE_FLAGS LINK_FLAGS_OUT
     AOT_SYCL_LINK_FLAGS)
