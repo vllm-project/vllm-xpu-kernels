@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ATen/Context.h>
 #include <dnnl.h>
 #include <dnnl.hpp>
 
@@ -797,6 +798,7 @@ struct matmul_primitive_cache_t {
     auto& cached = get_cache(device_id);
     memory::dims src_strides, wei_strides, dst_strides;
     get_strides<Tt>(src_strides, wei_strides, dst_strides, lda, ldb, ldc);
+    const bool deterministic = at::globalContext().deterministicAlgorithms();
     auto pri_key = concat(
         src_strides,
         wei_strides,
@@ -806,13 +808,17 @@ struct matmul_primitive_cache_t {
         batch_dim,
         int(b_type),
         scale_group_size,
-        zp_group_size);
+        zp_group_size,
+        deterministic);
     auto iter = cached.find(pri_key);
     if (iter == cached.end()) {
       auto [src_dt, wei_dt, dst_dt] = onednn_types_mapper<Ts>::get();
 
       primitive_attr pattr;
       f_attr(pattr);
+      if (deterministic) {
+        pattr.set_deterministic(true);
+      }
 
       matmul::primitive_desc matmul_pd;
       at::Device curDevice = at::Device(at::kXPU, device_id);
