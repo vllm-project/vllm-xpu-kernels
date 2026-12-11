@@ -308,6 +308,19 @@ class XpuFusedMoe:
         else:
             self.inter_size = self.w13.shape[-1] // 2
 
+    @property
+    def uses_xe2_grouped_gemm(self) -> bool:
+        """Whether this instance runs the xe_2 grouped GEMM (True) or the
+        xe_3 one (False), as chosen at construction from the device and
+        ``FORCE_XE3P_KERNEL``.
+
+        The xe_3 grouped GEMM consumes block-scaled (e.g. MXFP8) activations;
+        the xe_2 one takes high-precision activations. Callers that quantize
+        activations before ``apply()`` can read this instead of repeating the
+        device check, which would disagree under ``FORCE_XE3P_KERNEL``.
+        """
+        return self._uses_xe2
+
     def prepack_weights(self) -> None:
         """Convert weights and scales in place from checkpoint layout to the
         device's grouped GEMM layout.
