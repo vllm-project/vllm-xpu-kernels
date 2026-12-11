@@ -781,3 +781,82 @@ def test_xe_grouped_gemm_block_fp8_wide_scales(m, n, k, pattern, dtype):
     # the floor is set from the output magnitude instead of using atol=0.
     atol = float(ref.abs().max()) * 2**-8
     torch.testing.assert_close(output, ref, rtol=3e-2, atol=atol)
+
+
+NVFP4_MNK_FACTORS = [
+    (4, 256, 256),
+    (16, 256, 512),
+    (64, 512, 512),
+    (128, 512, 512),
+]
+
+_E2M1_TABLE = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+]
+
+
+@pytest.mark.parametrize("m,n,k", NVFP4_MNK_FACTORS)
+@pytest.mark.parametrize("e", [2, 8])
+@pytest.mark.parametrize("topk", [1])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16],
+                         ids=format_tc)
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_xe_grouped_gemm_nvfp4(m, n, k, e, topk, dtype, has_bias):
+    """Native NVFP4 (E2M1 weights + E4M3FN gs=16 scales) Xe2 grouped GEMM."""
+    if not torch.xpu.is_available():
+        pytest.skip("XPU required")
+    seed_everything(7)
+    num_experts = e
+    group_size = 16
+    assert k % 32 == 0 and n % 16 == 0
+    total_m = m * topk
+
+    input_A = torch.randn((total_m, k), dtype=dtype,
+                          device=DEVICE).contiguous() / 10
+    # Packed E2M1 weights [E, N, K // 2] as uint8, E4M3FN scales [E, N, K // 16]
+    input_B = torch.randint(0,
+                            256, (num_experts, n, k // 2),
+                            dtype=torch.uint8,
+                            device=DEVICE).contiguous()
+    scale_B = torch.randint(40,
+                            72, (num_experts, n, k // group_size),
+                            dtype=torch.uint8,
+                            device=DEVICE).view(torch.float8_e4m3fn).contiguous()
+    bias = (torch.randn((num_experts, n), dtype=dtype, device=DEVICE) /
+            10 if has_bias else None)
+
+    num_rows_per_expert = torch.zeros(num_experts,
+                                      device=DEVICE,
+                                      dtype=torch.int32)
+    init_rows_for_experts(m, topk, num_rows_per_expert)
+
+    output = torch.empty((total_m, n), dtype=dtype, device=DEVICE)
+    cutlass_grouped_gemm_xe2(input_A, input_B, scale_B, bias, output,
+                             num_rows_per_expert, n, k, num_experts)
+
+    lut = torch.tensor(_E2M1_TABLE, dtype=torch.float32, device=DEVICE)
+    ref = []
+    pre_token_sum = 0
+    for i in range(num_experts):
+        cur_token_num = int(num_rows_per_expert[i].item())
+        if cur_token_num == 0:
+            continue
+        inp = input_A[pre_token_sum:pre_token_sum + cur_token_num].to(
+            torch.float32)
+        b_packed = input_B[i].to(torch.int64)
+        lo = lut[b_packed & 0xF]
+        hi = lut[(b_packed >> 4) & 0xF]
+        w = torch.stack([lo, hi], dim=-1).reshape(n, k // group_size,
+                                                  group_size)
+        sc = scale_B[i].to(torch.float32).unsqueeze(-1)
+        wei = (w * sc).reshape(n, k)
+        expert_out = inp @ wei.t()
+        if has_bias:
+            expert_out = expert_out + bias[i].to(torch.float32)
+        ref.append(expert_out.to(dtype))
+        pre_token_sum += cur_token_num
+    ref = torch.cat(ref, dim=0)
+
+    atol = max(2e-2, float(ref.abs().max()) * 2e-2)
+    torch.testing.assert_close(output, ref, rtol=2e-2, atol=atol)
