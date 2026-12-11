@@ -502,14 +502,20 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       &qwen4_exp_qsa_compress_groups);
   // Virtual memory management on PyTorch's SYCL context, mirroring cuMem*:
   // reserve an address range, then map physical memory into it on demand.
-  xpu_ops.def("vmm_granularity(int device_index) -> int");
+  xpu_ops.def(
+      "vmm_granularity(int device_index, bool exportable=False) -> int");
   xpu_ops.impl("vmm_granularity", &vmm_granularity);
   xpu_ops.def("vmm_reserve(int size) -> int");
   xpu_ops.impl("vmm_reserve", &vmm_reserve);
   xpu_ops.def("vmm_free_reserved(int ptr, int size) -> ()");
   xpu_ops.impl("vmm_free_reserved", &vmm_free_reserved);
-  xpu_ops.def("vmm_create(int size, int device_index) -> int");
+  xpu_ops.def(
+      "vmm_create(int size, int device_index, bool exportable=False) -> int");
   xpu_ops.impl("vmm_create", &vmm_create);
+  xpu_ops.def("vmm_export_fd(int handle) -> int");
+  xpu_ops.impl("vmm_export_fd", &vmm_export_fd);
+  xpu_ops.def("vmm_import_fd(int fd, int size, int device_index) -> int");
+  xpu_ops.impl("vmm_import_fd", &vmm_import_fd);
   xpu_ops.def("vmm_map(int ptr, int size, int handle) -> ()");
   xpu_ops.impl("vmm_map", &vmm_map);
   xpu_ops.def("vmm_set_access(int ptr, int size, int device_index) -> ()");
@@ -522,6 +528,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "vmm_tensor_from_ptr(int ptr, int num_bytes, int device_index) -> "
       "Tensor");
   xpu_ops.impl("vmm_tensor_from_ptr", &vmm_tensor_from_ptr);
+  xpu_ops.def(
+      "vmm_owning_tensor(int ptr, int size, int device_index, int handle) -> "
+      "Tensor");
+  xpu_ops.impl("vmm_owning_tensor", &vmm_owning_tensor);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

@@ -341,6 +341,53 @@ void swap_blocks_batch(
     const torch::Tensor& dst_ptrs,
     const torch::Tensor& sizes);
 
+void hisparse_resolve_residency(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& hot_block_table,
+    const torch::Tensor& global_indices,
+    torch::Tensor& hot_indices,
+    torch::Tensor& device_global_indices,
+    torch::Tensor& lru_slots,
+    const std::optional<torch::Tensor>& request_state_indices,
+    int64_t region_stride,
+    int64_t max_union_rows,
+    const std::optional<torch::Tensor>& stats,
+    const std::optional<torch::Tensor>& attention_indices,
+    int64_t attention_block_stride,
+    const std::optional<torch::Tensor>& request_ids,
+    const std::optional<torch::Tensor>& source_block_table,
+    int64_t source_block_size,
+    const std::optional<torch::Tensor>& valid_counts,
+    const std::optional<torch::Tensor>& swap_host_physical_rows,
+    const std::optional<torch::Tensor>& swap_device_physical_rows,
+    const std::optional<torch::Tensor>& swap_counts,
+    const std::optional<torch::Tensor>& resident_block_table,
+    int64_t resident_block_size,
+    const std::optional<torch::Tensor>& num_valid_rows);
+
+void hisparse_invalidate_written_slots(
+    const torch::Tensor& device_global_indices_ptrs,
+    const torch::Tensor& request_state_indices,
+    const torch::Tensor& req_id_per_token,
+    const torch::Tensor& written_slots,
+    int64_t num_state_rows,
+    int64_t region_stride);
+
+void hisparse_gather_plan(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& global_indices,
+    const torch::Tensor& hot_indices,
+    const torch::Tensor& miss_mask);
+
+void hisparse_gather_compact(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& miss_global_indices,
+    const torch::Tensor& miss_hot_indices,
+    const torch::Tensor& miss_counts);
+
 void top_k_per_row_decode(
     const torch::Tensor& logits,
     int64_t next_n,

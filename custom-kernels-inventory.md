@@ -15,3 +15,7 @@ entries below cover the operators added by that effort and by later MoE work.
 | `_xpu_C` | `cutlass_grouped_gemm_gate_up_interface` | Run the Xe3P gate/up grouped GEMM with the activation (and optionally the gemm2 input quantization) fused into its epilogue. |
 | `_xpu_C` | `cutlass_grouped_gemm_gate_up_supported` | List the fused gate/up (dtype, activation, clamp) kernels this build compiled. |
 | `_xpu_C` | `xe3_grouped_gemm_b_prepack_group` | Report the K-atom group the Xe3P grouped GEMM expects prepacked weights in, or 0 for unpacked. |
+| `_C` | `hisparse_resolve_residency` | Map HiSparse top-k tokens to hot-buffer slots, evict by LRU, and emit the host-to-device swap list. |
+| `_C` | `hisparse_gather_compact` | Copy the compact decode swap list from host KV rows into the hot buffer. |
+| `_C` | `hisparse_gather_plan` | Copy the rows marked in a prefill miss mask from host KV rows into the hot buffer. |
+| `_C` | `hisparse_invalidate_written_slots` | Drop hot-buffer entries whose device slots were just overwritten. |
