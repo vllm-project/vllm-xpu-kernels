@@ -21,7 +21,6 @@ from .moe_utils import (canonical_activation, dequant_fp8_block_act,
                         mxfp_scale_padded_rows, quant_act_xpu, ref_fused_moe)
 
 REF_FUSED_MOE_ENV = "VLLM_XPU_FUSED_MOE_USE_REF"
-USE_MXFP4_FP8_ENV = "VLLM_XPU_FUSED_MOE_USE_MXFP4_FP8"
 # MXFP8 / block-FP8 use the native grouped-GEMM path by default.
 NATIVE_MXFP8_ENV = "VLLM_XPU_FUSED_MOE_NATIVE_MXFP8"
 NATIVE_BLOCK_FP8_ENV = "VLLM_XPU_FUSED_MOE_NATIVE_BLOCK_FP8"
@@ -85,7 +84,7 @@ def _env_native_default_on(env_name: str) -> bool:
         "0", "OFF", "FALSE", "NO", "N")
 
 
-def _should_use_ref_fused_moe(is_mxfp8: bool, is_block_fp8: bool) -> bool:
+def _should_use_ref_fused_moe(recipe: str) -> bool:
     """Return True when the slow Python ref path must be used.
 
     MXFP8 and block-FP8 run on the native grouped GEMM by default; the env
@@ -93,9 +92,9 @@ def _should_use_ref_fused_moe(is_mxfp8: bool, is_block_fp8: bool) -> bool:
     """
     if _is_env_enabled(REF_FUSED_MOE_ENV):
         return True
-    if is_mxfp8 and not _env_native_default_on(NATIVE_MXFP8_ENV):
+    if recipe == "mxfp8" and not _env_native_default_on(NATIVE_MXFP8_ENV):
         return True
-    return (is_block_fp8
+    return (recipe == "fp8block"
             and not _env_native_default_on(NATIVE_BLOCK_FP8_ENV))
 
 
@@ -108,7 +107,7 @@ def _gate_up_activation_id(activation: str):
     return _GATE_UP_ACTIVATIONS.get(activation)
 
 
-# Python recipe name (see _get_recipe) -> the kernel dtype string the C++
+# Python recipe name (see _infer_recipe) -> the kernel dtype string the C++
 # cutlass_grouped_gemm_gate_up_supported op reports. int4 has no fused kernel.
 _GATE_UP_RECIPE_DTYPE = {
     "bf16": "bf16",
@@ -160,35 +159,32 @@ def _gate_up_kernel_built(recipe: str, activation_id: Optional[int],
     return (dtype, activation_id, bool(clamp)) in _gate_up_built_set()
 
 
-def _get_recipe(is_fp8, is_mxfp8, is_mxfp4, is_int4, is_block_fp8):
-    if is_mxfp8:
-        return "mxfp8"
-    elif is_block_fp8:
-        return "fp8block"
-    elif is_mxfp4:
-        return "mxfp4_fp8" if _is_env_enabled(USE_MXFP4_FP8_ENV) else "mxfp4"
-    elif is_int4:
-        return "int4"
-    elif is_fp8:
-        return "fp8"
-    else:
-        return "bf16"
-
-
-def _get_weights_dtype(weight, scales):
-    """Infer the quantization recipe flags from the weight/scale dtypes."""
+def _infer_recipe(weight, scales, act_dtype: Optional[torch.dtype] = None):
+    """Infer the quantization recipe from weight/scale/activation dtypes."""
     weight_dtype = weight.dtype
-    is_fp8 = weight_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    is_int4 = weight_dtype in (torch.uint8, torch.int8)
-    is_mxfp4 = weight_dtype == torch.float4_e2m1fn_x2
-    is_mxfp8 = (is_fp8 and scales is not None
-                and scales.dtype in (torch.uint8, torch.float8_e8m0fnu))
-    is_block_fp8 = (is_fp8 and scales is not None
-                    and scales.dtype == torch.float32 and scales.ndim == 3)
-    is_int4 = is_int4 and scales is not None
-    is_fp8 = is_fp8 and not is_mxfp8 and not is_block_fp8
-
-    return is_fp8, is_int4, is_mxfp4, is_mxfp8, is_block_fp8
+    if weight_dtype == torch.float4_e2m1fn_x2:
+        if act_dtype is None:
+            return "mxfp4"
+        if act_dtype == torch.float8_e4m3fn:
+            return "mxfp4_fp8"
+        if act_dtype in (torch.float4_e2m1fn_x2, torch.bfloat16,
+                         torch.float16):
+            return "mxfp4"
+        raise ValueError(
+            f"Unsupported act_dtype {act_dtype} for MXFP4 weights; "
+            "expected torch.float4_e2m1fn_x2, torch.float8_e4m3fn, "
+            "torch.bfloat16, or torch.float16.")
+    if weight_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        if scales is not None and scales.dtype in (torch.uint8,
+                                                   torch.float8_e8m0fnu):
+            return "mxfp8"
+        if (scales is not None and scales.dtype == torch.float32
+                and scales.ndim == 3):
+            return "fp8block"
+        return "fp8"
+    if weight_dtype in (torch.uint8, torch.int8) and scales is not None:
+        return "int4"
+    return "bf16"
 
 
 def _is_packed_4bit(weight):
@@ -250,7 +246,7 @@ def _to_xe3_layout(weight, scales):
     return weight, scales
 
 
-# Xe3 grouped GEMM kernel dtype of each recipe (see _get_recipe); int4 has no
+# Xe3 grouped GEMM kernel dtype of each recipe (see _infer_recipe); int4 has no
 # Xe3 kernel.
 _XE3_RECIPE_DTYPES = {
     "fp8": "fp8_tensor",
@@ -511,26 +507,13 @@ class XpuFusedMoe:
         ep_rank=0,
         ep_size=1,
         expert_map=None,
-        is_fp8=None,
-        is_int4=None,
-        is_mxfp4=None,
-        is_mxfp8=None,
-        is_block_fp8=None,
         gemm1_clamp_limit: Optional[float] = None,
         activation_situ_beta: Optional[float] = None,
         activation_situ_linear_beta: Optional[float] = None,
+        act_dtype: Optional[torch.dtype] = None,
     ):
-        # Infer the quantization recipe from the weight/scale dtypes. Explicit
-        # is_* arguments (used by the XE3 tests) still take precedence.
-        (d_fp8, d_int4, d_mxfp4, d_mxfp8,
-         d_block_fp8) = _get_weights_dtype(w13, w13_scales)
-        is_fp8 = d_fp8 if is_fp8 is None else is_fp8
-        is_int4 = d_int4 if is_int4 is None else is_int4
-        is_mxfp4 = d_mxfp4 if is_mxfp4 is None else is_mxfp4
-        is_mxfp8 = d_mxfp8 if is_mxfp8 is None else is_mxfp8
-        is_block_fp8 = d_block_fp8 if is_block_fp8 is None else is_block_fp8
-
-        self._use_ref = _should_use_ref_fused_moe(is_mxfp8, is_block_fp8)
+        self.recipe = _infer_recipe(w13, w13_scales, act_dtype=act_dtype)
+        self._use_ref = _should_use_ref_fused_moe(self.recipe)
         # Only the xe_3 grouped GEMM consumes block-scaled activations; xe_2
         # takes high-precision A, so its activation scales are folded in on
         # the Python side below.
@@ -541,11 +524,7 @@ class XpuFusedMoe:
         self.w13 = w13
         self.w2 = w2
 
-        if not is_fp8 \
-            and not is_int4 \
-            and not is_mxfp4 \
-            and not is_block_fp8 \
-            and not is_mxfp8:
+        if self.recipe == "bf16":
             self.gemm1_wei_scales = None
             self.gemm2_wei_scales = None
         else:
@@ -575,14 +554,7 @@ class XpuFusedMoe:
         self.num_experts = num_experts
         self.ep_rank = ep_rank
         self.ep_size = ep_size
-        self.is_fp8 = is_fp8
-        self.is_int4 = is_int4
-        self.is_mxfp4 = is_mxfp4
-        self.is_mxfp8 = is_mxfp8
-        self.is_block_fp8 = is_block_fp8
         self.gemm1_clamp_limit = gemm1_clamp_limit
-        self.recipe = _get_recipe(is_fp8, is_mxfp8, is_mxfp4, is_int4,
-                                   is_block_fp8)
         self.act_func = moe_activation_op(
             self.activation,
             situ_beta=self.activation_situ_beta,
@@ -643,7 +615,7 @@ class XpuFusedMoe:
     def _update_inter_size(self) -> None:
         # 4bits support [E, N, K]
         # other types [E, K, N]
-        if self._use_ref or self.is_int4 or self.is_mxfp4:
+        if self._use_ref or _is_packed_4bit(self.w13):
             self.inter_size = self.w13.shape[-2] // 2
         else:
             self.inter_size = self.w13.shape[-1] // 2
@@ -666,7 +638,7 @@ class XpuFusedMoe:
         directly, so this is a no-op when ``self._use_ref`` is True.
         """
         if not self._use_ref and not hasattr(self.w13, "xpu_fused_moe"):
-            if self.is_int4:
+            if self.recipe == "int4":
                 # change u4 to s4 to avoid zero point in gemm kernel
                 # The buffer must be int8: the grouped GEMM detects packed
                 # int4 weights via `B_dtype == at::kChar` (see
@@ -760,6 +732,20 @@ class XpuFusedMoe:
                                expert_map, a1q_scale,
                                a2_scale, activation_hook, output_hook)
 
+    def _resolve_runtime_recipe(self, hidden_states, a1q_scale) -> str:
+        """Resolve the recipe from runtime input dtypes for MXFP4 weights."""
+        if (self.w13.dtype == torch.float4_e2m1fn_x2
+                and a1q_scale is not None):
+            if hidden_states.dtype == torch.float8_e4m3fn:
+                return "mxfp4_fp8"
+            if hidden_states.dtype == torch.float4_e2m1fn_x2:
+                return "mxfp4"
+            raise ValueError(
+                f"Unsupported quantized activation dtype "
+                f"{hidden_states.dtype} for MXFP4 weights; expected "
+                "torch.float4_e2m1fn_x2 or torch.float8_e4m3fn.")
+        return self.recipe
+
     def _apply_ref(
         self,
         output,
@@ -770,7 +756,8 @@ class XpuFusedMoe:
         a1q_scale=None,
         a2_scale=None,
     ):
-        return ref_fused_moe(recipe=self.recipe,
+        recipe = self._resolve_runtime_recipe(hidden_states, a1q_scale)
+        return ref_fused_moe(recipe=recipe,
                             output=output,
                             hidden_states=hidden_states,
                             w13=self.w13,
@@ -814,6 +801,14 @@ class XpuFusedMoe:
         # the row permutation/duplication, so it is passed straight through
         # instead of being remapped.
         per_tensor_scale = act_quant and a1q_scale.ndim <= 1
+        recipe = self._resolve_runtime_recipe(hidden_states, a1q_scale)
+        # MXFP4 and W4A8 weights are prepacked into different images, so a
+        # prepacked layer only runs the recipe it was prepacked for.
+        if self.b_prepacked and recipe != self.recipe:
+            raise ValueError(
+                f"{recipe} activations on weights prepacked for "
+                f"{self.recipe}; pass the activation dtype to XpuFusedMoe "
+                "as act_dtype.")
 
         # mxfp4 activations are packed two values per byte, so the stored
         # hidden dim is half of the logical contraction (gemm1 K) / output
@@ -823,7 +818,9 @@ class XpuFusedMoe:
         # xe_2 dequantizes block-scaled activations below, so A stays
         # unpacked there and the logical hidden size is unchanged.
         native_act_scale = act_quant and not self._uses_xe2
-        act_is_packed_mxfp4 = native_act_scale and self.recipe == "mxfp4"
+        act_is_packed_mxfp4 = (
+            native_act_scale
+            and hidden_states.dtype == torch.float4_e2m1fn_x2)
         gemm_hidden_size = 2 * hidden_size \
             if act_is_packed_mxfp4 else hidden_size
 
@@ -872,7 +869,7 @@ class XpuFusedMoe:
             (4 * (self.num_experts + 1), ),
             dtype=torch.int32,
             device=hidden_states.device) if (
-                self.recipe == "mxfp4" and not self._uses_xe2) else None
+                recipe == "mxfp4" and not self._uses_xe2) else None
 
         torch.ops._moe_C.remap_hidden_states(
             hidden_states=hidden_states,
@@ -890,11 +887,11 @@ class XpuFusedMoe:
         # xe_2 grouped GEMM runs W8A16 / W16A16: fold the activation scales
         # into A so the kernel sees high-precision activations.
         if self._uses_xe2 and remapped_scales is not None:
-            if self.is_mxfp8:
+            if recipe == "mxfp8":
                 remapped_hidden_states = dequant_mxfp8(
                     remapped_hidden_states, remapped_scales).to(output.dtype)
                 remapped_scales = None
-            elif self.is_block_fp8:
+            elif recipe == "fp8block":
                 remapped_hidden_states = dequant_fp8_block_act(
                     remapped_hidden_states, remapped_scales).to(output.dtype)
                 remapped_scales = None
@@ -939,7 +936,8 @@ class XpuFusedMoe:
         quant_d_fp4_reg = (
             self._gate_up_quant_reg and act_quant and mx_act_scale
             and a2_scale is None)
-        if activation_hook is not None:
+        if activation_hook is not None or recipe != self.recipe:
+            # The gate/up flags were set for self.recipe at construction.
             use_gate_up = False
         elif expert_map is None:
             use_gate_up = (self._use_gate_up and num_rows >= GATE_UP_MIN_ROWS
@@ -952,19 +950,18 @@ class XpuFusedMoe:
                 num_moe_inputs, self.num_experts, num_rows)
         fused_act = None
         if use_gate_up and (not act_quant
-                            or self.recipe in ("mxfp8", "mxfp4",
-                                               "mxfp4_fp8", "fp8block",
-                                               "fp8")):
+                            or recipe in ("mxfp8", "mxfp4", "mxfp4_fp8",
+                                          "fp8block", "fp8")):
             gate_up_a_scale = None
             gate_up_b_scale = None
-            if self.recipe in ("mxfp8", "mxfp4", "mxfp4_fp8", "fp8block"):
+            if recipe in ("mxfp8", "mxfp4", "mxfp4_fp8", "fp8block"):
                 # Block recipes: A scale is the remapped per-expert surface
                 # (padded MN-major for mx, per-row for block fp8); B scale is
                 # the per-expert weight scale.
                 gate_up_a_scale = (a1q_scale if per_tensor_scale
                                    else remapped_scales)
                 gate_up_b_scale = self.gemm1_wei_scales
-            elif self.recipe == "fp8":
+            elif recipe == "fp8":
                 # Per-tensor FP8: a1q_scale is the single global A scalar, the
                 # weight scale is one float per expert.
                 gate_up_a_scale = a1q_scale
@@ -980,7 +977,7 @@ class XpuFusedMoe:
             quant_mx = (self._gate_up_quant and act_quant and mx_act_scale
                         and a2_scale is None and self.inter_size % 32 == 0)
             quant_d_fp4 = quant_d_fp4_reg or (
-                quant_mx and self.recipe == "mxfp4"
+                quant_mx and recipe == "mxfp4"
                 and self.w13_bias is None
                 and (gemm_hidden_size // 32) % 16 == 0
                 and self.inter_size % 64 == 0
@@ -988,7 +985,7 @@ class XpuFusedMoe:
                 and num_moe_inputs >= self.num_experts * 128
                 and gate_up_a_scale.data_ptr() % 64 == 0
                 and gate_up_b_scale.data_ptr() % 64 == 0)
-            quant_d_fp8 = quant_mx and self.recipe in ("mxfp8", "mxfp4_fp8")
+            quant_d_fp8 = quant_mx and recipe in ("mxfp8", "mxfp4_fp8")
             quant_d = quant_d_fp4 or quant_d_fp8
             if quant_d_fp8:
                 act_output = torch.empty(
@@ -1070,7 +1067,7 @@ class XpuFusedMoe:
             # gemm1_output, which saves two read-modify-write passes over it.
             clamp_in_act = (clamp_limit is not None and act_quant
                             and fused_act_quant_applies_swiglu_limit(
-                                self.activation, self.recipe))
+                                self.activation, recipe))
             if clamp_limit is not None and not clamp_in_act:
                 self._apply_swiglu_limit(gemm1_output, clamp_limit)
 
@@ -1082,7 +1079,7 @@ class XpuFusedMoe:
                 fused_act = fused_act_quant_xpu(
                     self.activation,
                     gemm1_output,
-                    self.recipe,
+                    recipe,
                     expert_scale_desc,
                     padded_scale_rows,
                     static_scale=a2_scale,
@@ -1110,14 +1107,14 @@ class XpuFusedMoe:
                 act_output, gemm2_act_scale = fused_act
             else:
                 act_output, gemm2_act_scale = quant_act_xpu(
-                    act_output, self.recipe, expert_scale_desc,
+                    act_output, recipe, expert_scale_desc,
                     padded_scale_rows, static_scale=a2_scale)
             if self._uses_xe2:
-                if self.is_mxfp8:
+                if recipe == "mxfp8":
                     act_output = dequant_mxfp8(
                         act_output, gemm2_act_scale).to(output.dtype)
                     gemm2_act_scale = None
-                elif self.is_block_fp8:
+                elif recipe == "fp8block":
                     act_output = dequant_fp8_block_act(
                         act_output, gemm2_act_scale).to(output.dtype)
                     gemm2_act_scale = None
