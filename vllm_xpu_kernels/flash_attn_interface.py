@@ -145,8 +145,11 @@ def _normalize_descale_tensor(
 
     assert descale.dtype in (torch.float32, torch.bfloat16, torch.float16), \
         f"{name} must be a float32 or bfloat16 or float16 scalar tensor view"
-    assert descale.untyped_storage().nbytes() == descale.element_size(), \
-        f"{name} must be view of single scalar tensor"
+    # Same rule as is_single_value_broadcast_tensor in paged_decode_xe2.cpp.
+    # Do not look at the storage: the tensor may share it with other weights.
+    assert descale.numel() > 0 and all(
+        s == 0 for n, s in zip(descale.shape, descale.stride())
+        if n > 1), f"{name} must be view of single scalar tensor"
 
     if descale.dtype == torch.float32:
         return descale

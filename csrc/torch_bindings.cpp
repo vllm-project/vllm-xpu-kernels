@@ -463,6 +463,41 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "swap_blocks_batch(Tensor src_ptrs, Tensor dst_ptrs,"
       "                  Tensor sizes) -> ()");
   cache_ops.impl("swap_blocks_batch", torch::kCPU, &swap_blocks_batch);
+
+  // HiSparse decode hot-buffer ops; schemas match vLLM's CUDA kernels.
+  cache_ops.def(
+      "hisparse_resolve_residency(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor hot_block_table, Tensor global_indices, Tensor! hot_indices, "
+      "Tensor! device_global_indices, Tensor! lru_slots, "
+      "Tensor? request_state_indices, int region_stride, "
+      "int max_union_rows, Tensor(a!)? stats=None, "
+      "Tensor(b!)? attention_indices=None, int attention_block_stride=0, "
+      "Tensor? request_ids=None, Tensor? source_block_table=None, "
+      "int source_block_size=0, Tensor(c!)? valid_counts=None, "
+      "Tensor(d!)? swap_host_physical_rows=None, "
+      "Tensor(e!)? swap_device_physical_rows=None, "
+      "Tensor(f!)? swap_counts=None, Tensor? resident_block_table=None, "
+      "int resident_block_size=0, Tensor? num_valid_rows=None) -> ()");
+  cache_ops.impl(
+      "hisparse_resolve_residency", torch::kXPU, &hisparse_resolve_residency);
+  cache_ops.def(
+      "hisparse_invalidate_written_slots(Tensor device_global_indices_ptrs, "
+      "Tensor request_state_indices, Tensor req_id_per_token, "
+      "Tensor written_slots, int num_state_rows, int region_stride) -> ()");
+  cache_ops.impl(
+      "hisparse_invalidate_written_slots",
+      torch::kXPU,
+      &hisparse_invalidate_written_slots);
+  cache_ops.def(
+      "hisparse_gather_plan(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor global_indices, Tensor hot_indices, Tensor miss_mask) -> ()");
+  cache_ops.impl("hisparse_gather_plan", torch::kXPU, &hisparse_gather_plan);
+  cache_ops.def(
+      "hisparse_gather_compact(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor miss_global_indices, Tensor miss_hot_indices, "
+      "Tensor miss_counts) -> ()");
+  cache_ops.impl(
+      "hisparse_gather_compact", torch::kXPU, &hisparse_gather_compact);
   cache_ops.def(
       "indexer_k_quant_and_cache(Tensor k, Tensor! kv_cache,"
       "Tensor slot_mapping, int quant_block_size, str scale_fmt) -> ()");
