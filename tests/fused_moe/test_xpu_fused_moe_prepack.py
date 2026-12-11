@@ -260,3 +260,251 @@ def test_prepack_ref_path_is_noop(monkeypatch):
     assert torch.equal(w13, w13_orig)
     assert torch.equal(w2, w2_orig)
     assert moe.inter_size == inter_size
+
+
+def test_infer_recipe_from_tensor_dtypes():
+    w_bf16 = torch.zeros((2, 32, 64), dtype=torch.bfloat16)
+    w_fp16 = torch.zeros((2, 32, 64), dtype=torch.float16)
+    w_fp8 = torch.zeros((2, 32, 64), dtype=torch.float8_e4m3fn)
+    w_fp4 = torch.zeros((2, 32, 32), dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2)
+    w_u8 = torch.zeros((2, 32, 32), dtype=torch.uint8)
+    w_i8 = torch.zeros((2, 32, 32), dtype=torch.int8)
+
+    s_1d = torch.ones((2, ), dtype=torch.float32)
+    s_3d_f32 = torch.ones((2, 1, 1), dtype=torch.float32)
+    s_e8m0 = torch.ones((2, 32, 2), dtype=torch.uint8).view(
+        torch.float8_e8m0fnu)
+    s_u8 = torch.ones((2, 32, 2), dtype=torch.uint8)
+    s_bf16 = torch.ones((2, 32, 2), dtype=torch.bfloat16)
+
+    assert fmi._infer_recipe(w_bf16, None) == "bf16"
+    assert fmi._infer_recipe(w_fp16, None) == "bf16"
+    assert fmi._infer_recipe(w_fp8, s_1d) == "fp8"
+    assert fmi._infer_recipe(w_fp8, s_3d_f32) == "fp8block"
+    assert fmi._infer_recipe(w_fp8, s_e8m0) == "mxfp8"
+    assert fmi._infer_recipe(w_fp8, s_u8) == "mxfp8"
+    assert fmi._infer_recipe(w_fp4, s_e8m0) == "mxfp4"
+    assert fmi._infer_recipe(w_fp4, s_e8m0,
+                             act_dtype=torch.float4_e2m1fn_x2) == "mxfp4"
+    assert fmi._infer_recipe(w_fp4, s_e8m0,
+                             act_dtype=torch.bfloat16) == "mxfp4"
+    assert fmi._infer_recipe(w_fp4, s_e8m0,
+                             act_dtype=torch.float16) == "mxfp4"
+    assert fmi._infer_recipe(w_fp4, s_e8m0,
+                             act_dtype=torch.float8_e4m3fn) == "mxfp4_fp8"
+    assert fmi._infer_recipe(w_u8, s_bf16) == "int4"
+    assert fmi._infer_recipe(w_i8, s_bf16) == "int4"
+
+    with pytest.raises(ValueError, match="Unsupported act_dtype"):
+        fmi._infer_recipe(w_fp4, s_e8m0, act_dtype=torch.int32)
+
+
+def test_init_accepts_act_dtype_for_mxfp4(monkeypatch):
+    monkeypatch.setattr(fmi, "_uses_xe2_grouped_gemm", lambda _: False)
+
+    num_experts, inter_size, hidden_size = 2, 32, 64
+    w13 = torch.zeros((num_experts, 2 * inter_size, hidden_size // 2),
+                      dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    w2 = torch.zeros((num_experts, hidden_size, inter_size // 2),
+                     dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    w13_scales = torch.ones((num_experts, 2 * inter_size, hidden_size // 32),
+                            dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    w2_scales = torch.ones((num_experts, hidden_size, inter_size // 32),
+                           dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    moe_default = XpuFusedMoe(
+        w13=w13,
+        w13_scales=w13_scales,
+        w13_bias=None,
+        w2=w2,
+        w2_scales=w2_scales,
+        w2_bias=None,
+        n_experts_per_token=1,
+        activation="silu",
+        num_experts=num_experts,
+    )
+    assert moe_default.recipe == "mxfp4"
+
+    moe_w4a8 = XpuFusedMoe(
+        w13=w13,
+        w13_scales=w13_scales,
+        w13_bias=None,
+        w2=w2,
+        w2_scales=w2_scales,
+        w2_bias=None,
+        n_experts_per_token=1,
+        activation="silu",
+        num_experts=num_experts,
+        act_dtype=torch.float8_e4m3fn,
+    )
+    assert moe_w4a8.recipe == "mxfp4_fp8"
+
+
+def test_resolve_runtime_recipe_honors_hidden_states(monkeypatch):
+    monkeypatch.setattr(fmi, "_uses_xe2_grouped_gemm", lambda _: False)
+
+    num_experts, inter_size, hidden_size = 2, 32, 64
+    w13 = torch.zeros((num_experts, 2 * inter_size, hidden_size // 2),
+                      dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    w2 = torch.zeros((num_experts, hidden_size, inter_size // 2),
+                     dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    w13_scales = torch.ones((num_experts, 2 * inter_size, hidden_size // 32),
+                            dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    w2_scales = torch.ones((num_experts, hidden_size, inter_size // 32),
+                           dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    moe = XpuFusedMoe(
+        w13=w13,
+        w13_scales=w13_scales,
+        w13_bias=None,
+        w2=w2,
+        w2_scales=w2_scales,
+        w2_bias=None,
+        n_experts_per_token=1,
+        activation="silu",
+        num_experts=num_experts,
+    )
+
+    x_fp8 = torch.zeros((4, hidden_size), dtype=torch.float8_e4m3fn)
+    x_fp4 = torch.zeros((4, hidden_size // 2),
+                        dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    x_bf16 = torch.zeros((4, hidden_size), dtype=torch.bfloat16)
+    a1q_scale = torch.ones((4, hidden_size // 32),
+                           dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    assert moe._resolve_runtime_recipe(x_fp8, a1q_scale) == "mxfp4_fp8"
+    assert moe._resolve_runtime_recipe(x_fp4, a1q_scale) == "mxfp4"
+    assert moe._resolve_runtime_recipe(x_bf16, None) == "mxfp4"
+
+    with pytest.raises(ValueError,
+                       match="Unsupported quantized activation dtype"):
+        moe._resolve_runtime_recipe(x_bf16, a1q_scale)
+
+
+def test_apply_ref_uses_runtime_hidden_states_dtype(monkeypatch):
+    monkeypatch.setenv(REF_FUSED_MOE_ENV, "1")
+    monkeypatch.setattr(fmi, "_uses_xe2_grouped_gemm", lambda _: False)
+
+    seen_recipes = []
+
+    def fake_ref_fused_moe(**kwargs):
+        seen_recipes.append(kwargs["recipe"])
+        return torch.zeros((4, 64), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(fmi, "ref_fused_moe", fake_ref_fused_moe)
+
+    num_experts, inter_size, hidden_size = 2, 32, 64
+    w13 = torch.zeros((num_experts, 2 * inter_size, hidden_size // 2),
+                      dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    w2 = torch.zeros((num_experts, hidden_size, inter_size // 2),
+                     dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    w13_scales = torch.ones((num_experts, 2 * inter_size, hidden_size // 32),
+                            dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    w2_scales = torch.ones((num_experts, hidden_size, inter_size // 32),
+                           dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    moe = XpuFusedMoe(
+        w13=w13,
+        w13_scales=w13_scales,
+        w13_bias=None,
+        w2=w2,
+        w2_scales=w2_scales,
+        w2_bias=None,
+        n_experts_per_token=2,
+        activation="silu",
+        num_experts=num_experts,
+    )
+    out = torch.zeros((4, hidden_size), dtype=torch.bfloat16)
+    topk_weights = torch.ones((4, 2), dtype=torch.float32)
+    topk_ids = torch.zeros((4, 2), dtype=torch.int32)
+    a1q_scale = torch.ones((4, hidden_size // 32),
+                           dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    x_fp8 = torch.zeros((4, hidden_size), dtype=torch.float8_e4m3fn)
+    moe.apply(out, x_fp8, topk_weights, topk_ids, a1q_scale=a1q_scale)
+
+    x_fp4 = torch.zeros((4, hidden_size // 2),
+                        dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    moe.apply(out, x_fp4, topk_weights, topk_ids, a1q_scale=a1q_scale)
+
+    assert seen_recipes == ["mxfp4_fp8", "mxfp4"]
+
+
+def test_apply_kernel_uses_runtime_hidden_states_dtype(monkeypatch):
+    monkeypatch.setattr(fmi, "_uses_xe2_grouped_gemm", lambda _: False)
+
+    seen_gemm_k = []
+    seen_act_recipes = []
+
+    monkeypatch.setattr(torch.ops._moe_C,
+                        "remap_hidden_states",
+                        lambda **kwargs: None,
+                        raising=False)
+    monkeypatch.setattr(torch.ops._moe_C,
+                        "moe_gather",
+                        lambda *args, **kwargs: None,
+                        raising=False)
+
+    def fake_grouped_gemm(**kwargs):
+        seen_gemm_k.append(kwargs["K"])
+
+    monkeypatch.setattr(torch.ops._xpu_C,
+                        "cutlass_grouped_gemm_interface",
+                        fake_grouped_gemm,
+                        raising=False)
+
+    def fake_fused_act_quant(activation, gemm1_output, recipe, *args,
+                             **kwargs):
+        seen_act_recipes.append(recipe)
+        out_rows = gemm1_output.shape[0]
+        inter = gemm1_output.shape[1] // 2
+        if recipe == "mxfp4":
+            act = torch.zeros((out_rows, inter // 2),
+                              dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        else:
+            act = torch.zeros((out_rows, inter), dtype=torch.float8_e4m3fn)
+        scale = torch.ones((out_rows, inter // 32),
+                           dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        return act, scale
+
+    monkeypatch.setattr(fmi, "fused_act_quant_xpu", fake_fused_act_quant)
+
+    num_experts, inter_size, hidden_size = 2, 32, 64
+    w13 = torch.zeros((num_experts, 2 * inter_size, hidden_size // 2),
+                      dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    w2 = torch.zeros((num_experts, hidden_size, inter_size // 2),
+                     dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    w13_scales = torch.ones((num_experts, 2 * inter_size, hidden_size // 32),
+                            dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    w2_scales = torch.ones((num_experts, hidden_size, inter_size // 32),
+                           dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    moe = XpuFusedMoe(
+        w13=w13,
+        w13_scales=w13_scales,
+        w13_bias=None,
+        w2=w2,
+        w2_scales=w2_scales,
+        w2_bias=None,
+        n_experts_per_token=2,
+        activation="silu",
+        num_experts=num_experts,
+    )
+    out = torch.zeros((4, hidden_size), dtype=torch.bfloat16)
+    topk_weights = torch.ones((4, 2), dtype=torch.float32)
+    topk_ids = torch.zeros((4, 2), dtype=torch.int32)
+    a1q_scale = torch.ones((4, hidden_size // 32),
+                           dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    # W4A8 runtime activation on default-initialized MXFP4 weights
+    x_fp8 = torch.zeros((4, hidden_size), dtype=torch.float8_e4m3fn)
+    moe.apply(out, x_fp8, topk_weights, topk_ids, a1q_scale=a1q_scale)
+
+    # W4A4 runtime activation
+    x_fp4 = torch.zeros((4, hidden_size // 2),
+                        dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    moe.apply(out, x_fp4, topk_weights, topk_ids, a1q_scale=a1q_scale)
+
+    assert seen_act_recipes == ["mxfp4_fp8", "mxfp4"]
+    assert seen_gemm_k == [hidden_size, inter_size, hidden_size, inter_size]
