@@ -262,6 +262,7 @@ class per_token_group_quant_mxfp4_vec_kernel {
     int stride;
     int row_idx;
     int t0;
+    bool row_valid = true;
     if constexpr (FLAT_GROUPS) {
       stride = 1;
       row_idx = first_row;
@@ -276,7 +277,10 @@ class per_token_group_quant_mxfp4_vec_kernel {
       stride = local_range / rows_per_wg;
       row_idx = first_row + tid / stride;
       t0 = tid % stride;
-      if (row_idx >= rows) return;
+      // Lanes past the last row share sub-groups with valid rows, so they
+      // stay for the absmax shuffles and only skip their loads and stores.
+      row_valid = row_idx < rows;
+      if (!row_valid) row_idx = first_row;
     }
 
     // With FUSE_SILU_MUL the row holds gate and up back to back, so it is
@@ -293,7 +297,7 @@ class per_token_group_quant_mxfp4_vec_kernel {
 
     for (int base = 0; base < threads_per_row; base += stride) {
       const int t = base + t0;
-      const bool active = t < threads_per_row;
+      const bool active = row_valid && t < threads_per_row;
       const int c0 = t * CPT;
 
       float val[CPT][VEC];

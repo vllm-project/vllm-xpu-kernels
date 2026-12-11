@@ -323,3 +323,42 @@ def test_masked_moe_activation(activation: str, d: int, num_tokens: int,
         rows = max(0, min(count, num_tokens))
         torch.testing.assert_close(o[:rows], r[:rows], **tol)
         assert bool((o[rows:] == 1024.0).all())
+
+
+# A one-element storage offset keeps d divisible by the vector width but
+# breaks the 16-byte alignment the vectorized path needs.
+@pytest.mark.parametrize("activation", ["silu", "silu_no_mul"])
+@pytest.mark.parametrize("misaligned", ["input", "out"])
+@torch.inference_mode()
+def test_masked_moe_activation_misaligned(activation: str,
+                                          misaligned: str) -> None:
+    seed_everything(0)
+    op, in_mult, params, _ = _MASKED_ACTS[activation]
+    num_tokens, d, count = 83, 256, 38
+    x_buf = torch.randn(num_tokens * in_mult * d + 1,
+                        dtype=torch.bfloat16,
+                        device=KERNEL_DEVICE)
+    out_buf = torch.full((num_tokens * d + 1, ),
+                         1024.0,
+                         dtype=torch.bfloat16,
+                         device=KERNEL_DEVICE)
+    x_off = 1 if misaligned == "input" else 0
+    out_off = 1 if misaligned == "out" else 0
+    x = x_buf[x_off:x_off + num_tokens * in_mult * d].view(
+        num_tokens, in_mult * d)
+    out = out_buf[out_off:out_off + num_tokens * d].view(num_tokens, d)
+    ref = torch.empty(num_tokens, d, dtype=x.dtype, device=KERNEL_DEVICE)
+    op(ref, x.clone())
+    valid = torch.tensor([count], dtype=torch.int32, device=KERNEL_DEVICE)
+    torch.ops._C.masked_moe_activation(out, x, valid, activation, *params)
+    torch.testing.assert_close(out[:count], ref[:count], rtol=0, atol=0)
+    assert bool((out[count:] == 1024.0).all())
+
+
+@torch.inference_mode()
+def test_masked_moe_activation_rejects_out_on_other_device() -> None:
+    x = torch.randn(4, 64, dtype=torch.bfloat16, device=KERNEL_DEVICE)
+    out = torch.empty(4, 32, dtype=torch.bfloat16)
+    valid = torch.tensor([2], dtype=torch.int32, device=KERNEL_DEVICE)
+    with pytest.raises(RuntimeError, match="same XPU device"):
+        torch.ops._C.masked_moe_activation(out, x, valid, "silu")

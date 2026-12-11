@@ -209,3 +209,37 @@ def test_swiglu_limit_matches_eager_clamp(shape, dtype, swiglu_limit,
                                atol=0,
                                rtol=0)
     torch.testing.assert_close(out_q, ref_q, atol=0, rtol=0)
+
+
+# A 16-bit row of 128 elements packs two rows per sub-group, so an odd routed
+# count leaves half of the last sub-group without a row; those lanes must
+# still join the absmax shuffles while skipping their loads and stores.
+@pytest.mark.parametrize("valid", [1, 37, 63])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.half], ids=format_tc)
+@torch.inference_mode()
+def test_odd_routed_rows_in_packed_sub_group(valid, dtype):
+    torch.manual_seed(0)
+    num_tokens, inter_size = 64, 128
+    scale_k = inter_size // MXFP4_GROUP_SIZE
+    padded = mxfp_scale_padded_rows(num_tokens, 1)
+    x = torch.randn(num_tokens, 2 * inter_size, dtype=dtype, device=DEVICE)
+
+    def _run(count):
+        desc = torch.tensor([[0, count], [0, padded]],
+                            dtype=torch.int32,
+                            device=DEVICE)
+        out_q = torch.full((num_tokens, inter_size // 2),
+                           0xAB,
+                           dtype=torch.uint8,
+                           device=DEVICE)
+        out_s = torch.zeros((padded, scale_k),
+                            dtype=torch.float8_e8m0fnu,
+                            device=DEVICE)
+        torch.ops._C.silu_and_mul_per_token_group_quant_mxfp4(
+            x, out_q, out_s, MXFP4_GROUP_SIZE, 1e-10, desc, None)
+        return out_q
+
+    ref_q = _run(num_tokens)
+    out_q = _run(valid)
+    torch.testing.assert_close(out_q[:valid], ref_q[:valid], atol=0, rtol=0)
+    assert bool((out_q[valid:] == 0xAB).all())

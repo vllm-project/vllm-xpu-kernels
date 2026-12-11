@@ -1309,6 +1309,9 @@ void masked_moe_activation(
           valid_token_counts.device() == input.device(),
       "valid_token_counts must be a contiguous 1-D int32 tensor with one "
       "count per expert on the input device");
+  TORCH_CHECK(
+      input.is_xpu() && out.device() == input.device(),
+      "masked_moe_activation expects input and out on the same XPU device");
   const std::string no_mul = "_no_mul";
   const bool gated =
       activation.size() < no_mul.size() ||
@@ -1328,9 +1331,14 @@ void masked_moe_activation(
 
   at::DeviceGuard device_guard(input.device());
   auto& queue = vllm::xpu::vllmGetQueue();
-  // Full 16-byte vectors when they divide d, else scalar.
+  // Full 16-byte vectors when they divide d and both base pointers are
+  // 16-byte aligned (a storage offset can break alignment), else scalar.
   int vec_size = static_cast<int>(16 / input.element_size());
-  if (d % vec_size != 0) vec_size = 1;
+  if (d % vec_size != 0 ||
+      reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 != 0 ||
+      reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 != 0) {
+    vec_size = 1;
+  }
   const int64_t wg_size =
       std::min<int64_t>(d / vec_size, static_cast<int64_t>(1024));
   // Work-groups stride over the valid rows, so the grid only needs to fill

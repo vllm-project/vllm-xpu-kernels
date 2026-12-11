@@ -643,9 +643,18 @@ class XpuFusedMoe:
                     "swigluoai": (7.0, 1.702),
                     "swiglustep": (7.0, 1.0),
                 }.get(name, (0.0, 1.0))
+                situ_kwargs = {}
+                if name == "situ":
+                    # Same betas self.act_func binds for SITU.
+                    situ_kwargs = dict(
+                        situ_beta=self.activation_situ_beta,
+                        situ_linear_beta=(
+                            -1.0 if self.activation_situ_linear_beta is None
+                            else self.activation_situ_linear_beta))
                 torch.ops._C.masked_moe_activation(act_output, gemm1_output,
                                                    num_valid_tokens, name,
-                                                   clamp, alpha)
+                                                   clamp, alpha,
+                                                   **situ_kwargs)
 
         ########### gemm2 ##################
         gemm2_output = torch.empty((num_moe_inputs, gemm_hidden_size),
