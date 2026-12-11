@@ -84,6 +84,9 @@ option(XPUMEM_ALLOCATOR_ENABLED "Build xpumem_allocator extension" ON)
 option(VLLM_XPU_ENABLE_ONEDNN
        "Build oneDNN-backed kernels (GEMM ops in _xpu_C extension)" ON)
 
+option(MINICPM5_MONO_KERNELS_ENABLED
+       "Build MiniCPM5 FP8 resident decoder kernels (Xe2)" ON)
+
 # KERNEL CONFIGURATION — controls which paged decode kernel variants are
 # compiled. Use model-specific configs to dramatically reduce compile time. See
 # csrc/xpu/attn/kernel_configs/ for available presets.
@@ -569,6 +572,48 @@ endif()
 #
 # Define other extension targets
 #
+
+if(MINICPM5_MONO_KERNELS_ENABLED AND VLLM_XPU_ENABLE_XE2)
+  set(MINICPM5_COMPILE_FLAGS ${VLLM_GPU_COMPILE_FLAGS})
+  set(MINICPM5_LINK_FLAGS ${VLLM_GPU_LINK_FLAGS})
+  list(REMOVE_ITEM MINICPM5_COMPILE_FLAGS -DVLLM_XPU_ENABLE_XE3P
+       -DVLLM_XPU_HAS_INTEL_GPU_CRI)
+  if(AOT_DEVICES)
+    # The common extension AOT list can include PVC and Xe3/CRI.
+    string(REPLACE "," ";" MINICPM5_AOT_DEVICES "${AOT_DEVICES}")
+    list(FILTER MINICPM5_AOT_DEVICES INCLUDE REGEX "^bmg(-g(21|31)(-a0)?)?$")
+    list(REMOVE_DUPLICATES MINICPM5_AOT_DEVICES)
+    list(REMOVE_ITEM MINICPM5_LINK_FLAGS "-device ${AOT_DEVICES}")
+    if(MINICPM5_AOT_DEVICES)
+      list(JOIN MINICPM5_AOT_DEVICES "," MINICPM5_AOT_DEVICES)
+      list(APPEND MINICPM5_LINK_FLAGS "-device ${MINICPM5_AOT_DEVICES}")
+    else()
+      list(REMOVE_ITEM MINICPM5_COMPILE_FLAGS -fsycl-targets=spir64_gen)
+      list(REMOVE_ITEM MINICPM5_LINK_FLAGS -fsycl-targets=spir64_gen
+           -Xsycl-target-backend=spir64_gen)
+    endif()
+  endif()
+  define_gpu_extension_target(
+    _minicpm5_mono_C
+    DESTINATION
+    vllm_xpu_kernels
+    LANGUAGE
+    ${VLLM_GPU_LANG}
+    SOURCES
+    "csrc/minicpm5/mono.cpp"
+    "csrc/minicpm5/draft.cpp"
+    COMPILE_FLAGS
+    ${MINICPM5_COMPILE_FLAGS}
+    "-ffp-contract=fast"
+    LINK_FLAGS
+    ${MINICPM5_LINK_FLAGS}
+    "-fsycl-device-code-split=per_kernel"
+    LIBRARIES
+    ze_loader
+    INCLUDE_DIRECTORIES
+    csrc
+    WITH_SOABI)
+endif()
 
 #
 # Xe3(p)-only companion libraries.
