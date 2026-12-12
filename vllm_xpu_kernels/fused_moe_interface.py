@@ -782,6 +782,390 @@ class XpuFusedMoe:
         gemm1_output[:, :self.inter_size].clamp_(max=limit)
         gemm1_output[:, self.inter_size:].clamp_(min=-limit, max=limit)
 
+    def forward_gemm_l1(
+        self,
+        gemm1_output,
+        remapped_hidden_states,
+        rows_per_expert,
+        num_tokens,
+        gemm1_act_scale=None,
+        expert_plan=None,
+        plan_from_remap=False,
+    ):
+        hidden_size = remapped_hidden_states.shape[-1]
+        native_act_scale = gemm1_act_scale is not None and not self._uses_xe2
+        act_is_packed_mxfp4 = (
+            native_act_scale
+            and remapped_hidden_states.dtype == torch.float4_e2m1fn_x2)
+        gemm_hidden_size = (2 * hidden_size
+                            if act_is_packed_mxfp4 else hidden_size)
+        torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+            ptr_A=remapped_hidden_states,
+            ptr_A_scale=gemm1_act_scale,
+            ptr_B=self.w13,
+            ptr_B_scale=self.gemm1_wei_scales,
+            ptr_bias=self.w13_bias,
+            ptr_D=gemm1_output,
+            rows_per_expert=rows_per_expert,
+            N=2 * self.inter_size,
+            K=gemm_hidden_size,
+            num_experts=self.num_experts,
+            scheduler=self.scheduler,
+            num_tokens=num_tokens,
+            b_prepacked=self.b_prepacked,
+            expert_plan=expert_plan,
+            expert_plan_ready=plan_from_remap)
+
+    def forward_act_quant(
+        self,
+        gemm1_output,
+        rows_per_expert,
+        act_quant=False,
+        a2_scale=None,
+        expert_scale_desc=None,
+        padded_scale_rows=0,
+        expert_map=None,
+        recipe: Optional[str] = None,
+    ):
+        if recipe is None:
+            recipe = self.recipe
+        num_moe_inputs = gemm1_output.shape[0]
+        if padded_scale_rows == 0 and expert_scale_desc is not None:
+            padded_scale_rows = mxfp_scale_padded_rows(num_moe_inputs,
+                                                       self.num_experts)
+
+        clamp_limit = (self.gemm1_clamp_limit
+                       if self.gemm1_clamp_limit is not None
+                       and self.gemm1_clamp_limit > 0 else None)
+
+        # Apply swiglu_limit clamping before activation. The fused act+quant
+        # kernels of the block-scaled recipes clamp while reading gemm1_output,
+        # which saves two read-modify-write passes over it.
+        clamp_in_act = (clamp_limit is not None and act_quant
+                        and fused_act_quant_applies_swiglu_limit(
+                            self.activation, recipe))
+        if clamp_limit is not None and not clamp_in_act:
+            self._apply_swiglu_limit(gemm1_output, clamp_limit)
+
+        # act. When the recipe has a fused SiLU+quant kernel the bf16
+        # intermediate is never materialized, so the activation and the gemm2
+        # input quantization cost a single pass instead of two.
+        fused_act = None
+        if act_quant:
+            fused_act = fused_act_quant_xpu(
+                self.activation,
+                gemm1_output,
+                recipe,
+                expert_scale_desc,
+                padded_scale_rows,
+                static_scale=a2_scale,
+                swiglu_limit=clamp_limit if clamp_in_act else None)
+        if fused_act is not None:
+            act_output, gemm2_act_scale = fused_act
+        else:
+            if clamp_in_act:
+                # The fused kernel declined this shape, so clamp eagerly.
+                self._apply_swiglu_limit(gemm1_output, clamp_limit)
+            act_output = torch.empty(
+                (num_moe_inputs, self.inter_size * self.inter_size_scale),
+                dtype=gemm1_output.dtype,
+                device=gemm1_output.device)
+            self.act_func(act_output, gemm1_output)
+            if act_quant:
+                # mx recipes get the padded MN-major surface straight out of
+                # the quant kernel: the rows are already grouped per expert
+                # here, so the descriptor tells it where each scale belongs.
+                act_output, gemm2_act_scale = quant_act_xpu(
+                    act_output,
+                    recipe,
+                    expert_scale_desc,
+                    padded_scale_rows,
+                    static_scale=a2_scale)
+            else:
+                gemm2_act_scale = None
+
+        if act_quant:
+            if self._uses_xe2:
+                if recipe == "mxfp8":
+                    act_output = dequant_mxfp8(act_output, gemm2_act_scale).to(
+                        gemm1_output.dtype)
+                    gemm2_act_scale = None
+                elif recipe == "fp8block":
+                    act_output = dequant_fp8_block_act(
+                        act_output, gemm2_act_scale).to(gemm1_output.dtype)
+                    gemm2_act_scale = None
+            assert (expert_scale_desc is not None or gemm2_act_scale is None
+                    or gemm2_act_scale.dtype != torch.float8_e8m0fnu), \
+                "mx activation scales must come from the fused layout path"
+        return act_output, gemm2_act_scale
+
+    def forward_gemm_l2(
+        self,
+        output,
+        act_output,
+        rows_per_expert,
+        num_tokens,
+        gemm2_act_scale=None,
+        expert_plan=None,
+    ):
+        gemm_hidden_size = output.shape[-1]
+        torch.ops._xpu_C.cutlass_grouped_gemm_w2_interface(
+            ptr_A=act_output,
+            ptr_A_scale=gemm2_act_scale,
+            ptr_B=self.w2,
+            ptr_B_scale=self.gemm2_wei_scales,
+            ptr_bias=self.w2_bias,
+            ptr_D=output,
+            rows_per_expert=rows_per_expert,
+            N=gemm_hidden_size,
+            K=self.inter_size * self.inter_size_scale,
+            num_experts=self.num_experts,
+            scheduler=self.scheduler,
+            num_tokens=num_tokens,
+            b_prepacked=self.b_prepacked,
+            expert_plan=expert_plan)
+
+    def apply_experts(
+        self,
+        output,
+        remapped_hidden_states,
+        rows_per_expert,
+        num_tokens,
+        a1q_scale=None,
+        a2_scale=None,
+        expert_scale_desc=None,
+        expert_plan=None,
+        plan_from_remap=False,
+        expert_map=None,
+        activation_hook=None,
+        output_hook=None,
+        row_map=None,
+    ):
+        if self._use_ref:
+            raise NotImplementedError(
+                "apply_experts is not supported when ref fused MoE is enabled."
+            )
+
+        num_moe_inputs, hidden_size = remapped_hidden_states.shape
+        act_quant = a1q_scale is not None
+        if act_quant and a1q_scale.ndim == 0:
+            a1q_scale = a1q_scale.reshape(1)
+        per_tensor_scale = act_quant and a1q_scale.ndim <= 1
+        recipe = self._resolve_runtime_recipe(remapped_hidden_states,
+                                              a1q_scale)
+        # MXFP4 and W4A8 weights are prepacked into different images, so a
+        # prepacked layer only runs the recipe it was prepacked for.
+        if self.b_prepacked and recipe != self.recipe:
+            raise ValueError(
+                f"{recipe} activations on weights prepacked for "
+                f"{self.recipe}; pass the activation dtype to XpuFusedMoe "
+                "as act_dtype.")
+
+        native_act_scale = act_quant and not self._uses_xe2
+        act_is_packed_mxfp4 = (
+            native_act_scale
+            and remapped_hidden_states.dtype == torch.float4_e2m1fn_x2)
+        gemm_hidden_size = (2 * hidden_size
+                            if act_is_packed_mxfp4 else hidden_size)
+
+        if expert_map is None and self.ep_size > 1:
+            expert_map = self.expert_map
+
+        mx_act_scale = (native_act_scale and not per_tensor_scale
+                        and a1q_scale.dtype == torch.float8_e8m0fnu)
+        padded_scale_rows = mxfp_scale_padded_rows(num_moe_inputs,
+                                                   self.num_experts)
+        if mx_act_scale and expert_scale_desc is None:
+            expert_scale_desc = torch.empty((2, self.num_experts + 1),
+                                            dtype=torch.int32,
+                                            device=a1q_scale.device)
+            a1q_scale = torch.ops._moe_C.reorder_mxfp_scales(
+                a1q_scale, rows_per_expert, padded_scale_rows,
+                expert_scale_desc)
+
+        if (expert_plan is None and not plan_from_remap and recipe == "mxfp4"
+                and not self._uses_xe2):
+            expert_plan = torch.empty((4 * (self.num_experts + 1), ),
+                                      dtype=torch.int32,
+                                      device=remapped_hidden_states.device)
+
+        # The grouped-GEMM writes ptr_D as its policy ElementOutput, so the
+        # scratch buffers must match that dtype rather than the caller's
+        # output dtype. Every policy emits bf16 except the fp16 one (see
+        # csrc/xpu/grouped_gemm/xe_3/runner/moe_types.hpp).
+        gemm_output_dtype = (torch.float16 if output.dtype == torch.float16
+                             else torch.bfloat16)
+
+        # xe_2 grouped GEMM runs W8A16 / W16A16: fold the activation scales
+        # into A so the kernel sees high-precision activations.
+        gemm1_act_scale = a1q_scale
+        if (self._uses_xe2 and not per_tensor_scale
+                and gemm1_act_scale is not None):
+            if recipe == "mxfp8":
+                remapped_hidden_states = dequant_mxfp8(
+                    remapped_hidden_states,
+                    gemm1_act_scale).to(gemm_output_dtype)
+                gemm1_act_scale = None
+            elif recipe == "fp8block":
+                remapped_hidden_states = dequant_fp8_block_act(
+                    remapped_hidden_states,
+                    gemm1_act_scale).to(gemm_output_dtype)
+                gemm1_act_scale = None
+
+        clamp_limit = (self.gemm1_clamp_limit
+                       if self.gemm1_clamp_limit is not None
+                       and self.gemm1_clamp_limit > 0 else None)
+
+        # Fused gate/up: gemm1 (w13 = gate+up) + activation in one Xe3 kernel.
+        # Prefill only: gated on num_tokens >= GATE_UP_MIN_ROWS; smaller
+        # launches fall through to the non-fused gemm1 + activation.
+        # With MXFP4 output on the general kernel (quant_d_fp4_reg) it writes
+        # just the routed rows that gemm2 reads, so that serves EP launches
+        # too. The exception is a launch whose gemm2 reuses gemm1's decode
+        # plan: only gemm1 writes that plan.
+        quant_d_fp4_reg = (self._gate_up_quant_reg and act_quant
+                           and mx_act_scale and a2_scale is None)
+        if activation_hook is not None or recipe != self.recipe:
+            # The gate/up flags were set for self.recipe at construction.
+            use_gate_up = False
+        elif expert_map is None:
+            use_gate_up = (self._use_gate_up
+                           and num_tokens >= GATE_UP_MIN_ROWS
+                           and not (expert_plan is not None
+                                    and _shares_decode_plan(
+                                        num_moe_inputs, self.num_experts,
+                                        num_tokens)))
+        else:
+            use_gate_up = quant_d_fp4_reg and not _shares_decode_plan(
+                num_moe_inputs, self.num_experts, num_tokens)
+
+        if use_gate_up and (not act_quant
+                            or recipe in ("mxfp8", "mxfp4", "mxfp4_fp8",
+                                          "fp8block", "fp8")):
+            gate_up_a_scale = None
+            gate_up_b_scale = None
+            if recipe in ("mxfp8", "mxfp4", "mxfp4_fp8", "fp8block", "fp8"):
+                gate_up_a_scale = gemm1_act_scale
+                gate_up_b_scale = self.gemm1_wei_scales
+            quant_mx = (self._gate_up_quant and act_quant and mx_act_scale
+                        and a2_scale is None and self.inter_size % 32 == 0)
+            quant_d_fp4 = quant_d_fp4_reg or (
+                quant_mx and recipe == "mxfp4" and self.w13_bias is None
+                and (gemm_hidden_size // 32) % 16 == 0
+                and self.inter_size % 64 == 0 and self.inter_size % 128 != 0
+                and num_moe_inputs >= self.num_experts * 128
+                and gate_up_a_scale.data_ptr() % 64 == 0
+                and gate_up_b_scale.data_ptr() % 64 == 0)
+            quant_d_fp8 = quant_mx and recipe in ("mxfp8", "mxfp4_fp8")
+            quant_d = quant_d_fp4 or quant_d_fp8
+            if quant_d_fp8:
+                act_output = torch.empty((num_moe_inputs, self.inter_size),
+                                         dtype=torch.float8_e4m3fn,
+                                         device=output.device)
+                act_output_scale = torch.empty(
+                    (padded_scale_rows, self.inter_size // 32),
+                    dtype=torch.uint8,
+                    device=output.device).view(torch.float8_e8m0fnu)
+            elif quant_d:
+                act_output = torch.empty(
+                    (num_moe_inputs, self.inter_size // 2),
+                    dtype=torch.uint8,
+                    device=output.device).view(torch.float4_e2m1fn_x2)
+                act_output_scale = torch.empty(
+                    (padded_scale_rows, self.inter_size // 32),
+                    dtype=torch.uint8,
+                    device=output.device).view(torch.float8_e8m0fnu)
+            else:
+                act_output = torch.empty((num_moe_inputs, self.inter_size),
+                                         dtype=gemm_output_dtype,
+                                         device=output.device)
+                act_output_scale = None
+            torch.ops._xpu_C.cutlass_grouped_gemm_gate_up_interface(
+                ptr_A=remapped_hidden_states,
+                ptr_A_scale=gate_up_a_scale,
+                ptr_B=self.w13,
+                ptr_B_scale=gate_up_b_scale,
+                ptr_bias=self.w13_bias,
+                ptr_D=act_output,
+                rows_per_expert=rows_per_expert,
+                inter=self.inter_size,
+                K=gemm_hidden_size,
+                num_experts=self.num_experts,
+                activation=self._gate_up_activation_id,
+                clamp_limit=(clamp_limit if clamp_limit is not None else 0.0),
+                scheduler=self.scheduler,
+                num_tokens=num_tokens,
+                b_prepacked=self.b_prepacked,
+                ptr_D_scale=act_output_scale,
+                # With an expert map only part of the rows is routed to this
+                # rank's experts: its share under uniform routing.
+                routed_rows=(0 if expert_map is None else max(
+                    1,
+                    num_moe_inputs * self.num_experts
+                    // self.total_experts_num)))
+            if quant_d:
+                gemm2_act_scale = act_output_scale
+            elif act_quant:
+                act_output, gemm2_act_scale = quant_act_xpu(
+                    act_output,
+                    recipe,
+                    expert_scale_desc,
+                    padded_scale_rows,
+                    static_scale=a2_scale)
+            else:
+                gemm2_act_scale = None
+            if act_quant:
+                assert (expert_scale_desc is not None
+                        or gemm2_act_scale is None
+                        or gemm2_act_scale.dtype != torch.float8_e8m0fnu), \
+                    "mx activation scales must come from the fused layout path"
+        else:
+            gemm1_output = torch.empty((num_moe_inputs, 2 * self.inter_size),
+                                       dtype=gemm_output_dtype,
+                                       device=output.device)
+            self.forward_gemm_l1(
+                gemm1_output=gemm1_output,
+                remapped_hidden_states=remapped_hidden_states,
+                rows_per_expert=rows_per_expert,
+                num_tokens=num_tokens,
+                gemm1_act_scale=gemm1_act_scale,
+                expert_plan=expert_plan,
+                plan_from_remap=plan_from_remap,
+            )
+
+            if activation_hook is not None:
+                activation_hook(gemm1_output, row_map)
+
+            act_output, gemm2_act_scale = self.forward_act_quant(
+                gemm1_output=gemm1_output,
+                rows_per_expert=rows_per_expert,
+                act_quant=act_quant,
+                a2_scale=a2_scale,
+                expert_scale_desc=expert_scale_desc,
+                padded_scale_rows=padded_scale_rows,
+                expert_map=expert_map,
+                recipe=recipe,
+            )
+
+        gemm2_output = (output if output.dtype == gemm_output_dtype else
+                        torch.empty((num_moe_inputs, gemm_hidden_size),
+                                    dtype=gemm_output_dtype,
+                                    device=output.device))
+        self.forward_gemm_l2(
+            output=gemm2_output,
+            act_output=act_output,
+            rows_per_expert=rows_per_expert,
+            num_tokens=num_tokens,
+            gemm2_act_scale=gemm2_act_scale,
+            expert_plan=expert_plan,
+        )
+
+        if output_hook is not None:
+            output_hook(gemm2_output, act_output, row_map)
+
+        if gemm2_output is not output:
+            output.copy_(gemm2_output)
+
     def _apply_kernel(
         self,
         output,
@@ -884,264 +1268,27 @@ class XpuFusedMoe:
             local_experts_num=self.local_experts_num,
             expert_scale_desc=expert_scale_desc)
 
-        # xe_2 grouped GEMM runs W8A16 / W16A16: fold the activation scales
-        # into A so the kernel sees high-precision activations.
-        if self._uses_xe2 and remapped_scales is not None:
-            if recipe == "mxfp8":
-                remapped_hidden_states = dequant_mxfp8(
-                    remapped_hidden_states, remapped_scales).to(output.dtype)
-                remapped_scales = None
-            elif recipe == "fp8block":
-                remapped_hidden_states = dequant_fp8_block_act(
-                    remapped_hidden_states, remapped_scales).to(output.dtype)
-                remapped_scales = None
-
-        ########### gemm1 ##################
-        # The grouped-GEMM writes ptr_D as its policy ElementOutput, so the
-        # scratch buffers must match that dtype rather than the caller's
-        # output dtype. Every policy emits bf16 except the fp16 one (see
-        # csrc/xpu/grouped_gemm/xe_3/runner/moe_types.hpp).
         gemm_output_dtype = (torch.float16 if output.dtype == torch.float16
                              else torch.bfloat16)
-
-        clamp_limit = (self.gemm1_clamp_limit
-                       if self.gemm1_clamp_limit is not None
-                       and self.gemm1_clamp_limit > 0 else None)
-
-        # Fused gate/up: gemm1 (w13 = gate+up) + activation in one Xe3 kernel.
-        # Covers the unquantized BF16/FP16 path, MXFP8 (e4m3 + e8m0) and
-        # per-tensor FP8. The kernel always emits an activated bf16
-        # intermediate; for the quantized recipes the gemm2 input is then
-        # quantized below just like the non-fused flow.
-        #
-        # Prefill only: the fusion trades an HBM round trip of the 2*inter-wide
-        # intermediate for extra in-register compute, which wins when the
-        # launch is memory bound (prefill). At decode row counts that saved
-        # round trip is tiny and the gate+up fused tile (N not halved at decode)
-        # costs occupancy, so fusing is at best flat and measurably slower on a
-        # fraction of shapes (W4A8 ~0.7x, and ~16% of decode shapes below 1.0x
-        # overall). So the fused path is gated on num_rows >= GATE_UP_MIN_ROWS;
-        # smaller launches fall through to the non-fused gemm1 + activation.
-        #
-        # The fused kernel writes a dense inter-wide activation, so when
-        # expert_map drops rows (EP) it is left to the non-fused path below.
-        # With MXFP4 output on the general kernel (quant_d_fp4_reg) it writes
-        # just the routed rows that gemm2 reads, so that serves EP launches
-        # too. The exception is a launch whose gemm2 reuses gemm1's decode
-        # plan: only gemm1 writes that plan.
-        #
-        # quant_d_fp4_reg is taken where it measured faster than the kernel's
-        # bf16 output plus the quantize kernel (the w13 shape of every model
-        # we tune for at 1024-8192 tokens, CRI): inter above 128.
-        quant_d_fp4_reg = (
-            self._gate_up_quant_reg and act_quant and mx_act_scale
-            and a2_scale is None)
-        if activation_hook is not None or recipe != self.recipe:
-            # The gate/up flags were set for self.recipe at construction.
-            use_gate_up = False
-        elif expert_map is None:
-            use_gate_up = (self._use_gate_up and num_rows >= GATE_UP_MIN_ROWS
-                           and not (expert_plan is not None
-                                    and _shares_decode_plan(
-                                        num_moe_inputs, self.num_experts,
-                                        num_rows)))
-        else:
-            use_gate_up = quant_d_fp4_reg and not _shares_decode_plan(
-                num_moe_inputs, self.num_experts, num_rows)
-        fused_act = None
-        if use_gate_up and (not act_quant
-                            or recipe in ("mxfp8", "mxfp4", "mxfp4_fp8",
-                                          "fp8block", "fp8")):
-            gate_up_a_scale = None
-            gate_up_b_scale = None
-            if recipe in ("mxfp8", "mxfp4", "mxfp4_fp8", "fp8block"):
-                # Block recipes: A scale is the remapped per-expert surface
-                # (padded MN-major for mx, per-row for block fp8); B scale is
-                # the per-expert weight scale.
-                gate_up_a_scale = (a1q_scale if per_tensor_scale
-                                   else remapped_scales)
-                gate_up_b_scale = self.gemm1_wei_scales
-            elif recipe == "fp8":
-                # Per-tensor FP8: a1q_scale is the single global A scalar, the
-                # weight scale is one float per expert.
-                gate_up_a_scale = a1q_scale
-                gate_up_b_scale = self.gemm1_wei_scales
-            # MXFP4: the half-width prefill kernel can also quantize its
-            # output (gemm2's activation quant) in the epilogue, writing the
-            # packed e2m1 rows and the padded MN-major e8m0 surface gemm2
-            # reads, so the bf16 intermediate and the separate quant kernel
-            # disappear. Mirrors launch_gate_up_act_clamp's half-path gate;
-            # other launches take the general kernel (quant_d_fp4_reg).
-            # MXFP8 / W4A8 (mxfp8 activations): the general fused kernel
-            # quantizes its output too (any inter % 32 == 0).
-            quant_mx = (self._gate_up_quant and act_quant and mx_act_scale
-                        and a2_scale is None and self.inter_size % 32 == 0)
-            quant_d_fp4 = quant_d_fp4_reg or (
-                quant_mx and recipe == "mxfp4"
-                and self.w13_bias is None
-                and (gemm_hidden_size // 32) % 16 == 0
-                and self.inter_size % 64 == 0
-                and self.inter_size % 128 != 0
-                and num_moe_inputs >= self.num_experts * 128
-                and gate_up_a_scale.data_ptr() % 64 == 0
-                and gate_up_b_scale.data_ptr() % 64 == 0)
-            quant_d_fp8 = quant_mx and recipe in ("mxfp8", "mxfp4_fp8")
-            quant_d = quant_d_fp4 or quant_d_fp8
-            if quant_d_fp8:
-                act_output = torch.empty(
-                    (num_moe_inputs, self.inter_size),
-                    dtype=torch.float8_e4m3fn,
-                    device=output.device)
-                act_output_scale = torch.empty(
-                    (padded_scale_rows, self.inter_size // 32),
-                    dtype=torch.uint8,
-                    device=output.device).view(torch.float8_e8m0fnu)
-            elif quant_d:
-                act_output = torch.empty(
-                    (num_moe_inputs, self.inter_size // 2),
-                    dtype=torch.uint8,
-                    device=output.device).view(torch.float4_e2m1fn_x2)
-                act_output_scale = torch.empty(
-                    (padded_scale_rows, self.inter_size // 32),
-                    dtype=torch.uint8,
-                    device=output.device).view(torch.float8_e8m0fnu)
-            else:
-                act_output = torch.empty((num_moe_inputs, self.inter_size),
-                                         dtype=gemm_output_dtype,
-                                         device=output.device)
-                act_output_scale = None
-            torch.ops._xpu_C.cutlass_grouped_gemm_gate_up_interface(
-                ptr_A=remapped_hidden_states,
-                ptr_A_scale=gate_up_a_scale,
-                ptr_B=self.w13,
-                ptr_B_scale=gate_up_b_scale,
-                ptr_bias=self.w13_bias,
-                ptr_D=act_output,
-                rows_per_expert=rows_per_expert,
-                inter=self.inter_size,
-                K=gemm_hidden_size,
-                num_experts=self.num_experts,
-                activation=self._gate_up_activation_id,
-                clamp_limit=(clamp_limit if clamp_limit is not None else 0.0),
-                scheduler=self.scheduler,
-                num_tokens=num_rows,
-                b_prepacked=self.b_prepacked,
-                ptr_D_scale=act_output_scale,
-                # With an expert map only part of the rows is routed to this
-                # rank's experts: its share under uniform routing.
-                routed_rows=(0 if expert_map is None else
-                             max(1, num_moe_inputs * self.num_experts
-                                 // self.total_experts_num)))
-            if quant_d:
-                fused_act = (act_output, act_output_scale)
-            gemm2_act_scale = None
-        else:
-            gemm1_output = torch.empty((num_moe_inputs, 2 * self.inter_size),
-                                    dtype=gemm_output_dtype,
-                                    device=output.device)
-
-            # remapped_scales is already in the layout the GEMM expects (mx
-            # recipes get the padded MN-major surface straight out of remap).
-            gemm1_act_scale = a1q_scale if per_tensor_scale else remapped_scales
-            torch.ops._xpu_C.cutlass_grouped_gemm_interface(
-                ptr_A=remapped_hidden_states,
-                ptr_A_scale=gemm1_act_scale,
-                ptr_B=self.w13,
-                ptr_B_scale=self.gemm1_wei_scales,
-                ptr_bias=self.w13_bias,
-                ptr_D=gemm1_output,
-                rows_per_expert=rows_per_expert,
-                N=2 * self.inter_size,
-                K=gemm_hidden_size,
-                num_experts=self.num_experts,
-                scheduler=self.scheduler,
-                num_tokens=num_rows,
-                b_prepacked=self.b_prepacked,
-                expert_plan=expert_plan)
-
-            if activation_hook is not None:
-                activation_hook(gemm1_output, unpermuted_row_to_permuted_row)
-
-            # Apply swiglu_limit clamping before activation. The fused
-            # act+quant kernels of the block-scaled recipes clamp while reading
-            # gemm1_output, which saves two read-modify-write passes over it.
-            clamp_in_act = (clamp_limit is not None and act_quant
-                            and fused_act_quant_applies_swiglu_limit(
-                                self.activation, recipe))
-            if clamp_limit is not None and not clamp_in_act:
-                self._apply_swiglu_limit(gemm1_output, clamp_limit)
-
-            # act. When the recipe has a fused SiLU+quant kernel the bf16
-            # intermediate is never materialized, so the activation and the
-            # gemm2 input quantization cost a single pass instead of two.
-            fused_act = None
-            if act_quant:
-                fused_act = fused_act_quant_xpu(
-                    self.activation,
-                    gemm1_output,
-                    recipe,
-                    expert_scale_desc,
-                    padded_scale_rows,
-                    static_scale=a2_scale,
-                    swiglu_limit=clamp_limit if clamp_in_act else None)
-            if fused_act is None:
-                if clamp_in_act:
-                    # The fused kernel declined this shape, so clamp eagerly.
-                    self._apply_swiglu_limit(gemm1_output, clamp_limit)
-                act_output = torch.empty(
-                    (num_moe_inputs, self.inter_size * self.inter_size_scale),
-                    dtype=gemm1_output.dtype,
-                    device=gemm1_output.device)
-                self.act_func(act_output, gemm1_output)
-            gemm2_act_scale = None
-
-        ########### gemm2 ##################
         gemm2_output = torch.empty((num_moe_inputs, gemm_hidden_size),
-                                dtype=gemm_output_dtype,
-                                device=output.device)
-        if act_quant:
-            # mx recipes get the padded MN-major surface straight out of the
-            # quant kernel: the rows are already grouped per expert here, so
-            # the descriptor tells it where each scale belongs.
-            if fused_act is not None:
-                act_output, gemm2_act_scale = fused_act
-            else:
-                act_output, gemm2_act_scale = quant_act_xpu(
-                    act_output, recipe, expert_scale_desc,
-                    padded_scale_rows, static_scale=a2_scale)
-            if self._uses_xe2:
-                if recipe == "mxfp8":
-                    act_output = dequant_mxfp8(
-                        act_output, gemm2_act_scale).to(output.dtype)
-                    gemm2_act_scale = None
-                elif recipe == "fp8block":
-                    act_output = dequant_fp8_block_act(
-                        act_output, gemm2_act_scale).to(output.dtype)
-                    gemm2_act_scale = None
-            assert (expert_scale_desc is not None or gemm2_act_scale is None
-                    or gemm2_act_scale.dtype != torch.float8_e8m0fnu), \
-                "mx activation scales must come from the fused layout path"
-        else:
-            gemm2_act_scale = None
-        torch.ops._xpu_C.cutlass_grouped_gemm_w2_interface(
-            ptr_A=act_output,
-            ptr_A_scale=gemm2_act_scale,
-            ptr_B=self.w2,
-            ptr_B_scale=self.gemm2_wei_scales,
-            ptr_bias=self.w2_bias,
-            ptr_D=gemm2_output,
+                                   dtype=gemm_output_dtype,
+                                   device=output.device)
+        apply_kwargs = dict(
+            output=gemm2_output,
+            remapped_hidden_states=remapped_hidden_states,
             rows_per_expert=rows_per_expert,
-            N=gemm_hidden_size,
-            K=self.inter_size * self.inter_size_scale,
-            num_experts=self.num_experts,
-            scheduler=self.scheduler,
             num_tokens=num_rows,
-            b_prepacked=self.b_prepacked,
-            expert_plan=expert_plan)
-
-        if output_hook is not None:
-            output_hook(gemm2_output, act_output,
-                        unpermuted_row_to_permuted_row)
+            a1q_scale=a1q_scale if per_tensor_scale else remapped_scales,
+            a2_scale=a2_scale,
+            expert_scale_desc=expert_scale_desc,
+            expert_plan=expert_plan,
+            expert_map=expert_map,
+        )
+        if activation_hook is not None or output_hook is not None:
+            apply_kwargs["activation_hook"] = activation_hook
+            apply_kwargs["output_hook"] = output_hook
+            apply_kwargs["row_map"] = unpermuted_row_to_permuted_row
+        self.apply_experts(**apply_kwargs)
 
         if gemm2_output.dtype != output.dtype:
             gather_output = torch.empty_like(output,
