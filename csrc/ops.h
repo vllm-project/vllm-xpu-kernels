@@ -339,7 +339,8 @@ void swap_blocks(
 void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
     const torch::Tensor& dst_ptrs,
-    const torch::Tensor& sizes);
+    const torch::Tensor& sizes,
+    bool snapshot_src);
 
 void hisparse_resolve_residency(
     const torch::Tensor& host_cache,
