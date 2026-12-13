@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -582,3 +586,64 @@ def test_fp8_gemm_w8a16_block(fp8_dtype, dtype, is_nt, batch, block_shape,
     # bf16 has lower mantissa precision (7-bit vs 10-bit for f16), which causes
     # larger accumulated error in the bf16+fp8 block matmul kernel.
     torch.testing.assert_close(output_fp8, output_ref, atol=6e-2, rtol=6e-2)
+
+
+def test_fp8_gemm_w8a16_deterministic():
+    """Verify oneDNN matmul honors torch.use_deterministic_algorithms()."""
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.manual_seed(1234)
+        m, n, k = 256, 2560, 2560
+        block_k, block_n = 128, 128
+        x = torch.randn([m, k], dtype=torch.bfloat16, device="xpu") / 10.0
+        w = torch.randn([n, k], dtype=torch.bfloat16, device="xpu") / 10.0
+        w_fp8, scale_w = fp8_block_quant_2d(
+            w, block_n, block_k, fp8_dtype=torch.float8_e4m3fn)
+        w_fp8 = w_fp8.transpose(0, 1)
+        scale_w = scale_w.t().contiguous()
+
+        torch.use_deterministic_algorithms(True)
+        ref = fp8_gemm_w8a16(x, w_fp8, scale_w, torch.Tensor())
+        for _ in range(20):
+            out = fp8_gemm_w8a16(x, w_fp8, scale_w, torch.Tensor())
+            assert torch.equal(out, ref)
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+
+    # Verify primitive cache separates deterministic=False/True and sets
+    # attr-deterministic:1 in oneDNN when enabled.
+    code = """
+import torch
+from tests.register_ops import fp8_gemm_w8a16
+
+torch.manual_seed(0)
+x = torch.randn(64, 256, dtype=torch.bfloat16, device="xpu")
+w = torch.randn(256, 256, dtype=torch.bfloat16, device="xpu").to(
+    torch.float8_e4m3fn).t()
+s = torch.ones(2, 2, dtype=torch.float32, device="xpu")
+
+for det in (False, True):
+    torch.use_deterministic_algorithms(det)
+    print(f"DET_MARKER={det}", flush=True)
+    _ = fp8_gemm_w8a16(x, w, s, torch.Tensor())
+    torch.xpu.synchronize()
+"""
+    env = os.environ.copy()
+    env["ONEDNN_VERBOSE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    combined = proc.stdout + proc.stderr
+    exec_lines = [
+        line for line in combined.splitlines()
+        if "onednn_verbose" in line and ",primitive,exec," in line
+        and ",matmul," in line
+    ]
+    assert len(exec_lines) >= 2, f"Unexpected verbose output:\n{combined}"
+    assert "attr-deterministic:1" not in exec_lines[0], exec_lines[0]
+    assert "attr-deterministic:1" in exec_lines[-1], exec_lines[-1]
