@@ -10,6 +10,31 @@ cmake_minimum_required(VERSION 3.26)
 # If you want to only build one target, make sure to install it manually: cmake
 # --build . --target _C cmake --install . --component _C
 project(vllm_extensions LANGUAGES CXX)
+
+# Ninja job pool that caps how many memory-heavy SYCL/CuTe translation units
+# compile at once. A handful of grouped-GEMM TUs (mxfp4 / w4a8 / fp8 / mxfp8 and
+# the fused gate/up instantiations) peak well above the ~8 GB/process the build
+# normally assumes, so running several of them concurrently OOM-kills the
+# compiler even on a 187 GB host (greedy runner TUs peak at up to ~90 GB each).
+# Sources tagged with the JOB_POOL_COMPILE source property (CMake >= 4.4) set to
+# heavy_compile share this pool and so serialize against each other, while all
+# the light TUs keep compiling at full MAX_JOBS parallelism. Override the cap
+# with -DVLLM_HEAVY_COMPILE_JOBS=<n> (only meaningful for the Ninja generator).
+if(NOT DEFINED VLLM_HEAVY_COMPILE_JOBS)
+  set(VLLM_HEAVY_COMPILE_JOBS 4)
+endif()
+# Append to (do not overwrite) any existing JOB_POOLS: setup.py already defines
+# the default `compile` pool via -DCMAKE_JOB_POOLS, and clobbering it leaves
+# Ninja with an "unknown pool name 'compile'" error. The JOB_POOLS global
+# property is initialized from the CMAKE_JOB_POOLS cache variable, so merge both
+# sources before appending our pool.
+get_property(_existing_job_pools GLOBAL PROPERTY JOB_POOLS)
+if(NOT _existing_job_pools AND DEFINED CMAKE_JOB_POOLS)
+  set(_existing_job_pools "${CMAKE_JOB_POOLS}")
+endif()
+list(APPEND _existing_job_pools "heavy_compile=${VLLM_HEAVY_COMPILE_JOBS}")
+set_property(GLOBAL PROPERTY JOB_POOLS ${_existing_job_pools})
+
 # XPU by default, used by setup.py
 set(VLLM_TARGET_DEVICE
     "xpu"

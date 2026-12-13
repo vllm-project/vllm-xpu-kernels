@@ -195,7 +195,9 @@ def reset_default_device():
     import torch
     original_device = torch.get_default_device()
     yield
-    torch.set_default_device(original_device)
+    # None restores the CPU default without leaving a DeviceContext mode on.
+    torch.set_default_device(
+        None if original_device.type == "cpu" else original_device)
 
 
 @pytest.fixture()
