@@ -30,6 +30,9 @@ class silu_and_mul_per_block_quant_kernel {
       const int hidden_size_,
       const int num_groups_,
       const int group_size_,
+      const int chunks_shift_,
+      const int lanes_per_group_,
+      const int lanes_per_group_mask_,
       const int64_t scale_stride_token_,
       const int64_t scale_stride_group_,
       const bool scale_ue8m0_,
@@ -42,6 +45,9 @@ class silu_and_mul_per_block_quant_kernel {
         hidden_size(hidden_size_),
         num_groups(num_groups_),
         group_size(group_size_),
+        chunks_shift(chunks_shift_),
+        lanes_per_group(lanes_per_group_),
+        lanes_per_group_mask(lanes_per_group_mask_),
         scale_stride_token(scale_stride_token_),
         scale_stride_group(scale_stride_group_),
         scale_ue8m0(scale_ue8m0_),
@@ -49,16 +55,17 @@ class silu_and_mul_per_block_quant_kernel {
         swiglu_limit(swiglu_limit_) {}
 
   void operator()
-      [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<1> item) const {
-    const int token_idx = static_cast<int>(item.get_group(0));
-    const int tid = static_cast<int>(item.get_local_id(0));
-    const int local_range = static_cast<int>(item.get_local_range(0));
+      [[sycl::reqd_sub_group_size(32)]] (sycl::nd_item<2> item) const {
+    const int col_tile = static_cast<int>(item.get_group(0));
+    const int col_tiles = static_cast<int>(item.get_group_range(0));
+    const int token_idx = static_cast<int>(item.get_group(1));
+    const int tid = static_cast<int>(item.get_local_id(1));
+    const int local_range = static_cast<int>(item.get_local_range(1));
+    const int grid_cols = col_tiles * local_range;
     auto sg = item.get_sub_group();
     const int lane = sg.get_local_id()[0];
 
     constexpr int VEC = 16 / sizeof(scalar_t);
-    const int chunks_per_group = group_size / VEC;
-    const int lanes_per_group = chunks_per_group / CPT;
     const int num_chunks = hidden_size / VEC;
     const int threads_per_row = num_chunks / CPT;
 
@@ -71,7 +78,8 @@ class silu_and_mul_per_block_quant_kernel {
     const auto* vup = reinterpret_cast<const vec_n_t<scalar_t, VEC>*>(token_up);
     auto* vout = reinterpret_cast<vec_n_t<out_t, VEC>*>(token_output);
 
-    for (int base = 0; base < threads_per_row; base += local_range) {
+    for (int base = col_tile * local_range; base < threads_per_row;
+         base += grid_cols) {
       const int t = base + tid;
       const bool active = t < threads_per_row;
       const int c0 = t * CPT;
@@ -100,15 +108,25 @@ class silu_and_mul_per_block_quant_kernel {
 
       // Segmented max over the lanes_per_group consecutive lanes of a group.
       float gmax = lane_absmax;
-#pragma unroll
-      for (int off = 1; off < lanes_per_group; off <<= 1) {
-        gmax = sycl::max(gmax, sycl::permute_group_by_xor(sg, gmax, off));
+      if (lanes_per_group > 1) {
+        gmax = sycl::max(gmax, sycl::permute_group_by_xor(sg, gmax, 1));
+      }
+      if (lanes_per_group > 2) {
+        gmax = sycl::max(gmax, sycl::permute_group_by_xor(sg, gmax, 2));
+      }
+      if (lanes_per_group > 4) {
+        gmax = sycl::max(gmax, sycl::permute_group_by_xor(sg, gmax, 4));
+      }
+      if (lanes_per_group > 8) {
+        gmax = sycl::max(gmax, sycl::permute_group_by_xor(sg, gmax, 8));
       }
 
       float group_scale;
+      float inv_scale;
       if constexpr (std::is_same_v<out_t, int8_t>) {
         group_scale =
             std::max(gmax / 127.0f, std::numeric_limits<float>::epsilon());
+        inv_scale = 1.0f / group_scale;
       } else {
         const float fp8_max = static_cast<float>(fp8::quant_type_max_v<out_t>);
         group_scale =
@@ -119,14 +137,31 @@ class silu_and_mul_per_block_quant_kernel {
               sycl::max(group_scale, fp8::min_scaling_factor<out_t>::val());
         }
         if (scale_ue8m0) {
-          group_scale = sycl::exp2(
-              sycl::ceil(
-                  sycl::log2(sycl::fmax(sycl::fabs(group_scale), 1e-10f))));
+          const float pow2_exp = sycl::ceil(
+              sycl::log2(sycl::fmax(sycl::fabs(group_scale), 1e-10f)));
+          group_scale = sycl::exp2(pow2_exp);
+          inv_scale = sycl::exp2(-pow2_exp);
+        } else {
+          inv_scale = 1.0f / group_scale;
         }
       }
 
-      if (active && (lanes_per_group <= 1 || (lane % lanes_per_group) == 0)) {
-        const int g_idx = c0 / chunks_per_group;
+      if (active) {
+#pragma unroll
+        for (int j = 0; j < CPT; ++j) {
+          PackedBytes<VEC> packed;
+#pragma unroll
+          for (int k = 0; k < VEC; ++k) {
+            const out_t q =
+                vllm::ScaledQuant<out_t, true>::quant_fn(res[j][k], inv_scale);
+            packed.set(k, sycl::bit_cast<uint8_t>(q));
+          }
+          packed.store(vout + c0 + j);
+        }
+      }
+
+      if (active && (lane & lanes_per_group_mask) == 0) {
+        const int g_idx = c0 >> chunks_shift;
         if (moe_layout.enabled()) {
           moe_layout.store(token_idx, g_idx, group_scale);
         } else {
@@ -134,19 +169,6 @@ class silu_and_mul_per_block_quant_kernel {
               static_cast<int64_t>(token_idx) * scale_stride_token +
               static_cast<int64_t>(g_idx) * scale_stride_group;
           scales[scale_idx] = group_scale;
-        }
-      }
-
-      if (active) {
-#pragma unroll
-        for (int j = 0; j < CPT; ++j) {
-          vec_n_t<out_t, VEC> o;
-#pragma unroll
-          for (int k = 0; k < VEC; ++k) {
-            o.val[k] = vllm::ScaledQuant<out_t, false>::quant_fn(
-                res[j][k], group_scale);
-          }
-          vout[c0 + j] = o;
         }
       }
     }
@@ -160,6 +182,9 @@ class silu_and_mul_per_block_quant_kernel {
   const int hidden_size;
   const int num_groups;
   const int group_size;
+  const int chunks_shift;
+  const int lanes_per_group;
+  const int lanes_per_group_mask;
   const int64_t scale_stride_token;
   const int64_t scale_stride_group;
   const bool scale_ue8m0;
@@ -389,12 +414,12 @@ void silu_and_mul_per_block_quant(
     return;
   }
 
-  const int64_t num_wgs = num_tokens;
   // The kernel is instantiated for half types only, so a 16-byte access is
   // always 8 elements wide.
   constexpr int vec_width = 8;
   const int64_t num_chunks = hidden_size / vec_width;
   const int64_t chunks_per_group = group_size / vec_width;
+  const int chunks_shift = (group_size == 32) ? 2 : (group_size == 64 ? 3 : 4);
   const int eu_count = static_cast<int>(
       queue.get_device().get_info<sycl::info::device::max_compute_units>());
 
@@ -413,11 +438,25 @@ void silu_and_mul_per_block_quant(
             // instantiation (binary size).
             constexpr int CPT =
                 decltype(clamp_tag)::value ? 1 : decltype(cpt_tag)::value;
-            const int64_t wg_size =
-                vllm::fused_quant_block_size(num_chunks / CPT, 1, false);
+            const int64_t threads_per_row = num_chunks / CPT;
+            const int lanes_per_group =
+                static_cast<int>(chunks_per_group / CPT);
+            const int lanes_per_group_mask = lanes_per_group - 1;
+            int64_t wg_size =
+                vllm::fused_quant_block_size(threads_per_row, 1, false);
+            int64_t col_tiles = 1;
+            if (num_tokens < 32 && threads_per_row > 32) {
+              const int64_t tile_wg = (num_tokens <= 8) ? 32 : 64;
+              if (threads_per_row > tile_wg) {
+                wg_size = tile_wg;
+                col_tiles = (threads_per_row + wg_size - 1) / wg_size;
+              }
+            }
             queue.submit([&](sycl::handler& h) {
               h.parallel_for(
-                  sycl::nd_range<1>(num_wgs * wg_size, wg_size),
+                  sycl::nd_range<2>(
+                      sycl::range<2>(col_tiles, num_tokens * wg_size),
+                      sycl::range<2>(1, wg_size)),
                   vllm::silu_and_mul_per_block_quant_kernel<
                       sycl_t,
                       out_t,
@@ -430,6 +469,9 @@ void silu_and_mul_per_block_quant(
                       static_cast<int>(hidden_size),
                       static_cast<int>(num_groups),
                       static_cast<int>(group_size),
+                      chunks_shift,
+                      lanes_per_group,
+                      lanes_per_group_mask,
                       scale_stride_token,
                       scale_stride_group,
                       scale_ue8m0,
