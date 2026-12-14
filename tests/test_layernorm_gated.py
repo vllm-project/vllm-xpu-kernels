@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+import vllm_xpu_kernels._C  # noqa: F401
 from tests.ops.layernorm_op import RMSNormGated
 from tests.utils import opcheck
 
@@ -124,6 +125,58 @@ def test_rms_norm_gated_strided(activation: str, dtype: torch.dtype) -> None:
     torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "layout",
+    [
+        # Kimi's output gate: a head-split slice of a wider projection.
+        "row-strided-heads",
+        # Same, with a row pitch that breaks the vectorized loads.
+        "odd-pitch-heads",
+        # A plain 2D slice.
+        "row-strided-2d",
+        # Leading dims that do not collapse to two levels.
+        "permuted",
+    ],
+)
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_rms_norm_gated_reads_strided_rows_in_place(layout: str,
+                                                    dtype: torch.dtype):
+    """Strided ``input``/``gate`` must give exactly what their dense copies
+    give, whether the op reads them in place or has to fall back to a copy."""
+    torch.manual_seed(0)
+    device = "xpu"
+    num_tokens, num_heads, head_dim = 33, 4, 128
+    hidden = num_heads * head_dim
+    if layout == "permuted":
+        x = torch.randn(num_heads, num_tokens, 3, head_dim, dtype=dtype,
+                        device=device).permute(1, 2, 0, 3)
+        gate = torch.randn_like(x)
+    else:
+        pitch = {"odd-pitch-heads": 2 * hidden + 3}.get(layout, 2 * hidden + 64)
+        fused = torch.randn(num_tokens, pitch, dtype=dtype, device=device)
+        x = fused[:, :hidden]
+        gate = fused[:, hidden:2 * hidden]
+        if layout != "row-strided-2d":
+            x = x.view(num_tokens, num_heads, head_dim)
+            gate = gate.view(num_tokens, num_heads, head_dim)
+        assert not gate.is_contiguous()
+    weight = torch.randn(x.shape[-1], dtype=dtype, device=device)
+
+    results = []
+    for args in ((x, gate), (x.contiguous(), gate.contiguous())):
+        out = torch.empty(x.shape, dtype=dtype, device=device)
+        torch.ops._C.fused_rms_norm_gated(out, *args, weight, 1e-5, "sigmoid")
+        results.append(out)
+    # The odd pitch takes the scalar kernel, whose reduction order differs from
+    # the vectorized one the dense copy takes.
+    tolerance = 1e-2 if layout == "odd-pitch-heads" else 0.0
+    torch.testing.assert_close(results[0],
+                               results[1],
+                               atol=tolerance,
+                               rtol=tolerance)
+
+
 @torch.inference_mode()
 def test_rms_norm_gated_rejects_unknown_activation() -> None:
     torch.set_default_device("xpu")
@@ -180,3 +233,60 @@ def test_rms_norm_gated_rejects_mixed_devices(operand, other_device):
         torch.ops._C.fused_rms_norm_gated(
             tensors["out"], tensors["input"], tensors["gate"],
             tensors["weight"], 1e-5)
+
+
+@pytest.mark.parametrize("dtype,hidden_size", [
+    (torch.bfloat16, 256),
+    (torch.float16, 256),
+    (torch.float32, 128),
+])
+@pytest.mark.parametrize("activation", ACTIVATIONS)
+@torch.inference_mode()
+def test_rms_norm_gated_full_sub_group_rows(dtype, hidden_size, activation):
+    """Rows of exactly 32 vector lanes fill one sub-group of the multi-row
+    kernel, whose reduction needs that sub-group size."""
+    torch.manual_seed(0)
+    layer = RMSNormGated(hidden_size, activation=activation).to(device="xpu",
+                                                               dtype=dtype)
+    layer.weight.data.normal_(mean=1.0, std=0.1)
+    x = torch.randn(16, hidden_size, dtype=dtype, device="xpu")
+    gate = torch.randn_like(x)
+    torch.testing.assert_close(layer(x, gate),
+                               layer.forward_native(x, gate),
+                               atol=1e-2,
+                               rtol=1e-2)
+
+
+@pytest.mark.parametrize("operand", ["input", "gate"])
+@torch.inference_mode()
+def test_rms_norm_gated_in_place(operand):
+    """`out` may be exactly `input` (or `gate`): vLLM normalizes in place."""
+    torch.manual_seed(0)
+    x = torch.randn(32, 4, 128, dtype=torch.bfloat16, device="xpu")
+    gate = torch.randn_like(x)
+    weight = torch.randn(128, dtype=torch.bfloat16, device="xpu")
+    expected = torch.empty_like(x)
+    torch.ops._C.fused_rms_norm_gated(expected, x, gate, weight, 1e-5,
+                                      "sigmoid")
+    out = x if operand == "input" else gate
+    torch.ops._C.fused_rms_norm_gated(out, x, gate, weight, 1e-5, "sigmoid")
+    torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
+
+
+@torch.inference_mode()
+def test_rms_norm_gated_overlapping_out_is_copied_first():
+    """A strided operand that overlaps `out` without being `out` is read from
+    a copy, so rows cannot race with each other's writes."""
+    torch.manual_seed(0)
+    rows, hidden = 16, 128
+    buf = torch.randn(rows * hidden + hidden, dtype=torch.float16,
+                      device="xpu")
+    out = buf[hidden:].view(rows, hidden)
+    # Same storage as `out`, shifted back by one row.
+    x = torch.as_strided(buf, (rows, hidden), (hidden, 1), 0)
+    gate = torch.randn(rows, hidden, dtype=torch.float16, device="xpu")
+    expected = torch.empty(rows, hidden, dtype=torch.float16, device="xpu")
+    torch.ops._C.fused_rms_norm_gated(expected, x.clone(), gate, None, 1e-5,
+                                      "sigmoid")
+    torch.ops._C.fused_rms_norm_gated(out, x, gate, None, 1e-5, "sigmoid")
+    torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)

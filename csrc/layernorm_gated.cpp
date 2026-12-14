@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 #include <ATen/DeviceGuard.h>
 #include "utils.h"
 #include "dispatch_utils.h"
@@ -29,6 +31,25 @@ namespace vllm {
 
 enum class GateActivation { Sigmoid, Swish };
 
+// Element offset of each normalized row of a tensor whose last dimension is
+// dense. The leading dimensions collapse into at most two levels, which covers
+// contiguous tensors as well as head-split views of a row-strided projection
+// slice, e.g. `[tokens, heads, head_dim]` with strides `(pitch, head_dim, 1)`.
+struct RowLayout {
+  int64_t inner_rows;    // rows per outer step
+  int64_t outer_stride;  // elements between outer steps
+  int64_t inner_stride;  // elements between rows within one outer step
+
+  inline int64_t offset(int64_t row) const {
+    return (row / inner_rows) * outer_stride +
+           (row % inner_rows) * inner_stride;
+  }
+
+  bool multiple_of(int64_t n) const {
+    return outer_stride % n == 0 && inner_stride % n == 0;
+  }
+};
+
 template <GateActivation ACT>
 inline float apply_gate_activation(float g) {
   const float s = sycl::native::recip(1.0f + sycl::native::exp(-g));
@@ -50,6 +71,8 @@ class rms_norm_gated_kernel {
       const scalar_t* weight_,
       const float epsilon_,
       const int hidden_size_,
+      const RowLayout input_rows_,
+      const RowLayout gate_rows_,
       sycl::local_accessor<float, 1> s_variance_)
       : out(out_),
         input(input_),
@@ -57,6 +80,8 @@ class rms_norm_gated_kernel {
         weight(weight_),
         epsilon(epsilon_),
         hidden_size(hidden_size_),
+        input_rows(input_rows_),
+        gate_rows(gate_rows_),
         s_variance(s_variance_) {}
 
   void operator()(const sycl::nd_item<3>& item_ct1) const {
@@ -71,8 +96,10 @@ class rms_norm_gated_kernel {
     float* s_variance_ptr =
         s_variance.template get_multi_ptr<sycl::access::decorated::no>().get();
 
-    auto const* v_in = reinterpret_cast<const vec_t*>(input + row_offset);
-    auto const* v_g = reinterpret_cast<const vec_t*>(gate + row_offset);
+    auto const* v_in =
+        reinterpret_cast<const vec_t*>(input + input_rows.offset(row));
+    auto const* v_g =
+        reinterpret_cast<const vec_t*>(gate + gate_rows.offset(row));
     auto const* v_w = reinterpret_cast<const vec_t*>(weight);
     auto* v_out = reinterpret_cast<vec_t*>(out + row_offset);
 
@@ -118,12 +145,16 @@ class rms_norm_gated_kernel {
   }
 
  private:
-  scalar_t* __restrict__ out;           // [num_tokens, hidden_size]
-  const scalar_t* __restrict__ input;   // [num_tokens, hidden_size]
-  const scalar_t* __restrict__ gate;    // [num_tokens, hidden_size]
+  // `out` may be `input` or `gate` exactly (in-place normalization): every
+  // element is read by the work-item that later writes it, so no `restrict`.
+  scalar_t* out;                        // [num_tokens, hidden_size]
+  const scalar_t* input;                // rows addressed by `input_rows`
+  const scalar_t* gate;                 // rows addressed by `gate_rows`
   const scalar_t* __restrict__ weight;  // [hidden_size]
   const float epsilon;
   const int hidden_size;
+  const RowLayout input_rows;
+  const RowLayout gate_rows;
   sycl::local_accessor<float, 1> s_variance;
 };
 
@@ -138,6 +169,8 @@ class rms_norm_gated_scalar_kernel {
       const scalar_t* weight_,
       const float epsilon_,
       const int hidden_size_,
+      const RowLayout input_rows_,
+      const RowLayout gate_rows_,
       sycl::local_accessor<float, 1> s_variance_)
       : out(out_),
         input(input_),
@@ -145,11 +178,15 @@ class rms_norm_gated_scalar_kernel {
         weight(weight_),
         epsilon(epsilon_),
         hidden_size(hidden_size_),
+        input_rows(input_rows_),
+        gate_rows(gate_rows_),
         s_variance(s_variance_) {}
 
   void operator()(const sycl::nd_item<3>& item_ct1) const {
-    const int64_t row_offset =
-        static_cast<int64_t>(item_ct1.get_group(2)) * hidden_size;
+    const int64_t row = item_ct1.get_group(2);
+    const int64_t row_offset = row * hidden_size;
+    const scalar_t* row_input = input + input_rows.offset(row);
+    const scalar_t* row_gate = gate + gate_rows.offset(row);
     const int tid = item_ct1.get_local_id(2);
     const int num_threads = item_ct1.get_local_range(2);
 
@@ -158,7 +195,7 @@ class rms_norm_gated_scalar_kernel {
 
     float variance = 0.0f;
     for (int i = tid; i < hidden_size; i += num_threads) {
-      float x = static_cast<float>(input[row_offset + i]);
+      float x = static_cast<float>(row_input[i]);
       variance += x * x;
     }
 
@@ -173,24 +210,30 @@ class rms_norm_gated_scalar_kernel {
     const float rstd = *s_variance_ptr;
 
     for (int i = tid; i < hidden_size; i += num_threads) {
-      float y = static_cast<float>(input[row_offset + i]) * rstd;
+      float y = static_cast<float>(row_input[i]) * rstd;
       if constexpr (HasWeight) {
         y *= static_cast<float>(weight[i]);
       }
-      y *= apply_gate_activation<ACT>(static_cast<float>(gate[row_offset + i]));
+      y *= apply_gate_activation<ACT>(static_cast<float>(row_gate[i]));
       out[row_offset + i] = static_cast<scalar_t>(y);
     }
   }
 
  private:
-  scalar_t* __restrict__ out;
-  const scalar_t* __restrict__ input;
-  const scalar_t* __restrict__ gate;
+  scalar_t* out;
+  const scalar_t* input;
+  const scalar_t* gate;
   const scalar_t* __restrict__ weight;
   const float epsilon;
   const int hidden_size;
+  const RowLayout input_rows;
+  const RowLayout gate_rows;
   sycl::local_accessor<float, 1> s_variance;
 };
+
+// Sub-group size the multi-row kernel's row reduction is written for; the host
+// dispatch packs whole rows into sub-groups of exactly this size.
+static constexpr int multi_row_sub_group_size = 32;
 
 // Multi-row kernel: a single row of `head_dim` elements is far too small to
 // fill a work-group, so pack ROWS_PER_WG rows into one work-group. Organized
@@ -210,6 +253,8 @@ class rms_norm_gated_multi_row_kernel {
       const scalar_t* weight_,
       const float epsilon_,
       const int hidden_size_,
+      const RowLayout input_rows_,
+      const RowLayout gate_rows_,
       sycl::local_accessor<float, 1> s_variance_)
       : out(out_),
         input(input_),
@@ -217,9 +262,12 @@ class rms_norm_gated_multi_row_kernel {
         weight(weight_),
         epsilon(epsilon_),
         hidden_size(hidden_size_),
+        input_rows(input_rows_),
+        gate_rows(gate_rows_),
         s_variance(s_variance_) {}
 
-  void operator()(const sycl::nd_item<3>& item_ct1) const {
+  [[sycl::reqd_sub_group_size(multi_row_sub_group_size)]] void
+  operator()(const sycl::nd_item<3>& item_ct1) const {
     using vec_t = vec_n_t<scalar_t, VEC_SIZE>;
 
     const int row_in_wg = item_ct1.get_local_id(0);
@@ -234,8 +282,10 @@ class rms_norm_gated_multi_row_kernel {
     float* s_variance_ptr =
         s_variance.template get_multi_ptr<sycl::access::decorated::no>().get();
 
-    auto const* v_in = reinterpret_cast<const vec_t*>(input + row_offset);
-    auto const* v_g = reinterpret_cast<const vec_t*>(gate + row_offset);
+    auto const* v_in =
+        reinterpret_cast<const vec_t*>(input + input_rows.offset(global_row));
+    auto const* v_g =
+        reinterpret_cast<const vec_t*>(gate + gate_rows.offset(global_row));
     auto const* v_w = reinterpret_cast<const vec_t*>(weight);
     auto* v_out = reinterpret_cast<vec_t*>(out + row_offset);
 
@@ -286,12 +336,14 @@ class rms_norm_gated_multi_row_kernel {
   }
 
  private:
-  scalar_t* __restrict__ out;
-  const scalar_t* __restrict__ input;
-  const scalar_t* __restrict__ gate;
+  scalar_t* out;
+  const scalar_t* input;
+  const scalar_t* gate;
   const scalar_t* __restrict__ weight;
   const float epsilon;
   const int hidden_size;
+  const RowLayout input_rows;
+  const RowLayout gate_rows;
   sycl::local_accessor<float, 1> s_variance;
 };
 
@@ -299,7 +351,9 @@ template <typename scalar_t, bool HasWeight, GateActivation ACT>
 void call_rms_norm_gated_kernel(
     torch::Tensor& out,
     const torch::Tensor& input,
+    const RowLayout& input_rows,
     const torch::Tensor& gate,
+    const RowLayout& gate_rows,
     const scalar_t* weight_ptr,
     float epsilon) {
   using sycl_t = typename vllm::xpu::SyclTypeTrait<scalar_t>::Type;
@@ -320,11 +374,13 @@ void call_rms_norm_gated_kernel(
   };
   const bool can_vec = (hidden_size % vec_size == 0) && aligned(input_ptr) &&
                        aligned(gate_ptr) && aligned(out_ptr) &&
-                       (weight_ptr == nullptr || aligned(weight_ptr));
+                       (weight_ptr == nullptr || aligned(weight_ptr)) &&
+                       input_rows.multiple_of(vec_size) &&
+                       gate_rows.multiple_of(vec_size);
 
   if (can_vec) {
     const int items_per_row = hidden_size / vec_size;
-    constexpr int subgroup_size = 32;
+    constexpr int subgroup_size = multi_row_sub_group_size;
     constexpr int ROWS_PER_WG = 16;
     if (items_per_row <= subgroup_size && num_tokens % ROWS_PER_WG == 0 &&
         subgroup_size % items_per_row == 0) {
@@ -348,6 +404,8 @@ void call_rms_norm_gated_kernel(
                 (const sycl_t*)weight_ptr,
                 epsilon,
                 hidden_size,
+                input_rows,
+                gate_rows,
                 s_variance));
       });
       return;
@@ -366,6 +424,8 @@ void call_rms_norm_gated_kernel(
               (const sycl_t*)weight_ptr,
               epsilon,
               hidden_size,
+              input_rows,
+              gate_rows,
               s_variance));
     });
     return;
@@ -384,8 +444,37 @@ void call_rms_norm_gated_kernel(
             (const sycl_t*)weight_ptr,
             epsilon,
             hidden_size,
+            input_rows,
+            gate_rows,
             s_variance));
   });
+}
+
+// Collapses the leading dimensions of `t` into a `RowLayout`, or returns
+// nullopt when they need more than two levels.
+std::optional<RowLayout> row_layout(const torch::Tensor& t) {
+  // (size, stride) of the leading dimensions, merged where they are dense.
+  std::vector<std::pair<int64_t, int64_t>> dims;
+  for (int64_t d = 0; d + 1 < t.dim(); ++d) {
+    if (t.size(d) == 1) {
+      continue;
+    }
+    if (!dims.empty() && dims.back().second == t.stride(d) * t.size(d)) {
+      dims.back() = {dims.back().first * t.size(d), t.stride(d)};
+    } else {
+      dims.emplace_back(t.size(d), t.stride(d));
+    }
+  }
+  if (dims.empty()) {
+    return RowLayout{1, 0, 0};
+  }
+  if (dims.size() == 1) {
+    return RowLayout{dims[0].first, 0, dims[0].second};
+  }
+  if (dims.size() == 2) {
+    return RowLayout{dims[1].first, dims[0].second, dims[1].second};
+  }
+  return std::nullopt;
 }
 
 }  // namespace vllm
@@ -442,11 +531,37 @@ void fused_rms_norm_gated(
         "', expected one of 'sigmoid', 'swish', 'silu'");
   }
 
-  // The kernels index rows as `row * hidden_size`, so any leading-dimension
-  // striding (e.g. a head-major view of a fused QKVG projection) is
-  // materialized here.
-  const torch::Tensor input_c = input.contiguous();
-  const torch::Tensor gate_c = gate.contiguous();
+  // `input` and `gate` are read in place as long as their last dimension is
+  // dense and their rows fit a two-level `RowLayout`, which covers the
+  // row-strided views vLLM slices out of its projections. Anything else is
+  // materialized first. An operand that shares `out`'s storage is only read in
+  // place when it is exactly `out` (each element is read before the same
+  // work-item overwrites it, so `out` may be normalized in place); any other
+  // overlap would race between rows and is copied first.
+  auto as_rows = [&out](const torch::Tensor& t) {
+    const bool exact_alias =
+        t.data_ptr() == out.data_ptr() && t.strides() == out.strides();
+    if (t.numel() > 0 && !exact_alias &&
+        t.storage().is_alias_of(out.storage())) {
+      return std::make_pair(
+          t.clone(at::MemoryFormat::Contiguous),
+          vllm::RowLayout{1, static_cast<int64_t>(t.size(-1)), 0});
+    }
+    if (t.numel() > 0 && t.stride(-1) == 1) {
+      if (auto layout = vllm::row_layout(t)) {
+        return std::make_pair(t, *layout);
+      }
+    }
+    const torch::Tensor dense = t.contiguous();
+    return std::make_pair(
+        dense, vllm::RowLayout{1, static_cast<int64_t>(t.size(-1)), 0});
+  };
+  const auto input_view = as_rows(input);
+  const auto gate_view = as_rows(gate);
+  const torch::Tensor& input_c = input_view.first;
+  const vllm::RowLayout input_rows = input_view.second;
+  const torch::Tensor& gate_c = gate_view.first;
+  const vllm::RowLayout gate_rows = gate_view.second;
 
   const bool has_weight = weight.has_value();
   if (has_weight) {
@@ -477,18 +592,42 @@ void fused_rms_norm_gated(
         if (act == Act::Sigmoid) {
           if (has_weight) {
             vllm::call_rms_norm_gated_kernel<scalar_t, true, Act::Sigmoid>(
-                out, input_c, gate_c, weight_ptr, epsilon);
+                out,
+                input_c,
+                input_rows,
+                gate_c,
+                gate_rows,
+                weight_ptr,
+                epsilon);
           } else {
             vllm::call_rms_norm_gated_kernel<scalar_t, false, Act::Sigmoid>(
-                out, input_c, gate_c, weight_ptr, epsilon);
+                out,
+                input_c,
+                input_rows,
+                gate_c,
+                gate_rows,
+                weight_ptr,
+                epsilon);
           }
         } else {
           if (has_weight) {
             vllm::call_rms_norm_gated_kernel<scalar_t, true, Act::Swish>(
-                out, input_c, gate_c, weight_ptr, epsilon);
+                out,
+                input_c,
+                input_rows,
+                gate_c,
+                gate_rows,
+                weight_ptr,
+                epsilon);
           } else {
             vllm::call_rms_norm_gated_kernel<scalar_t, false, Act::Swish>(
-                out, input_c, gate_c, weight_ptr, epsilon);
+                out,
+                input_c,
+                input_rows,
+                gate_c,
+                gate_rows,
+                weight_ptr,
+                epsilon);
           }
         }
       });
