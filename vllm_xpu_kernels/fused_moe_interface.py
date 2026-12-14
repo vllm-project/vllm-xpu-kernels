@@ -697,7 +697,8 @@ class XpuFusedMoe:
         activation_hook: Optional[Callable[[torch.Tensor, torch.Tensor],
                                            None]] = None,
         output_hook: Optional[Callable[
-            [torch.Tensor, torch.Tensor, torch.Tensor], None]] = None,
+            [torch.Tensor, Optional[torch.Tensor], torch.Tensor],
+            None]] = None,
     ):
         """Run the fused MoE, optionally updating grouped intermediates.
 
@@ -707,20 +708,21 @@ class XpuFusedMoe:
                 ``gemm1_output`` in place.
             output_hook: Called as ``hook(gemm2_output, act_output, row_map)``
                 right after GEMM2, before routing weights are applied. May
-                modify ``gemm2_output`` in place.
+                modify ``gemm2_output`` in place. ``act_output`` is the
+                16-bit GEMM2 input, or None when GEMM2 consumes quantized
+                activations (``a1q_scale`` set on a device whose grouped GEMM
+                takes block-scaled activations).
 
         ``row_map`` has shape ``[num_tokens, top_k]`` and maps each
         token/top-k pair to its row in the expert-grouped tensors; -1 denotes
-        a non-local or invalid expert. Hooks require the kernel path and
-        unquantized activations.
+        a non-local or invalid expert. ``gemm1_output`` and ``gemm2_output``
+        are in the 16-bit GEMM output dtype for every recipe, including
+        quantized activations. Hooks require the kernel path.
         """
-        if activation_hook is not None or output_hook is not None:
-            if self._use_ref:
-                raise NotImplementedError(
-                    "MoE hooks are not supported by the reference path")
-            if a1q_scale is not None:
-                raise NotImplementedError(
-                    "MoE hooks require unquantized activations")
+        if ((activation_hook is not None or output_hook is not None)
+                and self._use_ref):
+            raise NotImplementedError(
+                "MoE hooks are not supported by the reference path")
         if self._use_ref:
             self._apply_ref(output, hidden_states,
                             topk_weights, topk_ids,
@@ -1176,7 +1178,11 @@ class XpuFusedMoe:
             expert_plan=expert_plan)
 
         if output_hook is not None:
-            output_hook(gemm2_output, act_output,
+            # GEMM2 writes 16-bit rows on every recipe; its input is exposed
+            # only when GEMM2 read it in 16 bits.
+            hook_act_output = (act_output if act_output.dtype in (
+                torch.bfloat16, torch.float16, torch.float32) else None)
+            output_hook(gemm2_output, hook_act_output,
                         unpermuted_row_to_permuted_row)
 
         if gemm2_output.dtype != output.dtype:

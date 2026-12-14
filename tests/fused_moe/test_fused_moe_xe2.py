@@ -391,6 +391,86 @@ def test_fused_moe_hooks(m, n, k, e, topk, dtype):
     del fused_moe_impl
 
 
+@pytest.mark.parametrize("m,n,k", [(1, 256, 128), (16, 256, 128)])
+@pytest.mark.parametrize("topk", [1, 2])
+def test_fused_moe_hooks_quantized_acts(m, n, k, topk):
+    """With MXFP8 activations (a1q_scale set), hooks adding biases to the
+    grouped GEMM outputs must match the same layer with in-GEMM biases."""
+    from tests.ops.mx_utils import to_mxfp
+    from vllm_xpu_kernels.moe_utils import quant_act_xpu
+
+    seed_everything(7)
+    e, dtype = 4, torch.bfloat16
+    w13 = torch.empty((e, 2 * k, n), dtype=torch.float8_e4m3fn, device=DEVICE)
+    w2 = torch.empty((e, n, k), dtype=torch.float8_e4m3fn, device=DEVICE)
+    w13_scales = torch.empty((e, 2 * k, n // 32),
+                             dtype=torch.uint8,
+                             device=DEVICE)
+    w2_scales = torch.empty((e, n, k // 32), dtype=torch.uint8, device=DEVICE)
+    for i in range(e):
+        sc13, lp13 = to_mxfp(torch.randn(2 * k, n) / 16, format="mxfp8")
+        sc2, lp2 = to_mxfp(torch.randn(n, k) / 16, format="mxfp8")
+        w13[i], w13_scales[i] = lp13.to(DEVICE), sc13.view(torch.uint8)
+        w2[i], w2_scales[i] = lp2.to(DEVICE), sc2.view(torch.uint8)
+    w13_bias = torch.randn((e, 2 * k), device=DEVICE, dtype=dtype) / 16
+    w2_bias = torch.randn((e, n), device=DEVICE, dtype=dtype) / 16
+
+    a = torch.randn((m, n), device=DEVICE, dtype=dtype) / 16
+    hidden_states, a1q_scale = quant_act_xpu(a, "mxfp8")
+    scores = torch.randn((m, e), device=DEVICE, dtype=torch.float32)
+    expert_scores, expert_indices = torch.topk(scores,
+                                               k=topk,
+                                               dim=-1,
+                                               sorted=False)
+
+    def run(with_bias, **hooks):
+        moe = XpuFusedMoe(w13=w13.clone(),
+                          w13_scales=w13_scales.clone(),
+                          w13_bias=w13_bias if with_bias else None,
+                          w2=w2.clone(),
+                          w2_scales=w2_scales.clone(),
+                          w2_bias=w2_bias if with_bias else None,
+                          n_experts_per_token=topk,
+                          activation="silu",
+                          num_experts=e,
+                          act_dtype=hidden_states.dtype)
+        moe.prepack_weights()
+        assert moe.recipe == "mxfp8"
+        out = torch.empty((m, n), dtype=dtype, device=DEVICE)
+        moe.apply(output=out,
+                  hidden_states=hidden_states,
+                  topk_weights=expert_scores,
+                  topk_ids=expert_indices,
+                  a1q_scale=a1q_scale,
+                  **hooks)
+        return out
+
+    flat_experts = expert_indices.view(-1).long()
+    calls = []
+
+    def activation_hook(gemm1_output, row_map):
+        calls.append(("act", gemm1_output.dtype, tuple(gemm1_output.shape)))
+        gemm1_output[row_map.view(-1).long()] += w13_bias[flat_experts]
+
+    def output_hook(gemm2_output, act_output, row_map):
+        calls.append(("out", gemm2_output.dtype, tuple(gemm2_output.shape)))
+        # xe_2 runs W8A16: GEMM2 read the dequantized 16-bit activations.
+        assert act_output.dtype == dtype
+        assert act_output.shape == (m * topk, k)
+        gemm2_output[row_map.view(-1).long()] += w2_bias[flat_experts]
+
+    ref_out = run(with_bias=True)
+    output = run(with_bias=False,
+                 activation_hook=activation_hook,
+                 output_hook=output_hook)
+
+    assert calls == [
+        ("act", dtype, (m * topk, 2 * k)),
+        ("out", dtype, (m * topk, n)),
+    ]
+    torch.testing.assert_close(output, ref_out, rtol=5e-2, atol=5e-2)
+
+
 @pytest.mark.parametrize("m,n,k", FUSED_MOE_MNK_FACTORS)
 @pytest.mark.parametrize("e", NUM_EXPERTS)
 @pytest.mark.parametrize("topk", TOP_KS)

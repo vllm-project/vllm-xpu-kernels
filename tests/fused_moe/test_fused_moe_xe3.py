@@ -492,6 +492,102 @@ def test_fused_moe(m, n, k, e, topk, recipe, has_bias, scheduler, monkeypatch):
     torch.testing.assert_close(output, ref_out, rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize("m", [16, 1024])
+@pytest.mark.parametrize("recipe", ["bf16", "mxfp8", "mxfp4", "mxfp4_fp8"])
+@pytest.mark.parametrize("hooks", ["both", "output"])
+def test_fused_moe_hooks(m, recipe, hooks):
+    """Hooks adding biases to the grouped GEMM outputs must match the
+    reference with in-expert biases, also when the activations are quantized
+    (a1q_scale set). "output" uses only output_hook, which leaves the fused
+    gate/up path available."""
+    if recipe in ("mxfp4", "mxfp4_fp8") and torch.ops._xpu_C.is_nvl_p(0):
+        pytest.skip(reason="MXFP4 is not supported on NVL_P")
+    seed_everything(7)
+    n, k, e, topk = 256, 256, 4, 2
+    data_factor = 1.0 / math.sqrt(k)
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float32) * data_factor
+    w13 = torch.randn(
+        (e, 2 * n, k), device=DEVICE, dtype=torch.float32) * data_factor
+    w2 = torch.randn(
+        (e, k, n), device=DEVICE, dtype=torch.float32) * data_factor
+    w13_scales = w2_scales = None
+    if recipe == "bf16":
+        x, w13, w2 = x.to(torch.bfloat16), w13.to(torch.bfloat16), w2.to(
+            torch.bfloat16)
+    else:
+        w_recipe = "mxfp8" if recipe == "mxfp8" else "mxfp4"
+        w13, w13_scales = quant_mxfp_weight(w13, w_recipe)
+        w2, w2_scales = quant_mxfp_weight(w2, w_recipe)
+        # Same bf16 rounding as test_fused_moe: kernel and reference quantize
+        # the same values.
+        x = x.to(torch.bfloat16).to(torch.float32)
+    # Bias dtypes as in test_fused_moe.
+    bias_dtype = torch.bfloat16 if recipe == "bf16" else torch.float32
+    w13_bias = (torch.randn((e, 2 * n), device=DEVICE) / 16).to(bias_dtype)
+    w2_bias = (torch.randn((e, k), device=DEVICE) / 16).to(bias_dtype)
+    scores = torch.randn((m, e), device=DEVICE, dtype=torch.float32)
+    topk_weights, topk_ids = torch.topk(scores, k=topk, dim=-1, sorted=False)
+
+    ref_out = ref_fused_moe(recipe, x, w13, w13_scales, w13_bias, w2,
+                            w2_scales, w2_bias, topk_weights, topk_ids, topk,
+                            "silu", e)
+
+    hidden_states, a1q_scale = _to_kernel(x), None
+    if recipe != "bf16":
+        hidden_states, a1q_scale = quant_act_xpu(
+            hidden_states.to(torch.bfloat16), recipe)
+    k_w13_bias, k_w2_bias = _to_kernel(w13_bias), _to_kernel(w2_bias)
+    moe = XpuFusedMoe(w13=_to_kernel(w13),
+                      w13_scales=_to_kernel(w13_scales),
+                      w13_bias=k_w13_bias if hooks == "output" else None,
+                      w2=_to_kernel(w2),
+                      w2_scales=_to_kernel(w2_scales),
+                      w2_bias=None,
+                      n_experts_per_token=topk,
+                      activation="silu",
+                      num_experts=e,
+                      act_dtype=hidden_states.dtype)
+    moe.prepack_weights()
+    assert moe.recipe == recipe
+
+    flat_experts = _to_kernel(topk_ids).view(-1).long()
+    calls = []
+
+    def activation_hook(gemm1_output, row_map):
+        calls.append(("act", gemm1_output.dtype, tuple(gemm1_output.shape)))
+        gemm1_output[row_map.view(-1).long()] += k_w13_bias[flat_experts]
+
+    def output_hook(gemm2_output, act_output, row_map):
+        calls.append(("out", gemm2_output.dtype, tuple(gemm2_output.shape)))
+        if recipe == "bf16":
+            assert act_output.dtype == torch.bfloat16
+            assert act_output.shape == (m * topk, n)
+        else:
+            # GEMM2 consumed quantized activations.
+            assert act_output is None
+        gemm2_output[row_map.view(-1).long()] += k_w2_bias[flat_experts]
+
+    out_dtype = torch.bfloat16 if recipe == "bf16" else torch.float32
+    output = torch.empty((m, k), dtype=out_dtype, device=KERNEL_DEVICE)
+    moe.apply(output=output,
+              hidden_states=hidden_states,
+              topk_weights=_to_kernel(topk_weights),
+              topk_ids=_to_kernel(topk_ids),
+              a1q_scale=a1q_scale,
+              activation_hook=(activation_hook
+                               if hooks == "both" else None),
+              output_hook=output_hook)
+
+    expected_calls = [("out", torch.bfloat16, (m * topk, k))]
+    if hooks == "both":
+        expected_calls.insert(0, ("act", torch.bfloat16, (m * topk, 2 * n)))
+    assert calls == expected_calls
+    torch.testing.assert_close(output.to(DEVICE),
+                               ref_out,
+                               rtol=2e-2,
+                               atol=2e-2)
+
+
 # Recipes whose fused act+quant kernel applies the SwiGLU limit itself.
 SWIGLU_LIMIT_FUSED_RECIPES = ["mxfp8", "mxfp4", "fp8block", "mxfp4_fp8"]
 
