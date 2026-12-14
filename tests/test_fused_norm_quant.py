@@ -9,6 +9,7 @@ import torch
 
 import vllm_xpu_kernels._C  # noqa: F401 – registers torch.ops._C.*
 from tests.ops.layernorm_op import RMSNorm
+from tests.utils import KERNEL_DEVICE
 
 DTYPES = [torch.half, torch.bfloat16]
 # XPU FP8 default is e4m3fn; INT8 is always tested
@@ -30,6 +31,17 @@ MINI_PYTEST_PARAMS = {
         "num_tokens": [4],
         "HIDDEN_SIZES": [64],
         "GROUP_SIZES": [64],
+    },
+    "test_rms_norm_per_block_quant_e8m0_scales": {
+        "num_tokens, hidden_size": [(7, 256), (83, 1536)],
+        "group_size": [32, 128],
+        "add_residual": [True],
+        "dtype": [torch.bfloat16],
+    },
+    "test_rms_norm_per_block_quant_e8m0_scales_packed_edges": {
+        "num_tokens": [5],
+        "hidden_size": [96, 160],
+        "scale_offset": [0, 1],
     },
 }
 
@@ -879,3 +891,141 @@ def test_rms_norm_mx_quant_3d_input(
     for op in (mxfp8, mxfp4):
         for got, want in zip(op(x), op(x2d)):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+from tests.ops.mx_utils import e8m0_bits  # noqa: E402
+
+
+def _run_rms_norm_per_block_quant(x, weight, residual, group_size,
+                                  is_scale_transposed, scale_dtype):
+    rows, hidden = x.numel() // x.shape[-1], x.shape[-1]
+    num_groups = hidden // group_size
+    out = torch.empty(rows, hidden, dtype=torch.float8_e4m3fn,
+                      device=KERNEL_DEVICE)
+    if is_scale_transposed:
+        scales = torch.empty(num_groups, rows, dtype=scale_dtype,
+                             device=KERNEL_DEVICE).t()
+    else:
+        scales = torch.empty(rows, num_groups, dtype=scale_dtype,
+                             device=KERNEL_DEVICE)
+    residual = None if residual is None else residual.clone()
+    torch.ops._C.rms_norm_per_block_quant(out, x, weight, scales, EPS, None,
+                                          residual, group_size,
+                                          is_scale_transposed, True)
+    return out, scales, residual
+
+
+# group_size 32 covers the MX short-row (<= 256) and vectorized kernels, the
+# others the generic per-block kernel.
+@pytest.mark.parametrize("num_tokens, hidden_size", [(1, 128), (1, 4096),
+                                                     (7, 256), (7, 5120),
+                                                     (83, 1536), (2048, 4096)])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+@pytest.mark.parametrize("add_residual", ADD_RESIDUAL)
+@pytest.mark.parametrize("is_scale_transposed", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_rms_norm_per_block_quant_e8m0_scales(
+    num_tokens: int,
+    hidden_size: int,
+    group_size: int,
+    add_residual: bool,
+    is_scale_transposed: bool,
+    dtype: torch.dtype,
+) -> None:
+    """e8m0 scales hold the exponents of the float32 ue8m0 scales."""
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens, hidden_size, dtype=dtype,
+                    device=KERNEL_DEVICE)
+    x[:, ::97] *= 64
+    weight = torch.randn(hidden_size, dtype=dtype, device=KERNEL_DEVICE)
+    residual = torch.randn_like(x) if add_residual else None
+
+    ref_q, ref_s, ref_res = _run_rms_norm_per_block_quant(
+        x, weight, residual, group_size, is_scale_transposed, torch.float32)
+    q, s, res = _run_rms_norm_per_block_quant(x, weight, residual,
+                                              group_size, is_scale_transposed,
+                                              torch.float8_e8m0fnu)
+
+    assert s.dtype == torch.float8_e8m0fnu
+    torch.testing.assert_close(q.view(torch.uint8),
+                               ref_q.view(torch.uint8),
+                               rtol=0,
+                               atol=0)
+    torch.testing.assert_close(s.contiguous().view(torch.uint8),
+                               e8m0_bits(ref_s),
+                               rtol=0,
+                               atol=0)
+    torch.testing.assert_close(s.float(), ref_s, rtol=0, atol=0)
+    if add_residual:
+        torch.testing.assert_close(res, ref_res, rtol=0, atol=0)
+
+
+# Packed e8m0 stores: rows with 1-2 groups (short kernel packs across rows),
+# group counts that are not a multiple of 4, and scale pointers that are not
+# 4-byte aligned.
+@pytest.mark.parametrize("num_tokens", [1, 5, 83])
+@pytest.mark.parametrize("hidden_size", [32, 64, 96, 160, 2080])
+@pytest.mark.parametrize("scale_offset", [0, 1, 3])
+@torch.inference_mode()
+def test_rms_norm_per_block_quant_e8m0_scales_packed_edges(
+        num_tokens: int, hidden_size: int, scale_offset: int) -> None:
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16,
+                    device=KERNEL_DEVICE)
+    x[:, ::97] *= 64
+    weight = torch.randn(hidden_size, dtype=torch.bfloat16,
+                         device=KERNEL_DEVICE)
+    ref_q, ref_s, _ = _run_rms_norm_per_block_quant(x, weight, None, 32,
+                                                    False, torch.float32)
+    num_groups = hidden_size // 32
+    numel = num_tokens * num_groups
+    buf = torch.full((numel + scale_offset + 4, ), 0x55, dtype=torch.uint8,
+                     device=KERNEL_DEVICE)
+    scales = buf[scale_offset:scale_offset + numel].view(
+        torch.float8_e8m0fnu).view(num_tokens, num_groups)
+    out = torch.empty_like(ref_q)
+    torch.ops._C.rms_norm_per_block_quant(out, x, weight, scales, EPS, None,
+                                          None, 32, False, True)
+    torch.testing.assert_close(out.view(torch.uint8),
+                               ref_q.view(torch.uint8),
+                               rtol=0,
+                               atol=0)
+    torch.testing.assert_close(scales.view(torch.uint8), e8m0_bits(ref_s),
+                               rtol=0,
+                               atol=0)
+    assert (buf[:scale_offset] == 0x55).all()
+    assert (buf[scale_offset + numel:] == 0x55).all()
+
+
+@torch.inference_mode()
+def test_rms_norm_per_block_quant_e8m0_scales_invalid() -> None:
+    x = torch.randn(4, 128, dtype=torch.bfloat16, device=KERNEL_DEVICE)
+    weight = torch.ones(128, dtype=torch.bfloat16, device=KERNEL_DEVICE)
+    scales = torch.empty(4, 4, dtype=torch.float8_e8m0fnu,
+                         device=KERNEL_DEVICE)
+    for out_dtype, ue8m0 in ((torch.float8_e4m3fn, False),
+                             (torch.int8, True)):
+        out = torch.empty(4, 128, dtype=out_dtype, device=KERNEL_DEVICE)
+        with pytest.raises(RuntimeError, match="e8m0|ue8m0|scale_ue8m0"):
+            torch.ops._C.rms_norm_per_block_quant(out, x, weight, scales, EPS,
+                                                  None, None, 32, False,
+                                                  ue8m0)
+    with pytest.raises(RuntimeError, match="float32 or float8_e8m0fnu"):
+        out = torch.empty(4, 128, dtype=torch.float8_e4m3fn,
+                          device=KERNEL_DEVICE)
+        torch.ops._C.rms_norm_per_block_quant(
+            out, x, weight, scales.view(torch.uint8), EPS, None, None, 32,
+            False, True)
+    # Layout must match is_scale_transposed.
+    out = torch.empty(4, 128, dtype=torch.float8_e4m3fn, device=KERNEL_DEVICE)
+    strided = torch.empty(4, 8, dtype=torch.float8_e8m0fnu,
+                          device=KERNEL_DEVICE)[:, ::2]
+    col_major = torch.empty(4, 4, dtype=torch.float8_e8m0fnu,
+                            device=KERNEL_DEVICE).t()
+    for bad, transposed in ((strided, False), (col_major, False),
+                            (scales, True)):
+        with pytest.raises(RuntimeError, match="row-major or column-major"):
+            torch.ops._C.rms_norm_per_block_quant(out, x, weight, bad, EPS,
+                                                  None, None, 32, transposed,
+                                                  True)

@@ -2,6 +2,8 @@
 #include <cmath>
 #include <algorithm>
 #include <numeric>
+#include <optional>
+#include <string>
 #include "utils.h"
 #include "dispatch_utils.h"
 
@@ -189,20 +191,50 @@ template <
     typename scalar_t,
     scalar_t (*ACT_FN)(const scalar_t&),
     typename fp8_type,
-    int VEC_SIZE>
+    int VEC_SIZE,
+    bool kBounded = false>
 class act_and_mul_quant_vec_kernel {
  public:
   act_and_mul_quant_vec_kernel(
       fp8_type* __restrict__ out,          // [..., d]
       const scalar_t* __restrict__ input,  // [..., 2 * d]
       const float* __restrict__ scale,     // [1]
-      const int d)
-      : out_(out), input_(input), scale_(scale), d_(d) {}
+      const int d,
+      const int64_t num_tokens,
+      const int* __restrict__ num_valid_tokens_ptr)
+      : out_(out),
+        input_(input),
+        scale_(scale),
+        d_(d),
+        num_tokens_(num_tokens),
+        num_valid_tokens_ptr_(num_valid_tokens_ptr) {}
 
   void operator()(sycl::nd_item<1> item) const {
+    if constexpr (kBounded) {
+      // Device-filling grid striding over the routed rows.
+      const int64_t row_bound =
+          std::min<int64_t>(std::max(*num_valid_tokens_ptr_, 0), num_tokens_);
+      for (int64_t token_idx = item.get_group(0); token_idx < row_bound;
+           token_idx += item.get_group_range(0)) {
+        quant_row(item, token_idx);
+      }
+    } else {
+      // One work-group per row; a bounded launch without its own
+      // instantiation exits the work-groups of unrouted rows.
+      const int64_t token_idx = item.get_group(0);
+      if (num_valid_tokens_ptr_ != nullptr &&
+          token_idx >= std::min<int64_t>(
+                           std::max(*num_valid_tokens_ptr_, 0), num_tokens_)) {
+        return;
+      }
+      quant_row(item, token_idx);
+    }
+  }
+
+ private:
+  void quant_row(const sycl::nd_item<1>& item, const int64_t token_idx) const {
     using vec_t = vllm::xpu::aligned_vec<scalar_t, VEC_SIZE>;
 
-    const int64_t token_idx = item.get_group(0);
     const int64_t offset = item.get_local_linear_id();
     const int64_t step = item.get_local_range(0);
     const int64_t bound = d_ / VEC_SIZE;
@@ -232,11 +264,12 @@ class act_and_mul_quant_vec_kernel {
     }
   }
 
- private:
   fp8_type* __restrict__ out_;          // [..., d]
   const scalar_t* __restrict__ input_;  // [..., 2 * d]
   const float* __restrict__ scale_;     // [1]
   const int d_;
+  const int64_t num_tokens_;
+  const int* __restrict__ num_valid_tokens_ptr_;
 };
 
 template <
@@ -495,6 +528,244 @@ class situ_and_mul_kernel {
   const float linear_beta;
 };
 
+// Ops for masked_act_vec_kernel. Each computes one output element with the
+// math of the matching unmasked op. A = kAny picks the activation with a
+// uniform runtime switch, so activations sharing a layout share one kernel
+// (binary size); any other A compiles that activation alone.
+enum class MaskedAct {
+  kAny,
+  kSilu,
+  kGelu,
+  kGeluTanh,
+  kSiluClamp,
+  kSitu,
+  kRelu2
+};
+
+template <typename T, MaskedAct A = MaskedAct::kAny>
+struct masked_act_and_mul_op {
+  static constexpr bool kGated = true;
+  static constexpr bool kInterleaved = false;
+  MaskedAct act;
+  float p0;  // silu_with_clamp: limit; situ: beta
+  float p1;  // silu_with_clamp: alpha; situ: linear_beta
+  float p2;  // silu_with_clamp: beta
+  // Calls f with the per-element functor of the activation; the switch is
+  // hoisted out of the kernel loops.
+  template <typename F>
+  void visit(F&& f) const {
+    if constexpr (A != MaskedAct::kAny) {
+      apply<A>(f);
+    } else {
+      switch (act) {
+        case MaskedAct::kSilu:
+          return apply<MaskedAct::kSilu>(f);
+        case MaskedAct::kGelu:
+          return apply<MaskedAct::kGelu>(f);
+        case MaskedAct::kGeluTanh:
+          return apply<MaskedAct::kGeluTanh>(f);
+        case MaskedAct::kSiluClamp:
+          return apply<MaskedAct::kSiluClamp>(f);
+        default:
+          return apply<MaskedAct::kSitu>(f);
+      }
+    }
+  }
+
+ private:
+  template <MaskedAct B, typename F>
+  void apply(F& f) const {
+    if constexpr (B == MaskedAct::kSilu) {
+      f([](const T& x, const T& y) {
+        return compute<T, silu_kernel, true>(x, y);
+      });
+    } else if constexpr (B == MaskedAct::kGelu) {
+      f([](const T& x, const T& y) {
+        return compute<T, gelu_kernel, true>(x, y);
+      });
+    } else if constexpr (B == MaskedAct::kGeluTanh) {
+      f([](const T& x, const T& y) {
+        return compute<T, gelu_tanh_kernel, true>(x, y);
+      });
+    } else if constexpr (B == MaskedAct::kSiluClamp) {
+      const float limit = p0, alpha = p1, beta = p2;
+      // Same math as silu_and_mul_with_clamp_vec_kernel.
+      f([=](const T& x, const T& y) {
+        float gate = static_cast<float>(x);
+        gate = gate > limit ? limit : gate;
+        float up = static_cast<float>(y);
+        up = up > limit ? limit : (up < -limit ? -limit : up);
+        const float glu = gate / (1.0f + sycl::exp(-alpha * gate));
+        return static_cast<T>(glu * (up + beta));
+      });
+    } else {
+      // SITU: (beta / 2) * tanh(gate / beta) * (1 + tanh(gate / 2)), times
+      // up soft-capped to linear_beta * tanh(up / linear_beta) when
+      // linear_beta > 0.
+      const float beta = p0, linear_beta = p1;
+      f([=](const T& x, const T& y) {
+        const float g = static_cast<float>(x);
+        const float u = static_cast<float>(y);
+        const float gate = (0.5f * beta) * sycl::tanh(g / beta) *
+                           (1.0f + sycl::tanh(g * 0.5f));
+        const float up =
+            linear_beta > 0.0f ? linear_beta * sycl::tanh(u / linear_beta) : u;
+        return static_cast<T>(gate * up);
+      });
+    }
+  }
+};
+
+template <typename T, MaskedAct A = MaskedAct::kAny>
+struct masked_act_op {
+  static constexpr bool kGated = false;
+  static constexpr bool kInterleaved = false;
+  MaskedAct act;
+  template <typename F>
+  void visit(F&& f) const {
+    if constexpr (A != MaskedAct::kAny) {
+      apply<A>(f);
+    } else {
+      switch (act) {
+        case MaskedAct::kSilu:
+          return apply<MaskedAct::kSilu>(f);
+        case MaskedAct::kGelu:
+          return apply<MaskedAct::kGelu>(f);
+        case MaskedAct::kGeluTanh:
+          return apply<MaskedAct::kGeluTanh>(f);
+        default:
+          return apply<MaskedAct::kRelu2>(f);
+      }
+    }
+  }
+
+ private:
+  template <MaskedAct B, typename F>
+  void apply(F& f) const {
+    if constexpr (B == MaskedAct::kSilu) {
+      f([](const T& x) { return silu_kernel(x); });
+    } else if constexpr (B == MaskedAct::kGelu) {
+      f([](const T& x) { return gelu_kernel(x); });
+    } else if constexpr (B == MaskedAct::kGeluTanh) {
+      f([](const T& x) { return gelu_tanh_kernel(x); });
+    } else {
+      f([](const T& x) { return relu2_no_mul_kernel(x); });
+    }
+  }
+};
+
+template <typename T>
+struct masked_swigluoai_op {
+  static constexpr bool kGated = true;
+  static constexpr bool kInterleaved = true;  // gate = x[::2], up = x[1::2]
+  float alpha;
+  float limit;
+  T operator()(const T& gate, const T& up) const {
+    return swigluoai_and_mul(gate, up, alpha, limit);
+  }
+  template <typename F>
+  void visit(F&& f) const {
+    f(*this);
+  }
+};
+
+template <typename T>
+struct masked_swiglustep_op {
+  static constexpr bool kGated = true;
+  static constexpr bool kInterleaved = false;
+  float limit;
+  T operator()(const T& gate, const T& up) const {
+    return swiglustep_and_mul(gate, up, limit);
+  }
+  template <typename F>
+  void visit(F&& f) const {
+    f(*this);
+  }
+};
+
+// Activation over only the valid token prefix of each expert: rows
+// [0, valid_token_counts[e]) of expert e's [max_num_tokens, D] slice. A 2-D
+// [T, D] input is a single expert. Later rows are left untouched. Work-group
+// (e, j) strides over expert e's valid rows, one row at a time.
+template <typename scalar_t, typename Op, int VEC_SIZE>
+class masked_act_vec_kernel {
+ public:
+  masked_act_vec_kernel(
+      scalar_t* __restrict__ out,          // [E, T, d]
+      const scalar_t* __restrict__ input,  // [E, T, d], or [E, T, 2 * d] gated
+      const int* __restrict__ valid_token_counts,  // [E]
+      const int64_t max_num_tokens,
+      const int d,
+      const Op op)
+      : out_(out),
+        input_(input),
+        valid_token_counts_(valid_token_counts),
+        max_num_tokens_(max_num_tokens),
+        d_(d),
+        op_(op) {}
+
+  void operator()(sycl::nd_item<2> item) const {
+    using vec_t = vllm::xpu::aligned_vec<scalar_t, VEC_SIZE>;
+    constexpr int64_t in_mult = Op::kGated ? 2 : 1;
+    const int64_t expert = item.get_group(0);
+    const int64_t first_row = expert * max_num_tokens_;
+    const int64_t end_row =
+        first_row +
+        std::min<int64_t>(
+            std::max(valid_token_counts_[expert], 0), max_num_tokens_);
+    const int64_t vecs = d_ / VEC_SIZE;
+    const auto* in = reinterpret_cast<const vec_t*>(input_);
+    auto* out = reinterpret_cast<vec_t*>(out_);
+
+    op_.visit([&](const auto& fn) {
+      for (int64_t row = first_row + item.get_group(1); row < end_row;
+           row += item.get_group_range(1)) {
+        const vec_t* in_row = in + row * in_mult * vecs;
+        for (int64_t i = item.get_local_id(1); i < vecs;
+             i += item.get_local_range(1)) {
+          vec_t r;
+          if constexpr (!Op::kGated) {
+            const vec_t x = in_row[i];
+#pragma unroll
+            for (int j = 0; j < VEC_SIZE; ++j) {
+              r[j] = fn(x[j]);
+            }
+          } else if constexpr (Op::kInterleaved) {
+            // Output elements [i * VEC, (i + 1) * VEC) read the 2 * VEC
+            // interleaved gate/up inputs held by vectors 2i and 2i + 1.
+            const vec_t a = in_row[2 * i];
+            const vec_t b = in_row[2 * i + 1];
+#pragma unroll
+            for (int j = 0; j < VEC_SIZE; ++j) {
+              const int e = 2 * j;
+              const scalar_t gate = e < VEC_SIZE ? a[e] : b[e - VEC_SIZE];
+              const scalar_t up =
+                  e + 1 < VEC_SIZE ? a[e + 1] : b[e + 1 - VEC_SIZE];
+              r[j] = fn(gate, up);
+            }
+          } else {
+            const vec_t x = in_row[i];
+            const vec_t y = in_row[vecs + i];
+#pragma unroll
+            for (int j = 0; j < VEC_SIZE; ++j) {
+              r[j] = fn(x[j], y[j]);
+            }
+          }
+          out[row * vecs + i] = r;
+        }
+      }
+    });
+  }
+
+ private:
+  scalar_t* __restrict__ out_;
+  const scalar_t* __restrict__ input_;
+  const int* __restrict__ valid_token_counts_;
+  const int64_t max_num_tokens_;
+  const int d_;
+  const Op op_;
+};
+
 }  // namespace vllm
 
 // Launch activation and gating kernel.
@@ -620,20 +891,52 @@ void silu_and_mul(
 // Fused SiLU + Mul + FP8 Quantization
 // Input: [..., 2*d] in FP16/BF16, Output: [..., d] in FP8
 // Dispatches to the vectorized kernel (VEC_SIZE=1..8) based on alignment.
-#define LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, N)                               \
-  case N: {                                                                   \
-    int64_t wg_size = vllm::fused_quant_block_size(d / N, 2, false);          \
-    VLLM_DISPATCH_FP8_TYPES(                                                  \
-        out.scalar_type(), "act_and_mul_quant_vec_kernel_fp8", [&] {          \
-          auto out_ptr = out.data_ptr<fp8_t>();                               \
-          queue.submit([&](sycl::handler& cgh) {                              \
-            cgh.parallel_for(                                                 \
-                sycl::nd_range<1>(num_tokens * wg_size, wg_size),             \
-                vllm::act_and_mul_quant_vec_kernel<sycl_t, KERNEL, fp8_t, N>( \
-                    out_ptr, (sycl_t*)input_ptr, scale_ptr, d));              \
-          });                                                                 \
-        });                                                                   \
-    break;                                                                    \
+#define LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, N)                              \
+  case N: {                                                                  \
+    int64_t wg_size = vllm::fused_quant_block_size(d / N, 2, false);         \
+    VLLM_DISPATCH_FP8_TYPES(                                                 \
+        out.scalar_type(), "act_and_mul_quant_vec_kernel_fp8", [&] {         \
+          auto out_ptr = out.data_ptr<fp8_t>();                              \
+          auto submit = [&](auto bounded_tag, int64_t num_wgs) {             \
+            vllm::xpu::sycl_kernel_submit(                                   \
+                queue,                                                       \
+                sycl::nd_range<1>(num_wgs * wg_size, wg_size),               \
+                vllm::act_and_mul_quant_vec_kernel<                          \
+                    sycl_t,                                                  \
+                    KERNEL,                                                  \
+                    fp8_t,                                                   \
+                    N,                                                       \
+                    decltype(bounded_tag)::value>(                           \
+                    out_ptr,                                                 \
+                    (sycl_t*)input_ptr,                                      \
+                    scale_ptr,                                               \
+                    d,                                                       \
+                    num_tokens,                                              \
+                    num_valid_tokens_ptr));                                  \
+          };                                                                 \
+          /* Only the common bf16 -> e4m3 routed case gets the dedicated     \
+             bounded kernel (binary size); the rest exit unrouted groups. */ \
+          auto dispatch = [&](auto n_tag) {                                  \
+            if constexpr (                                                   \
+                decltype(n_tag)::value == 8 &&                               \
+                std::is_same_v<scalar_t, at::BFloat16> &&                    \
+                std::is_same_v<fp8_t, at::Float8_e4m3fn>) {                  \
+              if (num_valid_tokens_ptr != nullptr) {                         \
+                const int64_t eu_count =                                     \
+                    queue.get_device()                                       \
+                        .get_info<sycl::info::device::max_compute_units>();  \
+                submit(                                                      \
+                    std::true_type{},                                        \
+                    std::clamp<int64_t>(                                     \
+                        eu_count * 2048 / wg_size, 1, num_tokens));          \
+                return;                                                      \
+              }                                                              \
+            }                                                                \
+            submit(std::false_type{}, num_tokens);                           \
+          };                                                                 \
+          dispatch(std::integral_constant<int, N>{});                        \
+        });                                                                  \
+    break;                                                                   \
   }
 
 #define LAUNCH_ACTIVATION_GATE_QUANT_KERNEL(KERNEL)                            \
@@ -659,25 +962,56 @@ void silu_and_mul(
     LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 2);                                   \
     LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 4);                                   \
     LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 8);                                   \
-    LAUNCH_ACT_AND_MUL_QUANT_VEC(KERNEL, 16);                                  \
     default:                                                                   \
       TORCH_CHECK(false, "Unsupported vector size: ", vec_size);               \
   }
 
-void silu_and_mul_quant(
-    torch::Tensor& out,    // [..., d] FP8
-    torch::Tensor& input,  // [..., 2 * d] FP16/BF16
-    torch::Tensor& scale)  // [1] FP32
-{
+namespace {
+
+// A null num_valid_tokens_ptr processes every row.
+void silu_and_mul_quant_impl(
+    torch::Tensor& out,
+    torch::Tensor& input,
+    torch::Tensor& scale,
+    const int* num_valid_tokens_ptr) {
   TORCH_CHECK(
       out.dtype() == torch::kFloat8_e4m3fn ||
       out.dtype() == torch::kFloat8_e5m2);
   TORCH_CHECK(
       input.dtype() == torch::kFloat16 || input.dtype() == torch::kBFloat16);
   TORCH_CHECK(input.size(-1) % 2 == 0);
-  VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "silu_and_mul_quant", [&] {
+  VLLM_DISPATCH_HALF_TYPES(input.scalar_type(), "silu_and_mul_quant", [&] {
     LAUNCH_ACTIVATION_GATE_QUANT_KERNEL(vllm::silu_kernel);
   });
+}
+
+}  // namespace
+
+void silu_and_mul_quant(
+    torch::Tensor& out,    // [..., d] FP8
+    torch::Tensor& input,  // [..., 2 * d] FP16/BF16
+    torch::Tensor& scale)  // [1] FP32
+{
+  silu_and_mul_quant_impl(out, input, scale, nullptr);
+}
+
+// Under EP only the leading valid_token_counts[0] rows hold routed tokens;
+// the rest are skipped and left untouched.
+void masked_silu_and_mul_quant(
+    torch::Tensor& out,    // [T, d] FP8
+    torch::Tensor& input,  // [T, 2 * d] FP16/BF16
+    torch::Tensor& scale,  // [1] FP32
+    const torch::Tensor& valid_token_counts) {
+  TORCH_CHECK(
+      input.dim() == 2, "masked_silu_and_mul_quant expects a [T, 2 * d] input");
+  TORCH_CHECK(
+      valid_token_counts.scalar_type() == torch::kInt32 &&
+          valid_token_counts.numel() == 1 &&
+          valid_token_counts.device() == input.device(),
+      "valid_token_counts must be a one-element int32 tensor on the input "
+      "device");
+  silu_and_mul_quant_impl(
+      out, input, scale, valid_token_counts.data_ptr<int>());
 }
 
 void mul_and_silu(
@@ -917,6 +1251,182 @@ void situ_and_mul(
         TORCH_CHECK(false, "Unsupported vector size: ", vec_size);
     }
   });
+}
+
+#define VEC_LAUNCH_MASKED_ACT(T, OP, N)                           \
+  vllm::xpu::sycl_kernel_submit(                                  \
+      queue,                                                      \
+      sycl::nd_range<2>(                                          \
+          sycl::range<2>(num_experts, wgs_per_expert * wg_size),  \
+          sycl::range<2>(1, wg_size)),                            \
+      vllm::masked_act_vec_kernel<T, decltype(OP), N>(            \
+          reinterpret_cast<T*>(out.data_ptr<scalar_t>()),         \
+          reinterpret_cast<const T*>(input.data_ptr<scalar_t>()), \
+          valid_token_counts.data_ptr<int>(),                     \
+          max_num_tokens,                                         \
+          d,                                                      \
+          OP))
+
+// Only the full 16-byte vector and the scalar fallback are instantiated
+// (binary size); d is a multiple of the full vector for real models.
+#define LAUNCH_MASKED_ACT(T, OP)                         \
+  if (vec_size == 1) {                                   \
+    VEC_LAUNCH_MASKED_ACT(T, OP, 1);                     \
+  } else {                                               \
+    VEC_LAUNCH_MASKED_ACT(T, OP, 16 / sizeof(scalar_t)); \
+  }
+
+// MoE activation over only the valid token prefix: the first
+// valid_token_counts[0] rows of a [T, D] input, or the first
+// valid_token_counts[e] rows of each expert of an [E, T, D] input. Later rows
+// are left untouched.
+void masked_moe_activation(
+    torch::Tensor& out,    // [T, d] or [E, T, d]
+    torch::Tensor& input,  // [T, d] or [E, T, d], gated has 2 * d
+    const torch::Tensor& valid_token_counts,
+    const std::string& activation,
+    double clamp_limit,
+    double alpha,
+    double beta,
+    double situ_beta,
+    double situ_linear_beta) {
+  TORCH_CHECK(
+      (input.dim() == 2 || input.dim() == 3) && out.dim() == input.dim() &&
+          input.is_contiguous() && out.is_contiguous(),
+      "masked_moe_activation expects contiguous [T, D] or [E, T, D] tensors");
+  TORCH_CHECK(
+      input.scalar_type() == out.scalar_type() &&
+          input.sizes().slice(0, input.dim() - 1) ==
+              out.sizes().slice(0, out.dim() - 1),
+      "input and out must match in dtype and leading dims");
+  const bool batched_experts = input.dim() == 3;
+  const int64_t num_experts = batched_experts ? input.size(0) : 1;
+  TORCH_CHECK(
+      valid_token_counts.scalar_type() == torch::kInt32 &&
+          valid_token_counts.dim() == 1 &&
+          valid_token_counts.numel() == num_experts &&
+          valid_token_counts.is_contiguous() &&
+          valid_token_counts.device() == input.device(),
+      "valid_token_counts must be a contiguous 1-D int32 tensor with one "
+      "count per expert on the input device");
+  TORCH_CHECK(
+      input.is_xpu() && out.device() == input.device(),
+      "masked_moe_activation expects input and out on the same XPU device");
+  const std::string no_mul = "_no_mul";
+  const bool gated =
+      activation.size() < no_mul.size() ||
+      activation.compare(
+          activation.size() - no_mul.size(), no_mul.size(), no_mul) != 0;
+  const int d = out.size(-1);
+  TORCH_CHECK(
+      input.size(-1) == (gated ? 2 * d : d),
+      "input last dim must be ",
+      gated ? "2 * d" : "d",
+      " for activation ",
+      activation);
+  const int64_t max_num_tokens = input.size(-2);
+  if (num_experts == 0 || max_num_tokens == 0 || d == 0) {
+    return;
+  }
+
+  at::DeviceGuard device_guard(input.device());
+  auto& queue = vllm::xpu::vllmGetQueue();
+  // Full 16-byte vectors when they divide d and both base pointers are
+  // 16-byte aligned (a storage offset can break alignment), else scalar.
+  int vec_size = static_cast<int>(16 / input.element_size());
+  if (d % vec_size != 0 ||
+      reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 != 0 ||
+      reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 != 0) {
+    vec_size = 1;
+  }
+  const int64_t wg_size =
+      std::min<int64_t>(d / vec_size, static_cast<int64_t>(1024));
+  // Work-groups stride over the valid rows, so the grid only needs to fill
+  // the device instead of exiting one work-group per unrouted row.
+  const int64_t eu_count =
+      queue.get_device().get_info<sycl::info::device::max_compute_units>();
+  const int64_t wgs_per_expert = std::clamp<int64_t>(
+      eu_count * 4096 / wg_size / num_experts, 1, max_num_tokens);
+  const float limit = static_cast<float>(clamp_limit);
+
+  VLLM_DISPATCH_FLOATING_TYPES(
+      input.scalar_type(), "masked_moe_activation", [&] {
+        using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
+        using vllm::MaskedAct;
+        // Per-activation kernels only for the 16-bit full-vector path; fp32
+        // and the scalar fallback share one kernel per layout (binary size).
+        auto launch_op = [&](auto spec_op, auto any_op) {
+          // Dependent on the op type, so the fp32 branch never instantiates
+          // the per-activation kernel.
+          constexpr bool kSpec =
+              sizeof(scalar_t) == 2 &&
+              !std::is_same_v<decltype(spec_op), decltype(any_op)>;
+          if (vec_size == 1) {
+            VEC_LAUNCH_MASKED_ACT(sycl_t, any_op, 1);
+          } else if constexpr (kSpec) {
+            VEC_LAUNCH_MASKED_ACT(sycl_t, spec_op, 16 / sizeof(scalar_t));
+          } else {
+            VEC_LAUNCH_MASKED_ACT(sycl_t, any_op, 16 / sizeof(scalar_t));
+          }
+        };
+        auto gated = [&](auto act_tag, float p0, float p1, float p2) {
+          constexpr MaskedAct act = decltype(act_tag)::value;
+          launch_op(
+              vllm::masked_act_and_mul_op<sycl_t, act>{act, p0, p1, p2},
+              vllm::masked_act_and_mul_op<sycl_t>{act, p0, p1, p2});
+        };
+        auto no_mul = [&](auto act_tag) {
+          constexpr MaskedAct act = decltype(act_tag)::value;
+          launch_op(
+              vllm::masked_act_op<sycl_t, act>{act},
+              vllm::masked_act_op<sycl_t>{act});
+        };
+        using AS = std::integral_constant<MaskedAct, MaskedAct::kSilu>;
+        using AG = std::integral_constant<MaskedAct, MaskedAct::kGelu>;
+        using AGT = std::integral_constant<MaskedAct, MaskedAct::kGeluTanh>;
+        using ASC = std::integral_constant<MaskedAct, MaskedAct::kSiluClamp>;
+        using AST = std::integral_constant<MaskedAct, MaskedAct::kSitu>;
+        using AR2 = std::integral_constant<MaskedAct, MaskedAct::kRelu2>;
+        if (activation == "silu") {
+          gated(AS{}, 0.0f, 0.0f, 0.0f);
+        } else if (
+            activation == "silu_with_clamp" ||
+            activation == "swigluoai_uninterleave") {
+          gated(
+              ASC{},
+              limit,
+              static_cast<float>(alpha),
+              static_cast<float>(beta));
+        } else if (activation == "gelu") {
+          gated(AG{}, 0.0f, 0.0f, 0.0f);
+        } else if (activation == "gelu_tanh") {
+          gated(AGT{}, 0.0f, 0.0f, 0.0f);
+        } else if (activation == "situ") {
+          gated(
+              AST{},
+              static_cast<float>(situ_beta),
+              static_cast<float>(situ_linear_beta),
+              0.0f);
+        } else if (activation == "swigluoai") {
+          LAUNCH_MASKED_ACT(
+              scalar_t,
+              (vllm::masked_swigluoai_op<scalar_t>{
+                  static_cast<float>(alpha), limit}));
+        } else if (activation == "swiglustep") {
+          LAUNCH_MASKED_ACT(
+              scalar_t, (vllm::masked_swiglustep_op<scalar_t>{limit}));
+        } else if (activation == "silu_no_mul") {
+          no_mul(AS{});
+        } else if (activation == "gelu_no_mul") {
+          no_mul(AG{});
+        } else if (activation == "gelu_tanh_no_mul") {
+          no_mul(AGT{});
+        } else if (activation == "relu2_no_mul") {
+          no_mul(AR2{});
+        } else {
+          TORCH_CHECK(false, "Unsupported masked MoE activation: ", activation);
+        }
+      });
 }
 
 #define VEC_LAUNCH_SILU_AND_MUL_WITH_CLAMP(N)                \

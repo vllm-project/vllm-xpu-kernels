@@ -559,7 +559,16 @@ void silu_and_mul_per_token_group_quant_mxfp4(
                 32,
             1024);
         if (wg_size < 32) wg_size = 32;
-        const int64_t num_wgs = (num_rows + rows_per_wg - 1) / rows_per_wg;
+        // Under EP only the leading routed rows hold data;
+        const int* num_valid_tokens_ptr =
+            expert_scale_desc.has_value() ? expert_scale_desc->data_ptr<int>() +
+                                                expert_scale_desc->size(1) - 1
+                                          : nullptr;
+        int64_t num_wgs = (num_rows + rows_per_wg - 1) / rows_per_wg;
+        if (num_valid_tokens_ptr != nullptr) {
+          num_wgs = std::clamp<int64_t>(
+              static_cast<int64_t>(eu_count) * 2048 / wg_size, 1, num_wgs);
+        }
         auto launch = [&](auto cpt_tag) {
           vllm::dispatch_swiglu_limit(limit, [&](auto clamp_tag) {
             // cpt is always 1 without kWideCpt or with the clamp, so fold the
@@ -592,7 +601,8 @@ void silu_and_mul_per_token_group_quant_mxfp4(
                         static_cast<int>(num_rows),
                         rows_per_wg,
                         moe_layout,
-                        vllm::swiglu_limit_as<scalar_t>(limit));
+                        vllm::swiglu_limit_as<scalar_t>(limit),
+                        num_valid_tokens_ptr);
                 cgh.parallel_for(
                     sycl::nd_range<1>(num_wgs * wg_size, wg_size), kernel);
               });
