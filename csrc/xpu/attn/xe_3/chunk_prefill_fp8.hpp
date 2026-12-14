@@ -17,10 +17,10 @@
 #include "cutlass/util/reference/device/gemm_complex.h"
 #include "cutlass/util/reference/device/tensor_compare.h"
 
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #ifndef VLLM_GRF_SIZE
-  #define VLLM_GRF_SIZE 256
+  #define VLLM_GRF_SIZE 512
 #endif
 
 #include "collective/chunk_prefill_fp8_scheduler.hpp"
@@ -33,6 +33,13 @@
 namespace vllm::xpu::xe3 {
 namespace fp8 {
 using namespace cute;
+
+inline int64_t num_xe_cores(sycl::queue& queue) {
+  const sycl::device dev = queue.get_device();
+  return int64_t(dev.get_info<sycl::ext::intel::info::device::gpu_slices>()) *
+         dev.get_info<
+             sycl::ext::intel::info::device::gpu_subslices_per_slice>();
+}
 
 template <class FMHAKernel, bool isVarLen>
 struct KernelLauncher {
@@ -177,12 +184,14 @@ struct KernelLauncher {
     const auto sycl_block = compat::dim3(block.x, block.y, block.z);
     const auto sycl_grid = compat::dim3(grid.x, grid.y, grid.z);
 
+    // Launch parameters depend on whether SYCL compiler supports work-group
+    // scratch memory extension
     compat::experimental::launch_properties launch_props{
         syclex::work_group_scratch_size(smem_size),
     };
     compat::experimental::kernel_properties kernel_props{
         syclex::sub_group_size<cute::intel::sg_size>,
-        intelex::grf_size<VLLM_GRF_SIZE>};
+        intelex::maximum_registers<VLLM_GRF_SIZE>};
     compat::experimental::launch_policy policy{
         sycl_grid, sycl_block, launch_props, kernel_props};
     compat::experimental::
@@ -231,7 +240,9 @@ struct FMHAConfig {
   template <class Scheduler>
   static void run(sycl::queue& queue, const chunk_prefill_args_t& args) {
     constexpr bool VarLen = true;
+    // constexpr bool Paged = true;
     cutlass::KernelHardwareInfo hw_info;
+    hw_info.sm_count = static_cast<int>(num_xe_cores(queue));
 
     using ProblemShapeType = cutlass::fmha::kernel::FMHAProblemShape<VarLen>;
 
@@ -415,7 +426,8 @@ __attribute__((visibility("hidden"))) void fp8_dtype_dispatch_impl(
 
 #if VLLM_GRF_SIZE >= 512
 // 512-GRF paged head-128 policy: adds an 8-subgroup <128, 64, 128> tile for
-// partial-Q and low-wave grids.
+// causal (non-local) attention and for partial-Q and low-wave grids; non-paged
+// keeps fp8_chunk_policy_head128 unchanged.
 struct fp8_paged_chunk_policy_head128 : fp8_chunk_policy_head128 {
   using ShapeQK_LowWave = Shape<_128, _64, _128>;
   using ShapePV_LowWave = Shape<_128, _64, _64>;
@@ -423,8 +435,8 @@ struct fp8_paged_chunk_policy_head128 : fp8_chunk_policy_head128 {
   using SubgroupLayoutQK_LowWave = Layout<Shape<_8, _1, _1>>;
 };
 
-// 512-GRF paged head-256 policy: 128-wide PV V-subtile plus a 32-subgroup
-// <256, 64, 64> tile for low-wave grids.
+// 512-GRF paged head-256 policy: 128-wide PV V-subtile (VTiles=2) plus a
+// 32-subgroup <256, 64, 64> tile for low-wave grids.
 struct fp8_paged_chunk_policy_head256 : fp8_chunk_policy_head256 {
   using ShapePV = Shape<_256, _128, _32>;
   using ShapePV_CausalSmallQ = Shape<_64, _128, _32>;
@@ -455,6 +467,17 @@ struct fp8_paged_chunk_policy_head256 : fp8_chunk_policy_head256 {
 };
 #endif
 
+// Whether the policy has a LowWave tile with fewer Q rows than ShapeQK.
+template <typename Policy, typename ShapeQK>
+constexpr bool fp8_low_wave_tile_is_finer() {
+  if constexpr (requires { typename Policy::ShapeQK_LowWave; }) {
+    return cute::size<0>(typename Policy::ShapeQK_LowWave{}) <
+           cute::size<0>(ShapeQK{});
+  } else {
+    return false;
+  }
+}
+
 // Hidden visibility: see policy_dispatch_impl in chunk_prefill.hpp.
 template <
     typename chunk_policy,
@@ -475,6 +498,14 @@ __attribute__((visibility("hidden"))) void fp8_policy_dispatch_impl(
           false,
           "Full fp8 chunk_prefill only supports head dimension 128 or 256.");
     } else {
+      // Full-fp8: the query is fp8, so Q/K/V all flow through fp8 DPAS GEMMs
+      // (Q and K/V share the same fp8 type). The output element type is
+      // carried independently in o_type (half or bfloat16).
+      //
+      // The full-fp8 path uses ISOLATED, independently-tunable tile shapes
+      // (fp8_policy_of_t<chunk_policy>, defined in fmha_utils.hpp) rather
+      // than the half/bf16 chunk_policy shapes, so the fp8 tiles can be tuned
+      // directly without affecting the half/bf16 path.
       using fp8_policy = std::conditional_t<
           !Paged,
           fp8_policy_of_t<chunk_policy>,
@@ -485,6 +516,8 @@ __attribute__((visibility("hidden"))) void fp8_policy_dispatch_impl(
                   std::is_same_v<chunk_policy, chunk_policy_head256>,
                   fp8_paged_chunk_policy_head256,
                   fp8_policy_of_t<chunk_policy>>>>;
+      // Causal uses ShapeQK_Causal when the fp8 policy defines it (same
+      // helper as the bf16 path).
       using fp8_shapes = chunk_policy_dispatch_shapes<fp8_policy, Causal>;
       using Fp8ShapeQK = typename fp8_shapes::ShapeQK;
       using Fp8ShapePV = typename fp8_shapes::ShapePV;
@@ -497,6 +530,10 @@ __attribute__((visibility("hidden"))) void fp8_policy_dispatch_impl(
             "Full fp8 chunk_prefill requires the P*V contraction tile "
             "to be a multiple of 32; use block_size >= 32.");
       } else {
+        // The paged mainloop walks the cache in whole KV tiles
+        // (tiles_per_page = block_size / kv_tile), so a page that is not a
+        // multiple of the KV tile (e.g. block_size 32 against the head-128
+        // KV tile of 64) cannot be addressed. Reject it before launch.
         if constexpr (Paged) {
           constexpr int kKVTile = cute::size<1>(Fp8ShapeQK{});
           TORCH_CHECK(
@@ -512,6 +549,9 @@ __attribute__((visibility("hidden"))) void fp8_policy_dispatch_impl(
         constexpr bool kHasSmallQTile =
             requires { typename fp8_policy::ShapeQK_CausalSmallQ; };
         if constexpr (Causal && !Local && kHasSmallQTile) {
+          // Queries that fit one tile, or short contexts, leave most rows of
+          // the causal tile empty or masked. Longer queries keep it: its
+          // subgroups share each K/V block, which wins behind a long prefix.
           constexpr int kTileQ = cute::size<0>(Fp8ShapeQK{});
           if (args.max_queries <= kTileQ ||
               (args.max_keys <= 1024 &&
@@ -530,59 +570,81 @@ __attribute__((visibility("hidden"))) void fp8_policy_dispatch_impl(
         }
         constexpr bool kHasLowWaveTile =
             requires { typename fp8_policy::ShapeQK_LowWave; };
-        if constexpr (Paged && !Local && kHasLowWaveTile) {
-          constexpr int kDefaultTileQ = cute::size<0>(Fp8ShapeQK{});
-          constexpr int kLowWaveTileQ =
-              cute::size<0>(typename fp8_policy::ShapeQK_LowWave{});
-          constexpr int kLowWaveKVTile =
-              cute::size<1>(typename fp8_policy::ShapeQK_LowWave{});
-          if (args.block_size % kLowWaveKVTile == 0) {
-            bool use_low_wave = (kLowWaveTileQ < kDefaultTileQ) &&
-                                (args.max_queries < kDefaultTileQ);
-            if (!use_low_wave) {
-              const sycl::device dev = queue.get_device();
-              int64_t const num_xe_cores =
-                  int64_t(dev.get_info<
-                          sycl::ext::intel::info::device::gpu_slices>()) *
-                  dev.get_info<sycl::ext::intel::info::device::
-                                   gpu_subslices_per_slice>();
-              int64_t const wgs =
-                  cute::ceil_div(
-                      int64_t(args.max_queries), int64_t(kDefaultTileQ)) *
-                  args.num_heads_q * args.batch_size;
-              int64_t const low_wave_limit =
-                  (Causal && args.max_keys <= 2 * args.max_queries)
-                      ? (2 * num_xe_cores -
-                         (kLowWaveTileQ < kDefaultTileQ ? 1 : 0))
-                      : ((Causal && kLowWaveTileQ < kDefaultTileQ)
-                             ? num_xe_cores / 2
-                             : num_xe_cores);
-              use_low_wave = (wgs <= low_wave_limit);
-            }
-            if (use_low_wave) {
-              return fp8_dtype_dispatch_impl<
-                  typename fp8_policy::ShapeQK_LowWave,
-                  typename fp8_policy::ShapePV_LowWave,
-                  typename fp8_policy::ShapeOut_LowWave,
-                  typename fp8_policy::SubgroupLayoutQK_LowWave,
-                  Paged,
-                  Causal,
-                  Local,
-                  Sink,
-                  SoftmaxLSE>(queue, cuQKType, args);
+        // Paged causal head 128 always takes the 8-subgroup 128-row tile. On
+        // CRI it wins or ties against the 256-row tile almost everywhere:
+        // Qwen3-30B-A3B prefill steps 3-4% faster, 128 synthetic shapes
+        // (1-16 sequences, 0-64K cached keys, 256-32K queries, 8-64 heads)
+        // 2.3% geomean, up to 15%, worst +1.6%. Cutting the masked diagonal
+        // work and the partial tiles outweighs the doubled K/V reads.
+        // The 256-row causal tile is then never launched for paged non-local
+        // attention, so it is not instantiated.
+        constexpr bool kPagedCausalLowWave =
+            Paged && Causal && !Local &&
+            fp8_low_wave_tile_is_finer<fp8_policy, Fp8ShapeQK>();
+        if constexpr (kPagedCausalLowWave) {
+          // Same K/V tile, so the block_size check above covers it.
+          static_assert(
+              cute::size<1>(typename fp8_policy::ShapeQK_LowWave{}) ==
+              cute::size<1>(Fp8ShapeQK{}));
+          return fp8_dtype_dispatch_impl<
+              typename fp8_policy::ShapeQK_LowWave,
+              typename fp8_policy::ShapePV_LowWave,
+              typename fp8_policy::ShapeOut_LowWave,
+              typename fp8_policy::SubgroupLayoutQK_LowWave,
+              Paged,
+              Causal,
+              Local,
+              Sink,
+              SoftmaxLSE>(queue, cuQKType, args);
+        } else {
+          if constexpr (Paged && !Local && kHasLowWaveTile) {
+            // Switch partial-Q or low-wave paged grids to the finer tile so
+            // idle subgroups and idle Xe cores are avoided.
+            constexpr int kDefaultTileQ = cute::size<0>(Fp8ShapeQK{});
+            constexpr int kLowWaveTileQ =
+                cute::size<0>(typename fp8_policy::ShapeQK_LowWave{});
+            constexpr int kLowWaveKVTile =
+                cute::size<1>(typename fp8_policy::ShapeQK_LowWave{});
+            if (args.block_size % kLowWaveKVTile == 0) {
+              bool use_low_wave = (kLowWaveTileQ < kDefaultTileQ) &&
+                                  (args.max_queries < kDefaultTileQ);
+              if (!use_low_wave) {
+                int64_t const xe_cores = fp8::num_xe_cores(queue);
+                int64_t const wgs =
+                    cute::ceil_div(
+                        int64_t(args.max_queries), int64_t(kDefaultTileQ)) *
+                    args.num_heads_q * args.batch_size;
+                int64_t const low_wave_limit =
+                    (Causal && args.max_keys <= 2 * args.max_queries)
+                        ? 2 * xe_cores
+                        : xe_cores;
+                use_low_wave = (wgs <= low_wave_limit);
+              }
+              if (use_low_wave) {
+                return fp8_dtype_dispatch_impl<
+                    typename fp8_policy::ShapeQK_LowWave,
+                    typename fp8_policy::ShapePV_LowWave,
+                    typename fp8_policy::ShapeOut_LowWave,
+                    typename fp8_policy::SubgroupLayoutQK_LowWave,
+                    Paged,
+                    Causal,
+                    Local,
+                    Sink,
+                    SoftmaxLSE>(queue, cuQKType, args);
+              }
             }
           }
+          return fp8_dtype_dispatch_impl<
+              Fp8ShapeQK,
+              Fp8ShapePV,
+              Fp8ShapeOut,
+              Fp8SubgroupLayoutQK,
+              Paged,
+              Causal,
+              Local,
+              Sink,
+              SoftmaxLSE>(queue, cuQKType, args);
         }
-        return fp8_dtype_dispatch_impl<
-            Fp8ShapeQK,
-            Fp8ShapePV,
-            Fp8ShapeOut,
-            Fp8SubgroupLayoutQK,
-            Paged,
-            Causal,
-            Local,
-            Sink,
-            SoftmaxLSE>(queue, cuQKType, args);
       }
     }
   }

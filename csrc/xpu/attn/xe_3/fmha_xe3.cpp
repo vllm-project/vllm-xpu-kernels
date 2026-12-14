@@ -32,7 +32,9 @@ void cutlass_chunk_prefill_xe3(
     bool is_local,
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
-    std::optional<const at::Tensor>& is_prefill) {
+    std::optional<const at::Tensor>& is_prefill,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   cutlass_chunk_prefill_impl(
       queue,
       query,
@@ -57,7 +59,9 @@ void cutlass_chunk_prefill_xe3(
       is_local,
       is_sink,
       softmax_lse,
-      is_prefill);
+      is_prefill,
+      bidir_range,
+      bidir_clamp);
 }
 
 void cutlass_chunk_prefill_impl(
@@ -84,7 +88,9 @@ void cutlass_chunk_prefill_impl(
     bool is_local,
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
-    std::optional<const at::Tensor>& is_prefill) {
+    std::optional<const at::Tensor>& is_prefill,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   // general params
   int batch_size, num_heads_q, num_heads_kv, head_size;
   // additional params
@@ -114,6 +120,20 @@ void cutlass_chunk_prefill_impl(
     num_heads_kv = key_cache.size(2);
     max_blocks_per_seq = block_table.size(1);
     total_seqlen_k = num_blocks * block_size;
+  }
+
+  // Causal attention with ranges runs as a local mask with an unbounded window.
+  const bool is_bidir = bidir_range.has_value();
+  if (is_bidir) {
+    TORCH_CHECK(
+        is_varlen && is_causal && !softmax_lse.has_value(),
+        "chunk prefill bidir_range requires varlen causal attention without "
+        "softmax_lse");
+    if (!is_local) {
+      is_local = true;
+      window_size_left = -1;  // unbounded; the causal fold sets right = 0
+      window_size_right = -1;
+    }
   }
 
   if (is_local) {
@@ -180,6 +200,13 @@ void cutlass_chunk_prefill_impl(
   }
   args.is_prefill =
       is_prefill.has_value() ? is_prefill.value().data_ptr() : nullptr;
+  if (is_bidir) {
+    // The full-fp8 kernel has its own mask without bidirectional ranges.
+    TORCH_CHECK(
+        !is_fp8_q, "chunk prefill bidir_range does not support an fp8 query");
+    args.bidir_range = bidir_range->data_ptr<int>();
+    args.bidir_clamp = bidir_clamp;
+  }
 
   // Extract Q, K, V, O strides from tensors
   if (is_varlen) {
@@ -296,7 +323,9 @@ void cutlass_chunk_prefill_impl(
 
   // Block_size == 16 needs the *_b16 policies (TileShapeQK[1] = 16).
   // All other supported sizes (32, 64*n) divide cleanly by the default
-  // TileShapeQK[1] = 32 used in the standard chunk_policy_head* set.
+  // TileShapeQK[1] = 32 used in the standard chunk_policy_head* set. Full fp8
+  // uses its own KV tiles (64 for head 128), so fp8_policy_dispatch_impl
+  // additionally rejects block sizes that are not a multiple of that tile.
   const bool use_b16_policy = is_paged && (block_size == 16);
 
   if (use_b16_policy) {

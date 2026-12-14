@@ -55,14 +55,23 @@ struct XeFHMAIndividualTileScheduler {
     FastDivmod divmod_num_heads;
     // Causal only: grid is (V, (h,b), Q) instead of (V, Q, (h,b)).
     bool heads_inner = false;
+    // Causal only: a partial Q tile runs as tile 0 (see the kernel).
+    bool tail_first = false;
   };
 
   // Total K+V bytes up to which causal keeps all heads of a Q tile
   // adjacent; between the two limits it does so only while at most
   // kHeadsInnerMaxStreams (batch * heads_q) K/V streams compete for L2.
+  // Measured on CRI (fp8 hd128 paged causal, 28 shapes, b 1-8, heads 4-64,
+  // GQA, seq 4k-32k): <= 32 MB heads-adjacent always wins or ties (up to
+  // +13%), >= 128 MB Q-major always wins or ties (up to +16%), at 64 MB
+  // heads-adjacent wins +3% with <= 32 streams and loses 6-9% with >= 64.
   static constexpr int64_t kHeadsInnerMaxKVBytes = int64_t(32) << 20;
   static constexpr int64_t kHeadsInnerFewStreamsMaxKVBytes = int64_t(64) << 20;
   static constexpr int kHeadsInnerMaxStreams = 32;
+  // Resident subgroups per Xe core assumed by the tail-first rule (one
+  // wave = this many subgroups on every Xe core).
+  static constexpr int kTailFirstSGsPerXeCore = 32;
 
   bool valid_ = true;
   Params params;
@@ -75,13 +84,27 @@ struct XeFHMAIndividualTileScheduler {
       ProblemShape const& shape,
       KernelHardwareInfo hw_info,
       TileShape const& tile_shape,
-      int kv_element_bytes) {
+      int kv_element_bytes,
+      int sg_per_wg) {
     using namespace cute;
 
     int num_v = size(ceil_div(shape.head_size_vo, get<1>(tile_shape)));
     int num_q = size(ceil_div(shape.seq_len_qo, get<0>(tile_shape)));
     int num_hb = size(shape.batch * shape.num_heads_q);
 
+    // Causal Q tiles are dispatched heaviest (longest KV range) first: the
+    // grid's Q index is a rank, mapped per sequence by the kernel. Two
+    // layouts trade load balance against K/V reuse in L2:
+    //  - (V, (h,b), Q): all heads of one Q rank are adjacent, so the heavy
+    //    tiles of every head go first (global longest-first). Resident
+    //    work-groups then span many heads, so only ~resident/num_heads of
+    //    them share a head's K/V stream.
+    //  - (V, Q, (h,b)): consecutive work-groups are Q tiles of the same head
+    //    and share its K/V in L2, but heavy-first only holds per head, so the
+    //    last head's heavy tiles can form a long tail.
+    // Use the heads-adjacent layout while the whole K/V fits in L2 (see
+    // kHeadsInnerMaxKVBytes); otherwise the Q-major layout (e.g. causal fp8
+    // with batch 1, 40 heads and 75.6K tokens runs about 15% faster on CRI).
     bool heads_inner = false;
     if constexpr (Causal) {
       int64_t kv_bytes = int64_t(shape.batch) * shape.num_heads_kv *
@@ -94,7 +117,19 @@ struct XeFHMAIndividualTileScheduler {
     }
     dim3 grid =
         heads_inner ? dim3(num_v, num_hb, num_q) : dim3(num_v, num_q, num_hb);
-    return Params{grid, {shape.num_heads_q}, heads_inner};
+    // Tail-first only pays once the grid exceeds one wave of resident
+    // work-groups. Within one wave every Xe core keeps the work-groups it
+    // got, and the rows moved off the partial tile lengthen the heaviest
+    // tiles, so the busiest core gets slower. CRI fp8, 64 shapes with a
+    // partial tile: up to 5% slower within one wave, 3.3% geomean (up to
+    // 19%) faster above it.
+    bool tail_first = false;
+    if constexpr (Causal) {
+      int64_t const wave = int64_t(hw_info.sm_count) *
+                           cute::max(1, kTailFirstSGsPerXeCore / sg_per_wg);
+      tail_first = int64_t(num_v) * num_q * num_hb > wave;
+    }
+    return Params{grid, {shape.num_heads_q}, heads_inner, tail_first};
   }
 
   template <int Num_SGs>
@@ -111,13 +146,14 @@ struct XeFHMAIndividualTileScheduler {
 
     int head, idx_b, q_tile;
     if constexpr (Causal) {
-      // Dispatch the heavy (longest KV range) Q tiles first.
+      // Causal returns the Q dispatch rank (0 = dispatched first); the
+      // kernel maps it to the sequence's Q tiles, heaviest first.
       if (params.heads_inner) {
         idx_b = BlockIdxY();
-        q_tile = params.grid.z - 1 - BlockIdxZ();
+        q_tile = BlockIdxZ();
       } else {
         idx_b = BlockIdxZ();
-        q_tile = params.grid.y - 1 - BlockIdxY();
+        q_tile = BlockIdxY();
       }
     } else {
       idx_b = BlockIdxZ();
