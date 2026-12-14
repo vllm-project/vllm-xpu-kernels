@@ -583,7 +583,11 @@ void call_rms_norm_kernel(
   }
 }
 
-template <typename scalar_t, int width, bool HasWeight>
+// When KeepVecs > 0 the kernel must be launched with at least
+// ceil(hidden_size / width / KeepVecs) work-items, so each work-item handles
+// at most KeepVecs vectors and can reuse them from registers instead of
+// re-reading residual.
+template <typename scalar_t, int width, bool HasWeight, int KeepVecs = 0>
 class fused_add_rms_norm_kernel {
  public:
   fused_add_rms_norm_kernel(
@@ -606,7 +610,9 @@ class fused_add_rms_norm_kernel {
         weight_bias(weight_bias_),
         s_variance(s_variance_) {}
 
-  void operator() [[sycl::reqd_sub_group_size(32)]] (
+  // SIMD16 keeps more hardware threads in flight per work-group, which
+  // measurably raises the mixed read/write bandwidth on CRI.
+  void operator()[[sycl::reqd_sub_group_size(KeepVecs > 0 ? 16 : 32)]](
       const sycl::nd_item<3>& item_ct1) const {
     static_assert(width > 0, "Use width=0 specialization for scalar path");
     using vec_t = vec_n_t<scalar_t, width>;
@@ -621,6 +627,59 @@ class fused_add_rms_norm_kernel {
     auto* __restrict__ input_v = reinterpret_cast<vec_t*>(input);
     auto* __restrict__ residual_v = reinterpret_cast<vec_t*>(residual);
     auto* __restrict__ weight_v = reinterpret_cast<const vec_t*>(weight);
+
+    if constexpr (KeepVecs > 0) {
+      const int lid = item_ct1.get_local_id(2);
+      const int lrange = item_ct1.get_local_range(2);
+      const int64_t row = item_ct1.get_group(2);
+      vec_t cached[KeepVecs];
+#pragma unroll
+      for (int j = 0; j < KeepVecs; j++) {
+        const int idx = lid + j * lrange;
+        if (idx < vec_hidden_size) {
+          vec_t temp = input_v[row * vec_input_stride + idx];
+          vec_t res = residual_v[row * vec_hidden_size + idx];
+#pragma unroll
+          for (int i = 0; i < width; i++) {
+            temp.val[i] += res.val[i];
+            float x = static_cast<float>(temp.val[i]);
+            variance += x * x;
+          }
+          residual_v[row * vec_hidden_size + idx] = temp;
+          cached[j] = temp;
+        }
+      }
+
+      variance = sycl::reduce_over_group(
+          sycl::ext::oneapi::this_work_item::get_work_group<3>(),
+          variance,
+          sycl::plus<>());
+      const float s_var = sycl::rsqrt(variance / hidden_size + epsilon);
+
+#pragma unroll
+      for (int j = 0; j < KeepVecs; j++) {
+        const int idx = lid + j * lrange;
+        if (idx < vec_hidden_size) {
+          vec_t w;
+          if constexpr (HasWeight) {
+            w = weight_v[idx];
+          }
+          vec_t out;
+#pragma unroll
+          for (int i = 0; i < width; i++) {
+            float x = static_cast<float>(cached[j].val[i]);
+            if constexpr (HasWeight) {
+              out.val[i] = static_cast<scalar_t>(
+                  x * s_var * (static_cast<float>(w.val[i]) + weight_bias));
+            } else {
+              out.val[i] = static_cast<scalar_t>(x * s_var);
+            }
+          }
+          input_v[row * vec_input_stride + idx] = out;
+        }
+      }
+      return;
+    }
 
     for (int idx = item_ct1.get_local_id(2); idx < vec_hidden_size;
          idx += item_ct1.get_local_range(2)) {
@@ -685,7 +744,7 @@ class fused_add_rms_norm_kernel {
 };
 
 template <typename scalar_t, bool HasWeight>
-class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight> {
+class fused_add_rms_norm_kernel<scalar_t, 0, HasWeight, 0> {
  public:
   fused_add_rms_norm_kernel(
       scalar_t* __restrict__ input_,     // [..., hidden_size]
@@ -790,14 +849,17 @@ void call_fused_add_rms_norm_kernel(
   sycl::range<3> grid(1, 1, num_tokens);
   auto& queue = vllm::xpu::vllmGetQueue();
 
-  if (can_vec) {
-    sycl::range<3> block(
-        1, 1, std::min(hidden_size / vector_width, max_block_size));
+  auto launch_vec = [&](auto keep_vecs, int block_size) {
+    sycl::range<3> block(1, 1, block_size);
     queue.submit([&](sycl::handler& cgh) {
       sycl::local_accessor<float, 1> s_variance(sycl::range<1>(1), cgh);
       cgh.parallel_for(
           sycl::nd_range<3>(grid * block, block),
-          fused_add_rms_norm_kernel<sycl_t, vector_width, HasWeight>(
+          fused_add_rms_norm_kernel<
+              sycl_t,
+              vector_width,
+              HasWeight,
+              decltype(keep_vecs)::value>(
               (sycl_t*)input_ptr,
               (sycl_t*)residual_ptr,
               input_stride,
@@ -808,6 +870,28 @@ void call_fused_add_rms_norm_kernel(
               s_variance,
               weight_bias));
     });
+  };
+
+  if (can_vec) {
+    const int vec_hidden_size = hidden_size / vector_width;
+    // Keep the summed vectors in registers to skip re-reading residual.
+    // Work-groups of at most 512 SIMD16 work-items give the best mixed
+    // read/write bandwidth on CRI. It only gains once each tensor outgrows
+    // the cache (~24 MiB on CRI); below that the residual re-read is cheap and
+    // the SIMD32 kernel is faster (CRI, 512 x 4096 bf16: 6.9 us vs 10.5 us).
+    constexpr int64_t kKeepVecsMinBytes = int64_t{24} << 20;
+    const bool keep_vecs =
+        static_cast<int64_t>(num_tokens) * hidden_size * sizeof(scalar_t) >=
+        kKeepVecsMinBytes;
+    if (vec_hidden_size <= 512 && keep_vecs) {
+      launch_vec(std::integral_constant<int, 1>{}, vec_hidden_size);
+    } else if (vec_hidden_size <= 1024 && keep_vecs) {
+      launch_vec(std::integral_constant<int, 2>{}, (vec_hidden_size + 1) / 2);
+    } else {
+      launch_vec(
+          std::integral_constant<int, 0>{},
+          std::min(vec_hidden_size, max_block_size));
+    }
   } else {
     sycl::range<3> block(1, 1, std::min(hidden_size, max_block_size));
     queue.submit([&](sycl::handler& cgh) {

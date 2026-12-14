@@ -86,14 +86,18 @@ def test_matches_separate_act_and_quant(shape, dtype, column_major_scale):
     torch.testing.assert_close(out_q, ref_q, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("rows_per_expert, tail_rows",
+                         [([5, 0, 11], 0), ([5, 0, 11], 24), ([0, 0, 0], 40),
+                          ([9000, 0, 11000], 4000)])
 @pytest.mark.parametrize("dtype", DTYPES, ids=format_tc)
 @torch.inference_mode()
-def test_matches_separate_act_and_quant_moe_layout(dtype):
+def test_matches_separate_act_and_quant_moe_layout(rows_per_expert, tail_rows,
+                                                   dtype):
     """The e8m0 MoE surface must be written identically by both paths."""
     torch.manual_seed(0)
-    num_experts = 3
-    rows_per_expert = [5, 0, 11]
-    num_tokens = sum(rows_per_expert)
+    num_experts = len(rows_per_expert)
+    routed = sum(rows_per_expert)
+    num_tokens = routed + tail_rows
     inter_size = 128
     scale_k = inter_size // MXFP4_GROUP_SIZE
 
@@ -110,38 +114,37 @@ def test_matches_separate_act_and_quant_moe_layout(dtype):
         dst.append(d_acc)
     desc = torch.tensor([src, dst], dtype=torch.int32, device=DEVICE)
 
-    def _alloc_scale():
+    def _alloc(rows):
         # The kernel validates the surface against the worst-case padding
         # (every expert rounded up to a multiple of 4 rows), so size it with
-        # mxfp_scale_padded_rows rather than the exact d_acc.
-        return torch.zeros((mxfp_scale_padded_rows(num_tokens, num_experts),
-                            scale_k),
-                           dtype=torch.float8_e8m0fnu,
+        # mxfp_scale_padded_rows rather than the exact d_acc. out_q starts
+        # at 7 so rows the kernel must skip can be checked.
+        out_s = torch.zeros((mxfp_scale_padded_rows(rows, num_experts),
+                             scale_k),
+                            dtype=torch.float8_e8m0fnu,
+                            device=DEVICE)
+        out_q = torch.full((rows, inter_size // 2),
+                           7,
+                           dtype=torch.uint8,
                            device=DEVICE)
+        return out_q, out_s
 
-    ref_s = _alloc_scale()
-    act = torch.empty(num_tokens, inter_size, dtype=dtype, device=DEVICE)
-    torch.ops._C.silu_and_mul(act, x)
-    ref_q = torch.empty(num_tokens,
-                        inter_size // 2,
-                        dtype=torch.uint8,
-                        device=DEVICE)
+    # The reference only sees the routed rows.
+    ref_q, ref_s = _alloc(routed)
+    act = torch.empty(routed, inter_size, dtype=dtype, device=DEVICE)
+    torch.ops._C.silu_and_mul(act, x[:routed].contiguous())
     torch.ops._C.per_token_group_quant_mxfp4(act, ref_q, ref_s,
                                              MXFP4_GROUP_SIZE, 1e-10, desc)
 
-    out_s = _alloc_scale()
-    out_q = torch.empty(num_tokens,
-                        inter_size // 2,
-                        dtype=torch.uint8,
-                        device=DEVICE)
+    out_q, out_s = _alloc(num_tokens)
     ops.silu_and_mul_per_token_group_quant_mxfp4(x, out_q, out_s,
                                                  MXFP4_GROUP_SIZE, 1e-10, desc)
 
-    torch.testing.assert_close(out_s.view(torch.uint8),
-                               ref_s.view(torch.uint8),
-                               atol=0,
-                               rtol=0)
-    torch.testing.assert_close(out_q, ref_q, atol=0, rtol=0)
+    out_s, ref_s = out_s.view(torch.uint8), ref_s.view(torch.uint8)
+    torch.testing.assert_close(out_s[:ref_s.shape[0]], ref_s, atol=0, rtol=0)
+    assert bool((out_s[ref_s.shape[0]:] == 0).all())
+    torch.testing.assert_close(out_q[:routed], ref_q, atol=0, rtol=0)
+    assert bool((out_q[routed:] == 7).all())
 
 
 def _eager_swiglu_limit(x, limit):
@@ -206,3 +209,37 @@ def test_swiglu_limit_matches_eager_clamp(shape, dtype, swiglu_limit,
                                atol=0,
                                rtol=0)
     torch.testing.assert_close(out_q, ref_q, atol=0, rtol=0)
+
+
+# A 16-bit row of 128 elements packs two rows per sub-group, so an odd routed
+# count leaves half of the last sub-group without a row; those lanes must
+# still join the absmax shuffles while skipping their loads and stores.
+@pytest.mark.parametrize("valid", [1, 37, 63])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.half], ids=format_tc)
+@torch.inference_mode()
+def test_odd_routed_rows_in_packed_sub_group(valid, dtype):
+    torch.manual_seed(0)
+    num_tokens, inter_size = 64, 128
+    scale_k = inter_size // MXFP4_GROUP_SIZE
+    padded = mxfp_scale_padded_rows(num_tokens, 1)
+    x = torch.randn(num_tokens, 2 * inter_size, dtype=dtype, device=DEVICE)
+
+    def _run(count):
+        desc = torch.tensor([[0, count], [0, padded]],
+                            dtype=torch.int32,
+                            device=DEVICE)
+        out_q = torch.full((num_tokens, inter_size // 2),
+                           0xAB,
+                           dtype=torch.uint8,
+                           device=DEVICE)
+        out_s = torch.zeros((padded, scale_k),
+                            dtype=torch.float8_e8m0fnu,
+                            device=DEVICE)
+        torch.ops._C.silu_and_mul_per_token_group_quant_mxfp4(
+            x, out_q, out_s, MXFP4_GROUP_SIZE, 1e-10, desc, None)
+        return out_q
+
+    ref_q = _run(num_tokens)
+    out_q = _run(valid)
+    torch.testing.assert_close(out_q[:valid], ref_q[:valid], atol=0, rtol=0)
+    assert bool((out_q[valid:] == 0xAB).all())

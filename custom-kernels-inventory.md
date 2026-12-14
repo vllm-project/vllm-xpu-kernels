@@ -1,7 +1,6 @@
 # Custom kernel inventory
 
-This checkout did not contain an inventory before the Qwen4-Exp work. The
-entries below cover the operators added by that effort and by later MoE work.
+This inventory tracks Python-visible custom operators added to this repository.
 
 | Extension | Operator | Purpose |
 | --- | --- | --- |
@@ -11,6 +10,7 @@ entries below cover the operators added by that effort and by later MoE work.
 | `_xpu_C` | `qwen4_exp_qsa_expand_block_indices` | Expand selected compressed blocks to causal token indices. |
 | `_xpu_C` | `qwen4_exp_qsa_store_cache_rows` | Store fixed-width data or position rows into paged caches. |
 | `_xpu_C` | `qwen4_exp_qsa_compress_groups` | Pool completed raw-key groups and recover their first RoPE positions. |
+| `_C` | `fused_gelu_mxfp8_quant` | Fuse GELU activation (`none` or `tanh`) with 32-element-group MXFP8 quantization, producing FP8 values and e8m0 scales; supports transposed scale storage. |
 | `_xpu_C` | `cutlass_grouped_gemm_w2_interface` | Run the MoE down-projection (w2) grouped GEMM; same arguments as `cutlass_grouped_gemm_interface`. |
 | `_xpu_C` | `cutlass_grouped_gemm_gate_up_interface` | Run the Xe3P gate/up grouped GEMM with the activation (and optionally the gemm2 input quantization) fused into its epilogue. |
 | `_xpu_C` | `cutlass_grouped_gemm_gate_up_supported` | List the fused gate/up (dtype, activation, clamp) kernels this build compiled. |

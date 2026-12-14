@@ -109,8 +109,9 @@ def test_fused_silu_mul_quant_act_moe_scale_layout(rows_per_expert_list,
 
     assert fused_s.dtype == torch.float8_e8m0fnu
     assert fused_s.shape == (total_padded, hidden // 32)
-    torch.testing.assert_close(fused_q.view(torch.uint8),
-                               ref_q.view(torch.uint8),
+    # The descriptor bounds the kernel to the routed rows; the tail is skipped.
+    torch.testing.assert_close(fused_q[:num_rows].view(torch.uint8),
+                               ref_q[:num_rows].view(torch.uint8),
                                atol=0,
                                rtol=0)
 

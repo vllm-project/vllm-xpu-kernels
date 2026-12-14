@@ -109,6 +109,12 @@ void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void silu_and_mul_quant(
     torch::Tensor& out, torch::Tensor& input, torch::Tensor& scale);
 
+void masked_silu_and_mul_quant(
+    torch::Tensor& out,
+    torch::Tensor& input,
+    torch::Tensor& scale,
+    const torch::Tensor& valid_token_counts);
+
 void silu_and_mul_per_block_quant(
     torch::Tensor& out,
     torch::Tensor const& input,
@@ -120,6 +126,17 @@ void silu_and_mul_per_block_quant(
     std::optional<torch::Tensor> expert_scale_desc,
     std::optional<double> swiglu_limit);
 
+void masked_silu_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const torch::Tensor& valid_token_counts,
+    std::optional<torch::Tensor> scale_ub,
+    bool is_scale_transposed,
+    bool scale_ue8m0,
+    std::optional<double> swiglu_limit);
+
 void silu_and_mul_mxfp4_quant(
     torch::Tensor& out,
     torch::Tensor const& input,
@@ -127,6 +144,15 @@ void silu_and_mul_mxfp4_quant(
     int64_t group_size,
     double eps,
     std::optional<double> swiglu_limit);
+
+void sigmoid_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor const& gate,
+    torch::Tensor& scales,
+    int64_t group_size,
+    bool is_scale_transposed,
+    bool scale_ue8m0);
 
 void mul_and_silu(torch::Tensor& out, torch::Tensor& input);
 
@@ -136,6 +162,14 @@ void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
 
 void situ_and_mul(
     torch::Tensor& out, torch::Tensor& input, double beta, double linear_beta);
+
+void fused_gelu_mxfp8_quant(
+    torch::Tensor& out,
+    const torch::Tensor& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const std::string& approximate,
+    bool is_scale_transposed);
 
 void fatrelu_and_mul(
     torch::Tensor& out, torch::Tensor& input, double threshold);
@@ -313,6 +347,17 @@ void relu2_no_mul(torch::Tensor& out, torch::Tensor& input);
 
 void swiglustep_and_mul(
     torch::Tensor& out, torch::Tensor& input, double limit = 7.0);
+
+void masked_moe_activation(
+    torch::Tensor& out,
+    torch::Tensor& input,
+    const torch::Tensor& valid_token_counts,
+    const std::string& activation,
+    double clamp_limit = 0.0,
+    double alpha = 1.0,
+    double beta = 0.0,
+    double situ_beta = 1.0,
+    double situ_linear_beta = -1.0);
 
 void silu_and_mul_with_clamp(
     torch::Tensor& out,

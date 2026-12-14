@@ -180,7 +180,7 @@ class rms_norm_dynamic_per_token_quant_kernel {
 };
 
 // ue8m0 is a uniform runtime switch to keep the instantiation count (and
-// binary size) down.
+// binary size) down. uint8_t (e8m0) scales are only used with ue8m0 set.
 template <typename scalar_t, typename out_t, bool has_residual, int CPT>
 class rms_norm_per_block_quant_kernel {
  public:
@@ -189,7 +189,8 @@ class rms_norm_per_block_quant_kernel {
       scalar_t* __restrict__ residual_,
       const scalar_t* __restrict__ input_,
       const scalar_t* __restrict__ weight_,
-      float* __restrict__ scales_,
+      void* __restrict__ scales_,
+      const bool scale_e8m0_,
       const float epsilon_,
       const int hidden_size_,
       const int group_size_,
@@ -204,6 +205,7 @@ class rms_norm_per_block_quant_kernel {
         input(input_),
         weight(weight_),
         scales(scales_),
+        scale_e8m0(scale_e8m0_),
         epsilon(epsilon_),
         hidden_size(hidden_size_),
         group_size(group_size_),
@@ -333,7 +335,7 @@ class rms_norm_per_block_quant_kernel {
         const int64_t scale_idx =
             token_idx * scale_stride_token +
             static_cast<int64_t>(g_idx) * scale_stride_group;
-        scales[scale_idx] = group_scale;
+        mx::store_scale(scales, scale_idx, scale_e8m0, group_scale);
       }
 
       if (active) {
@@ -365,7 +367,8 @@ class rms_norm_per_block_quant_kernel {
   scalar_t* __restrict__ residual;
   const scalar_t* __restrict__ input;
   const scalar_t* __restrict__ weight;
-  float* __restrict__ scales;
+  void* __restrict__ scales;
+  const bool scale_e8m0;
   const float epsilon;
   const int hidden_size;
   const int group_size;
@@ -545,12 +548,15 @@ class rms_norm_mxfp4_quant_kernel {
 };
 
 // RMSNorm + MX quant to FP8, or packed FP4 when out_t is uint8_t.
+// Row-major scales take the scale dtype (float or e8m0) as a uniform runtime
+// switch (binary size); column-major scales fix it with COL_E8M0.
 template <
     typename scalar_t,
     typename out_t,
-    bool has_residual,
+    bool HAS_RES,
     int VPL,
-    bool COL_MAJOR>
+    bool COL_MAJOR,
+    bool COL_E8M0>
 class rms_norm_mx_quant_kernel {
  public:
   rms_norm_mx_quant_kernel(
@@ -558,7 +564,8 @@ class rms_norm_mx_quant_kernel {
       scalar_t* __restrict__ residual_,
       const scalar_t* __restrict__ input_,
       const scalar_t* __restrict__ weight_,
-      float* __restrict__ scales_,
+      void* __restrict__ scales_,
+      const bool scale_e8m0_,
       const float epsilon_,
       const int hidden_size_,
       const int input_stride_,
@@ -568,6 +575,7 @@ class rms_norm_mx_quant_kernel {
         input(input_),
         weight(weight_),
         scales(scales_),
+        scale_e8m0(scale_e8m0_),
         epsilon(epsilon_),
         hidden_size(hidden_size_),
         input_stride(input_stride_),
@@ -602,7 +610,7 @@ class rms_norm_mx_quant_kernel {
         xv[j] = vin[tid * VPL + j];
         wv[j] = vweight[tid * VPL + j];
       }
-      if constexpr (has_residual) {
+      if constexpr (HAS_RES) {
         auto* vres = reinterpret_cast<vec_t*>(residual + row);
 #pragma unroll
         for (int j = 0; j < VPL; ++j) {
@@ -664,13 +672,29 @@ class rms_norm_mx_quant_kernel {
         o.val[j] = mx::mxfp8_pack8<out_t>(x[j], inv_scale);
       }
     }
+    const bool packed_e8m0 = !COL_MAJOR && scale_e8m0;
+    if (packed_e8m0) {
+      mx::store_e8m0_row_major_packed<LPG>(
+          sg,
+          static_cast<uint8_t*>(scales) +
+              token_idx * (hidden_size / mx::kGroupSize),
+          tid,
+          hidden_size / (VEC * VPL),
+          y_s);
+    }
     if (!active) return;
 
-    if (tid % LPG == 0) {
+    if (!packed_e8m0 && tid % LPG == 0) {
       if constexpr (COL_MAJOR) {
-        scales[(tid / LPG) * num_tokens + token_idx] = y_s;
+        using scale_t = std::conditional_t<COL_E8M0, uint8_t, float>;
+        static_cast<scale_t*>(scales)[(tid / LPG) * num_tokens + token_idx] =
+            mx::encode_scale<scale_t>(y_s);
       } else {
-        scales[token_idx * (hidden_size / mx::kGroupSize) + tid / LPG] = y_s;
+        mx::store_scale(
+            scales,
+            token_idx * (hidden_size / mx::kGroupSize) + tid / LPG,
+            scale_e8m0,
+            y_s);
       }
     }
     constexpr int kOutPerElem = kFp4 ? 2 : 1;
@@ -683,19 +707,15 @@ class rms_norm_mx_quant_kernel {
   scalar_t* __restrict__ residual;
   const scalar_t* __restrict__ input;
   const scalar_t* __restrict__ weight;
-  float* __restrict__ scales;
+  void* __restrict__ scales;
+  const bool scale_e8m0;
   const float epsilon;
   const int hidden_size;
   const int input_stride;
   const int num_tokens;
 };
 
-template <
-    typename scalar_t,
-    typename out_t,
-    bool has_residual,
-    int HIDDEN,
-    bool COL_MAJOR>
+template <typename scalar_t, typename out_t, int HIDDEN>
 class rms_norm_mx_quant_short_kernel {
  public:
   rms_norm_mx_quant_short_kernel(
@@ -703,7 +723,9 @@ class rms_norm_mx_quant_short_kernel {
       scalar_t* __restrict__ residual_,
       const scalar_t* __restrict__ input_,
       const scalar_t* __restrict__ weight_,
-      float* __restrict__ scales_,
+      void* __restrict__ scales_,
+      const bool scale_e8m0_,
+      const bool col_major_,
       const float epsilon_,
       const int num_rows_,
       const int input_stride_)
@@ -712,6 +734,8 @@ class rms_norm_mx_quant_short_kernel {
         input(input_),
         weight(weight_),
         scales(scales_),
+        scale_e8m0(scale_e8m0_),
+        col_major(col_major_),
         epsilon(epsilon_),
         num_rows(num_rows_),
         input_stride(input_stride_) {}
@@ -743,7 +767,7 @@ class rms_norm_mx_quant_short_kernel {
       xv = reinterpret_cast<const vec_t*>(
           input + static_cast<int64_t>(row) * input_stride)[c];
       wv = reinterpret_cast<const vec_t*>(weight)[c];
-      if constexpr (has_residual) {
+      if (residual != nullptr) {
         auto* vres = reinterpret_cast<vec_t*>(
             residual + static_cast<int64_t>(row) * HIDDEN);
         vec_t r = vres[c];
@@ -786,15 +810,19 @@ class rms_norm_mx_quant_short_kernel {
       y_s = mx::mxfp8_scale<out_t>(absmax, inv_scale);
       o = mx::mxfp8_pack8<out_t>(x, inv_scale);
     }
+    const bool packed_e8m0 = !col_major && scale_e8m0;
+    if (packed_e8m0) {
+      mx::store_e8m0_row_major_packed(
+          sg, static_cast<uint8_t*>(scales), v, num_rows * LANES_PER_ROW, y_s);
+    }
     if (!active) return;
 
-    if (c % mx::kLanesPerGroup == 0) {
+    if (!packed_e8m0 && c % mx::kLanesPerGroup == 0) {
       const int g = c / mx::kLanesPerGroup;
-      if constexpr (COL_MAJOR) {
-        scales[g * num_rows + row] = y_s;
-      } else {
-        scales[row * GROUPS_PER_ROW + g] = y_s;
-      }
+      const int64_t idx = col_major
+                              ? static_cast<int64_t>(g) * num_rows + row
+                              : static_cast<int64_t>(row) * GROUPS_PER_ROW + g;
+      mx::store_scale(scales, idx, scale_e8m0, y_s);
     }
     reinterpret_cast<word_t*>(out)[v] = o;
   }
@@ -804,7 +832,9 @@ class rms_norm_mx_quant_short_kernel {
   scalar_t* __restrict__ residual;
   const scalar_t* __restrict__ input;
   const scalar_t* __restrict__ weight;
-  float* __restrict__ scales;
+  void* __restrict__ scales;
+  const bool scale_e8m0;
+  const bool col_major;
   const float epsilon;
   const int num_rows;
   const int input_stride;
@@ -1098,7 +1128,8 @@ bool try_rms_norm_mx_quant(
     std::optional<torch::Tensor>& residual,
     torch::Tensor const& input,
     torch::Tensor const& weight,
-    float* scales_ptr,
+    void* scales_ptr,
+    bool scale_e8m0,
     float epsilon,
     bool is_scale_transposed) {
   // Only 16-bit inputs get the dedicated MX kernels; fp32 rows take the
@@ -1133,39 +1164,25 @@ bool try_rms_norm_mx_quant(
       if (num_tokens == 0) return true;
       const int64_t num_vecs = num_tokens * (hidden_size / VEC);
       const int64_t wg = mx::kWorkGroupSize;
-      auto launch_s = [&](auto hidden_tag, auto res_tag, auto col_tag) {
+      auto launch_short = [&](auto hidden_tag) {
         queue.submit([&](sycl::handler& cgh) {
           cgh.parallel_for(
               sycl::nd_range<1>((num_vecs + wg - 1) / wg * wg, wg),
               rms_norm_mx_quant_short_kernel<
                   sycl_t,
                   out_t,
-                  decltype(res_tag)::value,
-                  decltype(hidden_tag)::value,
-                  decltype(col_tag)::value>(
+                  decltype(hidden_tag)::value>(
                   out_ptr,
                   residual_ptr,
                   reinterpret_cast<const sycl_t*>(input.data_ptr()),
                   reinterpret_cast<const sycl_t*>(weight.data_ptr()),
                   scales_ptr,
+                  scale_e8m0,
+                  is_scale_transposed,
                   epsilon,
                   static_cast<int>(num_tokens),
                   static_cast<int>(input_stride)));
         });
-      };
-      auto launch_res = [&](auto hidden_tag, auto res_tag) {
-        if (is_scale_transposed) {
-          launch_s(hidden_tag, res_tag, std::true_type{});
-        } else {
-          launch_s(hidden_tag, res_tag, std::false_type{});
-        }
-      };
-      auto launch_short = [&](auto hidden_tag) {
-        if (residual.has_value()) {
-          launch_res(hidden_tag, std::true_type{});
-        } else {
-          launch_res(hidden_tag, std::false_type{});
-        }
       };
       switch (hidden_size) {
         case 32:
@@ -1194,8 +1211,7 @@ bool try_rms_norm_mx_quant(
     if (num_tokens == 0) return true;
     const int64_t wg_size = (lanes + 31) / 32 * 32;
 
-    auto launch_c = [&](auto vpl_tag, auto res_tag, auto col_tag) {
-      constexpr int VPL = decltype(vpl_tag)::value;
+    auto launch_c = [&](auto vpl_tag, auto res_tag, auto col_tag, auto e8_tag) {
       queue.submit([&](sycl::handler& cgh) {
         cgh.parallel_for(
             sycl::nd_range<1>(num_tokens * wg_size, wg_size),
@@ -1203,13 +1219,15 @@ bool try_rms_norm_mx_quant(
                 sycl_t,
                 out_t,
                 decltype(res_tag)::value,
-                VPL,
-                decltype(col_tag)::value>(
+                decltype(vpl_tag)::value,
+                decltype(col_tag)::value,
+                decltype(e8_tag)::value>(
                 out_ptr,
                 residual_ptr,
                 reinterpret_cast<const sycl_t*>(input.data_ptr()),
                 reinterpret_cast<const sycl_t*>(weight.data_ptr()),
                 scales_ptr,
+                scale_e8m0,
                 epsilon,
                 hidden_size,
                 static_cast<int>(input_stride),
@@ -1217,14 +1235,21 @@ bool try_rms_norm_mx_quant(
       });
     };
     auto launch = [&](auto vpl_tag, auto res_tag) {
-      if (is_scale_transposed) {
-        launch_c(vpl_tag, res_tag, std::true_type{});
-      } else {
-        launch_c(vpl_tag, res_tag, std::false_type{});
+      if (!is_scale_transposed) {
+        launch_c(vpl_tag, res_tag, std::false_type{}, std::false_type{});
+        return;
       }
+      // FP4 output only uses float scales.
+      if constexpr (!std::is_same_v<out_t, uint8_t>) {
+        if (scale_e8m0) {
+          launch_c(vpl_tag, res_tag, std::true_type{}, std::true_type{});
+          return;
+        }
+      }
+      launch_c(vpl_tag, res_tag, std::true_type{}, std::false_type{});
     };
     auto with_res = [&](auto vpl_tag) {
-      if (residual.has_value()) {
+      if (residual_ptr != nullptr) {
         launch(vpl_tag, std::true_type{});
       } else {
         launch(vpl_tag, std::false_type{});
@@ -1267,7 +1292,9 @@ void call_rms_norm_per_block_quant_kernel(
   auto* out_ptr = out.data_ptr<out_t>();
   auto* input_ptr = input.data_ptr<scalar_t>();
   auto* weight_ptr = weight.data_ptr<scalar_t>();
-  auto* scales_ptr = scales.data_ptr<float>();
+  const bool scale_is_e8m0 =
+      scales.scalar_type() == at::ScalarType::Float8_e8m0fnu;
+  void* const scales_ptr = scales.data_ptr();
 
   if constexpr (!std::is_same_v<out_t, int8_t>) {
     if (scale_ue8m0 && group_size == mx::kGroupSize &&
@@ -1277,6 +1304,7 @@ void call_rms_norm_per_block_quant_kernel(
             input,
             weight,
             scales_ptr,
+            scale_is_e8m0,
             epsilon,
             is_scale_transposed)) {
       return;
@@ -1342,6 +1370,7 @@ void call_rms_norm_per_block_quant_kernel(
               (const sycl_t*)input_ptr,
               (const sycl_t*)weight_ptr,
               scales_ptr,
+              scale_is_e8m0,
               epsilon,
               hidden_size,
               group_size,
@@ -1521,6 +1550,7 @@ void call_rms_norm_mxfp4_quant_kernel(
           input,
           weight,
           scales_ptr,
+          /*scale_e8m0=*/false,
           epsilon,
           is_scale_transposed)) {
     return;
@@ -1650,13 +1680,34 @@ void rms_norm_per_block_quant(
   TORCH_CHECK(
       weight.dtype() == input.dtype(),
       "weight and input must have the same dtype");
-  TORCH_CHECK(scales.dtype() == torch::kFloat32, "scales must be float32");
+  const bool scale_is_e8m0 =
+      scales.scalar_type() == at::ScalarType::Float8_e8m0fnu;
+  TORCH_CHECK(
+      scale_is_e8m0 || scales.dtype() == torch::kFloat32,
+      "scales must be float32 or float8_e8m0fnu");
+  TORCH_CHECK(
+      !scale_is_e8m0 || (scale_ue8m0 && out.dtype() == torch::kFloat8_e4m3fn),
+      "float8_e8m0fnu scales require scale_ue8m0=true and float8_e4m3fn "
+      "output");
   TORCH_CHECK(
       out.dtype() == torch::kFloat8_e4m3fn || out.dtype() == torch::kInt8,
       "output must be float8_e4m3fn or int8");
   TORCH_CHECK(
       input.size(-1) % group_size == 0,
       "hidden_size must be divisible by group_size");
+  if (scale_is_e8m0) {
+    // Kernels derive scale addresses from the shape; packed stores need it.
+    const int64_t num_groups = input.size(-1) / group_size;
+    const int64_t num_tokens = input.numel() / input.size(-1);
+    TORCH_CHECK(
+        is_scale_transposed
+            ? (scales.dim() == 2 && scales.size(0) == num_tokens &&
+               scales.size(1) == num_groups && scales.t().is_contiguous())
+            : (scales.numel() == num_tokens * num_groups &&
+               scales.size(-1) == num_groups && scales.is_contiguous()),
+        "float8_e8m0fnu scales must be [num_tokens, num_groups], row-major "
+        "or column-major per is_scale_transposed");
+  }
   if (residual.has_value()) {
     TORCH_CHECK(
         residual->scalar_type() == input.scalar_type(),
