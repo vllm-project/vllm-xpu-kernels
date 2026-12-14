@@ -348,10 +348,16 @@ void _moe_align_block_size_small_batch_expert(
 
   if (local_id_x >= fill_threads) {
     if (tid < num_experts) {
+      // Accumulate in a scalar register rather than reading back the previous
+      // iteration's SLM store. This halves SLM loads and avoids triggering
+      // LoopLoadElimination / LoopVersioning in IGC 2.41.16, which miscompiles
+      // the resulting vISA copy propagation and clobbers the live localSize.x
+      // input register.
+      int32_t acc = 0;
       tokens_cnts[tid] = 0;
       for (size_t i = 1; i <= stride; ++i) {
-        tokens_cnts[i * num_experts + tid] +=
-            tokens_cnts[(i - 1) * num_experts + tid];
+        acc += tokens_cnts[i * num_experts + tid];
+        tokens_cnts[i * num_experts + tid] = acc;
       }
     }
   }
