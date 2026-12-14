@@ -187,10 +187,12 @@ def multimodal_rotary_embedding(
     cos_sin_cache: torch.Tensor,
     is_neox: bool,
     mrope_section: list[int],
+    mrope_interleaved: bool = False,
 ) -> None:
     torch.ops._xpu_C.multimodal_rotary_embedding(positions, query, key,
                                                  head_size, cos_sin_cache,
-                                                 is_neox, mrope_section)
+                                                 is_neox, mrope_section,
+                                                 mrope_interleaved)
 
 
 def deepseek_scaling_rope(
@@ -274,10 +276,11 @@ def concat_and_cache_mla(
     slot_mapping: torch.Tensor,
     kv_cache_dtype: str,
     scale: torch.Tensor,
+    skip_scale: bool = False,
 ) -> None:
     torch.ops._C_cache_ops.concat_and_cache_mla(kv_c, k_pe, kv_cache,
                                                 slot_mapping, kv_cache_dtype,
-                                                scale)
+                                                scale, skip_scale)
 
 
 def gather_cache(src_cache: torch.Tensor,
@@ -288,6 +291,48 @@ def gather_cache(src_cache: torch.Tensor,
                  seq_starts: Optional[torch.Tensor] = None) -> None:
     torch.ops._C_cache_ops.gather_cache(src_cache, dst, block_table,
                                         cu_seq_lens, batch_size, seq_starts)
+
+
+def cp_gather_cache(src_cache: torch.Tensor,
+                    dst: torch.Tensor,
+                    block_table: torch.Tensor,
+                    cu_seq_lens: torch.Tensor,
+                    batch_size: int,
+                    seq_starts: Optional[torch.Tensor] = None) -> None:
+    torch.ops._C_cache_ops.cp_gather_cache(src_cache, dst, block_table,
+                                          cu_seq_lens, batch_size, seq_starts)
+
+
+def cp_gather_and_upconvert_fp8_kv_cache(
+    src_cache: torch.Tensor,
+    dst: torch.Tensor,
+    block_table: torch.Tensor,
+    workspace_starts: torch.Tensor,
+    batch_size: int,
+    seq_starts: Optional[torch.Tensor] = None,
+) -> None:
+    torch.ops._C_cache_ops.cp_gather_and_upconvert_fp8_kv_cache(
+        src_cache, dst, block_table, workspace_starts, batch_size, seq_starts)
+
+
+def dequantize_and_gather_k_cache(
+    out: torch.Tensor,
+    k_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: Optional[torch.Tensor],
+    block_table: torch.Tensor,
+    block_size: int,
+    offset: int,
+) -> None:
+    torch.ops._C_cache_ops.dequantize_and_gather_k_cache(
+        out,
+        k_cache,
+        seq_lens,
+        gather_lens,
+        block_table,
+        block_size,
+        offset,
+    )
 
 
 def indexer_k_quant_and_cache(k: torch.Tensor, kv_cache: torch.Tensor,
@@ -407,6 +452,19 @@ def per_token_group_quant_mxfp4(input: torch.Tensor,
                                              group_size, eps)
 
 
+def silu_and_mul_per_token_group_quant_mxfp4(
+        input: torch.Tensor,
+        output_q: torch.Tensor,
+        output_s: torch.Tensor,
+        group_size: int = 32,
+        eps: float = 1e-10,
+        expert_scale_desc: Optional[torch.Tensor] = None,
+        swiglu_limit: Optional[float] = None) -> None:
+    torch.ops._C.silu_and_mul_per_token_group_quant_mxfp4(
+        input, output_q, output_s, group_size, eps, expert_scale_desc,
+        swiglu_limit)
+
+
 def swigluoai_and_mul(
     out: torch.Tensor,
     input: torch.Tensor,
@@ -429,6 +487,18 @@ def swiglustep_and_mul(
 ) -> None:
     """SwiGLU-step and Mul activation function."""
     torch.ops._C.swiglustep_and_mul(out, input, limit)
+
+
+def silu_and_mul_with_clamp(
+    out: torch.Tensor,
+    input: torch.Tensor,
+    limit: float,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+) -> None:
+    """Clamped SwiGLU over the split layout gate=input[..., :d],
+    up=input[..., d:]."""
+    torch.ops._C.silu_and_mul_with_clamp(out, input, limit, alpha, beta)
 
 
 # onednn gemm
@@ -580,6 +650,7 @@ def moe_align_block_size(
     experts_ids: torch.Tensor,
     num_tokens_post_pad: torch.Tensor,
     expert_map: torch.Tensor | None = None,
+    scatter_idx: torch.Tensor | None = None,
 ) -> None:
     torch.ops._moe_C.moe_align_block_size(
         topk_ids,
@@ -589,6 +660,7 @@ def moe_align_block_size(
         experts_ids,
         num_tokens_post_pad,
         expert_map,
+        scatter_idx,
     )
 
 
@@ -714,6 +786,8 @@ def topk_softplus_sqrt(
     input_ids: Optional[torch.Tensor] = None,
     tid2eid: Optional[torch.Tensor] = None,
     is_padding: Optional[torch.Tensor] = None,
+    bias_vl: Optional[torch.Tensor] = None,
+    image_sentinel_lo: int = 0,
 ) -> None:
     torch.ops._moe_C.topk_softplus_sqrt(
         topk_weights,
@@ -726,6 +800,8 @@ def topk_softplus_sqrt(
         input_ids,
         tid2eid,
         is_padding,
+        bias_vl,
+        image_sentinel_lo,
     )
 
 
@@ -766,4 +842,30 @@ def topk_per_row_decode(
         logits.stride(0),
         logits.stride(1),
         top_k,
+    )
+
+
+def ngram_compute_n_gram_ids(
+    ne_n: int,
+    ne_k: int,
+    ne_weights: torch.Tensor,
+    ne_mods: torch.Tensor,
+    exclusive_ne_embedder_size_sums: torch.Tensor,
+    exclusive_req_len_sums: torch.Tensor,
+    ne_token_table: torch.Tensor,
+    row_indices: torch.Tensor,
+    column_starts: torch.Tensor,
+    n_gram_ids: torch.Tensor,
+) -> None:
+    torch.ops._C.ngram_compute_n_gram_ids(
+        ne_n,
+        ne_k,
+        ne_weights,
+        ne_mods,
+        exclusive_ne_embedder_size_sums,
+        exclusive_req_len_sums,
+        ne_token_table,
+        row_indices,
+        column_starts,
+        n_gram_ids,
     )

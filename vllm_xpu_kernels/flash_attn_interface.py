@@ -25,14 +25,14 @@ _warned_missing_configs: set = set()
 
 # Speculative-decoding fast path.
 #
-# In speculative decoding every sequence in the batch issues the same small
-# number of query tokens (q_len = num_speculative_tokens + 1, e.g. 2/3/4). By
+# In speculative decoding each sequence issues a small number of query tokens,
+# potentially different across requests with adaptive verification. By
 # default such a batch (max_seqlen_q > 1) is routed to the chunk-prefill
 # kernel, which has no split-K parallelism over the KV dimension. With a long
 # KV cache and only a handful of query rows the GPU is heavily under-utilized,
 # so prefill is slow.
 #
-# Instead we reuse the split-K *decode* kernel: for a uniform, causal, paged
+# Instead we reuse the split-K *decode* kernel: for a causal, paged
 # batch we treat each (sequence, query-position) pair as an independent
 # single-token decode "sequence" and run the whole batch in one decode
 # launch. Query token ``j`` (0-indexed within the q_len window) attends
@@ -42,7 +42,7 @@ _warned_missing_configs: set = set()
 # exact (it matches the causal reference) and gets the decode path's split-K
 # parallelism.
 #
-# The path only triggers for small, uniform query lengths; larger uniform
+# The path only triggers for small query lengths; larger
 # query lengths keep using chunk-prefill (which reuses the shared KV tile
 # across the Q block, whereas the decode path rescans KV per query token).
 # The default threshold (16) stays within the measured win region across KV
@@ -71,18 +71,9 @@ def _spec_decode_varlen_fwd(
     window_size,
     softcap,
 ):
-    """Run the split-K decode kernel once for a speculative-decode batch.
-
-    Assumes a uniform query length: every sequence contributes the same
-    ``q_len`` consecutive query tokens, laid out as ``q[i * q_len + j]`` for
-    sequence ``i`` and position ``j``. Each (sequence, position) pair is
-    treated as an independent single-token decode "sequence", so the whole
-    batch runs in a single ``varlen_fwd`` launch. Returns the output tensor
-    (same row order as ``q``).
-    """
+    """Decode causal query rows, including empty requests and query padding."""
     batch = cu_seqlens_q.numel() - 1
-    q_len = q.shape[0] // batch
-    total = q.shape[0]  # batch * q_len
+    total = q.shape[0]
 
     # One decode query per (sequence, position) pair; the row order already
     # matches q, so the output needs no reordering.
@@ -90,17 +81,16 @@ def _spec_decode_varlen_fwd(
                                      dtype=torch.int32,
                                      device=q.device)
     dummy_cu_seqlens_k = torch.zeros_like(cu_seqlens_q_spec)
-    # Causal per-position KV length: query row i*q_len + j (position j within
-    # the q_len window of sequence i) attends to seqused_k[i] - (q_len-1-j)
-    # tokens.
-    pos = torch.arange(q_len, device=q.device, dtype=seqused_k.dtype)
-    seqused_k_spec = (seqused_k.view(batch, 1) -
-                      (q_len - 1 - pos).view(1, q_len)).clamp_(min=1).reshape(
-                          total).to(torch.int32)
-
-    # Expand the block table so each pseudo-sequence points at its parent
-    # sequence's blocks.
-    block_table_spec = block_table.repeat_interleave(q_len, dim=0)
+    positions = cu_seqlens_q_spec[:-1]
+    request_ids = torch.searchsorted(cu_seqlens_q[1:], positions,
+                                    right=True).clamp_(max=batch - 1)
+    query_ends = cu_seqlens_q[1:].index_select(0, request_ids)
+    is_padding = positions >= cu_seqlens_q[-1]
+    seqused_k_spec = (seqused_k.index_select(0, request_ids) -
+                     (query_ends - positions - 1)).clamp_(min=1).to(torch.int32)
+    seqused_k_spec.masked_fill_(is_padding, 1)
+    block_table_spec = block_table.index_select(0, request_ids)
+    block_table_spec.masked_fill_(is_padding[:, None], 0)
 
     out, _ = torch.ops._vllm_fa2_C.varlen_fwd(
         q,
@@ -133,7 +123,7 @@ def _spec_decode_varlen_fwd(
         None,  # splits_per_seq
         None,  # work_list
     )
-    return out
+    return out.masked_fill_(is_padding[:, None, None], 0)
 
 
 def maybe_contiguous(x):
@@ -155,8 +145,11 @@ def _normalize_descale_tensor(
 
     assert descale.dtype in (torch.float32, torch.bfloat16, torch.float16), \
         f"{name} must be a float32 or bfloat16 or float16 scalar tensor view"
-    assert descale.untyped_storage().nbytes() == descale.element_size(), \
-        f"{name} must be view of single scalar tensor"
+    # Same rule as is_single_value_broadcast_tensor in paged_decode_xe2.cpp.
+    # Do not look at the storage: the tensor may share it with other weights.
+    assert descale.numel() > 0 and all(
+        s == 0 for n, s in zip(descale.shape, descale.stride())
+        if n > 1), f"{name} must be view of single scalar tensor"
 
     if descale.dtype == torch.float32:
         return descale
@@ -331,7 +324,9 @@ def ref_paged_attn(query: torch.Tensor,
                    is_fp8kv: bool = False,
                    is_fp8_query: bool = False,
                    dtype: torch.dtype = torch.bfloat16,
-                   return_softmax_lse: bool = False):
+                   return_softmax_lse: bool = False,
+                   bidir_range: Optional[torch.Tensor] = None,
+                   bidir_clamp: bool = False):
     num_seqs = len(query_lens)
     block_tables = block_tables.cpu().numpy()
     if is_paged:
@@ -377,6 +372,18 @@ def ref_paged_attn(query: torch.Tensor,
         attn = torch.einsum("qhd,khd->hqk", q, k).float()
         empty_mask = torch.ones(query_len, kv_len).to(attn.device)
         mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
+        bidir_keep = None
+        if bidir_range is not None:
+            ranges = bidir_range[start_idx:start_idx + query_len].to(
+                attn.device)
+            q_pos = torch.arange(kv_len - query_len,
+                                 kv_len,
+                                 device=attn.device)
+            k_pos = torch.arange(kv_len, device=attn.device)
+            in_range = (ranges[:, 0] <= q_pos) & (q_pos <= ranges[:, 1])
+            bidir_keep = (in_range[:, None] & (k_pos >= ranges[:, :1]) &
+                          (k_pos <= ranges[:, 1:]))
+            mask &= ~bidir_keep
         if window_size_right > 0 or window_size_left > 0:
             if window_size_right < 0:
                 window_size_right = max(kv_lens)
@@ -389,7 +396,12 @@ def ref_paged_attn(query: torch.Tensor,
             mask_left = torch.triu(empty_mask,
                                    diagonal=kv_len - query_len -
                                    window_size_left).bool().logical_not()
-            mask_local = mask_right | mask_left
+            if bidir_keep is None:
+                mask_local = mask_right | mask_left
+            elif bidir_clamp:
+                mask_local = (mask_right & ~bidir_keep) | mask_left
+            else:
+                mask_local = (mask_right | mask_left) & ~bidir_keep
             attn.masked_fill_(mask_local, float("-inf"))
         if soft_cap is not None:
             attn = soft_cap * torch.tanh(attn / soft_cap)
@@ -453,6 +465,9 @@ def flash_attn_varlen_func(
     num_splits_kv: Optional[int] = None,
     is_mix_batch: bool = True,
     host_kv_lens: Optional[torch.Tensor] = None,
+    dynamic_causal: Optional[torch.Tensor] = None,
+    bidir_range: Optional[torch.Tensor] = None,
+    bidir_clamp: bool = False,
 ):
     """
     FlashAttention interface for variable-length sequences, with optional
@@ -476,6 +491,14 @@ def flash_attn_varlen_func(
             when using paged KV cache. This is forwarded to the underlying
             C++ FlashAttention op as its ``num_splits`` parameter; the split
             unit is KV blocks, not individual tokens or pages.
+        dynamic_causal: Optional int32 tensor with one entry per sequence.
+            Nonzero entries use causal masking and zero entries use
+            bidirectional attention. When provided, it overrides ``causal``.
+        bidir_range: Optional int32 ``[num_query_tokens, 2]`` tensor.
+            Row i holds the absolute inclusive key range containing query
+            token i, or ``(-1, -1)``. Queries in a range attend to every
+            key in that range.
+        bidir_clamp: Keep ranges inside the sliding window.
     """
     if host_kv_lens is not None:
         if seqused_k is not None:
@@ -492,6 +515,13 @@ def flash_attn_varlen_func(
     assert block_table is not None or cu_seqlens_k is not None, \
         "when block_table is disabled, cu_seqlens_k is needed"
 
+    if bidir_range is not None:
+        if not causal:
+            raise ValueError("bidir_range requires causal=True")
+        if dynamic_causal is not None:
+            raise ValueError(
+                "bidir_range cannot be combined with dynamic_causal")
+
     if softmax_scale is None:
         softmax_scale = q.shape[-1]**(-0.5)
     q_descale = _normalize_descale_tensor(q_descale, "q_descale")
@@ -504,6 +534,8 @@ def flash_attn_varlen_func(
     else:
         assert len(window_size) == 2
         real_window_size = (window_size[0], window_size[1])
+    if (dynamic_causal is not None and real_window_size[1] == 0):
+        real_window_size = (real_window_size[0], real_window_size[0])
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
 
     dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
@@ -519,36 +551,6 @@ def flash_attn_varlen_func(
                                            and v_descale is not None):
             raise NotImplementedError(
                 "FA2 only supports both KV cache descaled")
-
-        # Speculative-decoding fast path: redirect small, uniform, causal,
-        # paged query batches (q_len = num_speculative_tokens + 1) from the
-        # slow chunk-prefill kernel to the split-K decode kernel. See the
-        # comment on _SPEC_DECODE_MAX_QLEN above for the rationale.
-        batch = cu_seqlens_q.numel() - 1
-        is_uniform_qlen = (batch > 0 and q.shape[0] == batch * max_seqlen_q)
-        # TODO: We could also support the case where q_descale is not None.
-        if (block_table is not None and causal and not return_softmax_lse
-                and softcap == 0.0 and alibi_slopes is None and q_v is None
-                and q_descale is None and scheduler_metadata is None
-                and seqused_k is not None
-                and 1 < max_seqlen_q <= _SPEC_DECODE_MAX_QLEN
-                and is_uniform_qlen):
-            return _spec_decode_varlen_fwd(
-                q,
-                k,
-                v,
-                out,
-                cu_seqlens_q,
-                seqused_k,
-                block_table,
-                max_seqlen_k,
-                k_descale,
-                v_descale,
-                softmax_scale,
-                s_aux,
-                real_window_size,
-                softcap,
-            )
 
         # Compute per-seq splits and work_list on host, upload to device.
         # Only enable for decode (max_seqlen_q == 1) with paged KV cache,
@@ -584,6 +586,36 @@ def flash_attn_varlen_func(
                     device=q.device, non_blocking=True)
 
         try:
+            # Speculative-decoding fast path: redirect small, causal,
+            # paged query batches to the split-K decode kernel. See the
+            # comment on _SPEC_DECODE_MAX_QLEN above for the rationale.
+            batch = cu_seqlens_q.numel() - 1
+            # TODO: We could also support the case where q_descale is not None.
+            if (block_table is not None and causal and dynamic_causal is None
+                    and bidir_range is None
+                    and not return_softmax_lse and softcap == 0.0
+                    and alibi_slopes is None and q_v is None
+                    and q_descale is None and scheduler_metadata is None
+                    and seqused_k is not None
+                    and 1 < max_seqlen_q <= _SPEC_DECODE_MAX_QLEN
+                    and batch > 0 and q.shape[0] > 0):
+                return _spec_decode_varlen_fwd(
+                    q,
+                    k,
+                    v,
+                    out,
+                    cu_seqlens_q,
+                    seqused_k,
+                    block_table,
+                    max_seqlen_k,
+                    k_descale,
+                    v_descale,
+                    softmax_scale,
+                    s_aux,
+                    real_window_size,
+                    softcap,
+                )
+
             out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
                 q,
                 k,
@@ -616,9 +648,12 @@ def flash_attn_varlen_func(
                 is_mix_batch,
                 splits_per_seq_dev,
                 work_list_dev,
+                dynamic_causal,
+                bidir_range,
+                bidir_clamp,
             )
         except RuntimeError as e:
-            if "not compiled" not in str(e):
+            if "not compiled" not in str(e) or dynamic_causal is not None:
                 raise
             # Fallback to PyTorch reference implementation.
             # Emit the notice once per unique missing config and write
@@ -646,11 +681,18 @@ def flash_attn_varlen_func(
                 v_descale=v_descale,
                 s_aux=s_aux,
                 return_softmax_lse=return_softmax_lse,
+                bidir_range=bidir_range,
+                bidir_clamp=bidir_clamp,
             )
-            if out is not None:
-                out.copy_(fallback_out.reshape(out.shape))
-            else:
+            if out is None and fallback_out.shape[0] == q.shape[0]:
                 out = fallback_out
+            else:
+                if out is None:
+                    out = fallback_out.new_empty(
+                        (q.shape[0], *fallback_out.shape[1:]))
+                num_valid_tokens = fallback_out.shape[0]
+                out[:num_valid_tokens].copy_(fallback_out)
+                out[num_valid_tokens:].zero_()
     else:
         raise NotImplementedError("not support yet")
     return (out, softmax_lse) if return_softmax_lse else (out)
@@ -673,6 +715,8 @@ def _fallback_varlen_attn(
     v_descale: Optional[torch.Tensor] = None,
     s_aux: Optional[torch.Tensor] = None,
     return_softmax_lse: bool = False,
+    bidir_range: Optional[torch.Tensor] = None,
+    bidir_clamp: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """PyTorch reference fallback when XPU kernel is not compiled."""
     cu_q = cu_seqlens_q.cpu().tolist()
@@ -724,6 +768,8 @@ def _fallback_varlen_attn(
             is_fp8_query=is_fp8_query,
             dtype=compute_dtype,
             return_softmax_lse=return_softmax_lse,
+            bidir_range=bidir_range,
+            bidir_clamp=bidir_clamp,
         )
     else:
         cu_k = cu_seqlens_k.cpu().tolist()
@@ -750,6 +796,8 @@ def _fallback_varlen_attn(
             is_fp8_query=is_fp8_query,
             dtype=compute_dtype,
             return_softmax_lse=return_softmax_lse,
+            bidir_range=bidir_range,
+            bidir_clamp=bidir_clamp,
         )
 
     if return_softmax_lse:

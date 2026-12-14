@@ -23,7 +23,10 @@ void cutlass_chunk_prefill_interface(
     bool is_local,
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
-    std::optional<const at::Tensor>& is_prefill);
+    std::optional<const at::Tensor>& is_prefill,
+    std::optional<const at::Tensor>& dynamic_causal,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp);
 
 void cutlass_paged_decode_interface(
     sycl::queue& queue,

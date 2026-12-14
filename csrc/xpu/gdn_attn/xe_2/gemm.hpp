@@ -32,7 +32,7 @@
 
 #include <sycl/sycl.hpp>
 #include <cute/util/compat.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #include <cute/tensor.hpp>
 

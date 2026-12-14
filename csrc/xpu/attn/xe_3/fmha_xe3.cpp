@@ -164,14 +164,14 @@ void cutlass_chunk_prefill_impl(
       is_local,
       is_sink};
 
-  // softmax_lse output is only supported on the
-  // !Paged && !Local && !Sink specialization (template-constrained to
-  // keep kernel instantiation count bounded).
+  // Paged and non-paged chunk prefill support LSE for global attention
+  // without sinks. Local/Sink specializations remain disabled to keep the
+  // kernel matrix bounded.
   bool is_lse = softmax_lse.has_value();
   TORCH_CHECK(
-      !is_lse || (!is_paged && !is_local && !is_sink),
-      "softmax_lse output is only supported when is_paged=false, "
-      "is_local=false, is_sink=false");
+      !is_lse || (!is_local && !is_sink),
+      "chunk prefill softmax_lse output is only supported when "
+      "is_local=false and is_sink=false");
   if (is_lse) {
     args.softmax_lse = softmax_lse.value().data_ptr<float>();
     // softmax_lse is allocated as (num_heads_q, total_seqlen_q); stride
@@ -256,12 +256,11 @@ void cutlass_chunk_prefill_impl(
   // the fp8 MMAs. The output precision is independent of the fp8 inputs, so
   // carry it explicitly. q_scale/k_scale/v_scale are passed as device pointers
   // and fused inside the kernel (q_scale and k_scale into the softmax scale,
-  // v_scale as a post-loop output rescale), so the caller passes raw per-tensor
-  // scales.
+  // v_scale as a post-loop output rescale).
   if (is_fp8_q) {
     TORCH_CHECK(
-        head_size == 128,
-        "Full fp8 chunk_prefill only supports head dimension 128, got ",
+        head_size == 128 || head_size == 256,
+        "Full fp8 chunk_prefill only supports head dimension 128 or 256, got ",
         head_size,
         ".");
     TORCH_CHECK(
@@ -272,6 +271,9 @@ void cutlass_chunk_prefill_impl(
         out.scalar_type() == at::ScalarType::Half ||
             out.scalar_type() == at::ScalarType::BFloat16,
         "Full fp8 chunk_prefill output must be half or bfloat16.");
+    TORCH_CHECK(
+        k_scale.has_value() && v_scale.has_value(),
+        "Full fp8 chunk_prefill requires k_scale and v_scale.");
     cuQKType.o_type = aten_to_dtype(out);
   }
 
@@ -308,7 +310,7 @@ void cutlass_chunk_prefill_impl(
           is_local,
           is_sink,
           is_lse);
-    } else if (args.head_size <= HEAD_SIZE_LIMIT_1) {
+    } else if (args.head_size <= HEAD_SIZE_LIMIT_2) {
       policy_dispatch_func<chunk_policy_head96_b16>(
           queue,
           cuQKType,
@@ -318,7 +320,7 @@ void cutlass_chunk_prefill_impl(
           is_local,
           is_sink,
           is_lse);
-    } else if (args.head_size <= HEAD_SIZE_LIMIT_2) {
+    } else if (args.head_size <= HEAD_SIZE_LIMIT_3) {
       policy_dispatch_func<chunk_policy_head128_b16>(
           queue,
           cuQKType,
@@ -328,7 +330,7 @@ void cutlass_chunk_prefill_impl(
           is_local,
           is_sink,
           is_lse);
-    } else if (args.head_size <= HEAD_SIZE_LIMIT_3) {
+    } else if (args.head_size <= HEAD_SIZE_LIMIT_4) {
       policy_dispatch_func<chunk_policy_head192_b16>(
           queue,
           cuQKType,
@@ -338,7 +340,7 @@ void cutlass_chunk_prefill_impl(
           is_local,
           is_sink,
           is_lse);
-    } else if (args.head_size <= HEAD_SIZE_LIMIT_4) {
+    } else if (args.head_size <= HEAD_SIZE_LIMIT_5) {
       policy_dispatch_func<chunk_policy_head256_b16>(
           queue,
           cuQKType,
@@ -348,7 +350,7 @@ void cutlass_chunk_prefill_impl(
           is_local,
           is_sink,
           is_lse);
-    } else if (args.head_size <= HEAD_SIZE_LIMIT_5) {
+    } else if (args.head_size <= HEAD_SIZE_LIMIT_6) {
       policy_dispatch_func<chunk_policy_head512_b16>(
           queue,
           cuQKType,
@@ -364,19 +366,19 @@ void cutlass_chunk_prefill_impl(
   } else if (args.head_size <= HEAD_SIZE_LIMIT_0) {
     policy_dispatch_func<chunk_policy_head64>(
         queue, cuQKType, args, is_paged, is_causal, is_local, is_sink, is_lse);
-  } else if (args.head_size <= HEAD_SIZE_LIMIT_1) {
+  } else if (args.head_size <= HEAD_SIZE_LIMIT_2) {
     policy_dispatch_func<chunk_policy_head96>(
         queue, cuQKType, args, is_paged, is_causal, is_local, is_sink, is_lse);
-  } else if (args.head_size <= HEAD_SIZE_LIMIT_2) {
+  } else if (args.head_size <= HEAD_SIZE_LIMIT_3) {
     policy_dispatch_func<chunk_policy_head128>(
         queue, cuQKType, args, is_paged, is_causal, is_local, is_sink, is_lse);
-  } else if (args.head_size <= HEAD_SIZE_LIMIT_3) {
+  } else if (args.head_size <= HEAD_SIZE_LIMIT_4) {
     policy_dispatch_func<chunk_policy_head192>(
         queue, cuQKType, args, is_paged, is_causal, is_local, is_sink, is_lse);
-  } else if (args.head_size <= HEAD_SIZE_LIMIT_4) {
+  } else if (args.head_size <= HEAD_SIZE_LIMIT_5) {
     policy_dispatch_func<chunk_policy_head256>(
         queue, cuQKType, args, is_paged, is_causal, is_local, is_sink, is_lse);
-  } else if (args.head_size <= HEAD_SIZE_LIMIT_5) {
+  } else if (args.head_size <= HEAD_SIZE_LIMIT_6) {
     policy_dispatch_func<chunk_policy_head512>(
         queue, cuQKType, args, is_paged, is_causal, is_local, is_sink, is_lse);
   } else {

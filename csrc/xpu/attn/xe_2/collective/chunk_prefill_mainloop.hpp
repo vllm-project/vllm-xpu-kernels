@@ -39,7 +39,9 @@
 #include "cute/algorithm/gemm.hpp"
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/atom/mma_atom.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
+#include "csrc/xpu/attn/fmha_fusion.hpp"
+
+#include "block_2d_align.hpp"
 
 namespace cutlass::fmha {
 // Arch-tagged inline namespace: gives these definitions a mangled name
@@ -281,7 +283,9 @@ struct FMHAFwdMainloop<
       int seq_len,
       int full_tile_offset,
       int blk_local_l_safe,
-      int blk_local_r_safe) {
+      int blk_local_r_safe,
+      int row_lo,    // LocalMask: lane r holds the key interval
+      int row_hi) {  // [row_lo, row_hi] of subgroup row r
     using namespace sycl::ext::oneapi::this_work_item;
 
     // Short dimension names:
@@ -298,14 +302,23 @@ struct FMHAFwdMainloop<
     auto tile_shape_v =
         make_shape(get<1>(TileShapePV{}) * C<VTiles>{}, get<2>(TileShapePV{}));
 
-    /* Create proxy coordinate tensors for Q/K/P/V */
-    Tensor cQ = make_identity_tensor(Q_2D.shape());               // (q,d)
-    Tensor cK = make_identity_tensor(K_2D.shape());               // (k,d)
-    Tensor cV = make_identity_tensor(V_2D.shape());               // (v,k)
-    Tensor cP = make_identity_tensor(take<0, 2>(TileShapeQK{}));  // (q,k)
+    /* 64B-align the per-head block-2D surfaces (see block_2d_align.hpp) */
+    int x_shift_q, x_shift_k, x_shift_v;
+    auto Q_2D_al = align_block_2d_base<1>(Q_2D, x_shift_q);
+    auto K_2D_al = align_block_2d_base<1>(K_2D, x_shift_k);
+    auto V_2D_al = align_block_2d_base<0>(V_2D, x_shift_v);
 
-    auto K_2D_0 = K_2D;
-    auto V_2D_0 = V_2D;
+    /* Create proxy coordinate tensors for Q/K/P/V */
+    Tensor cQ =
+        make_shifted_identity_tensor<1>(Q_2D.shape(), x_shift_q);  // (q,d)
+    Tensor cK =
+        make_shifted_identity_tensor<1>(K_2D.shape(), x_shift_k);  // (k,d)
+    Tensor cV =
+        make_shifted_identity_tensor<0>(V_2D.shape(), x_shift_v);  // (v,k)
+    Tensor cP = make_identity_tensor(take<0, 2>(TileShapeQK{}));   // (q,k)
+
+    auto K_2D_0 = K_2D_al;
+    auto V_2D_0 = V_2D_al;
 
     // --- Xe 2D-block surface-height split
     // ------------------------------------- The Xe LSC 2D block-load descriptor
@@ -342,8 +355,9 @@ struct FMHAFwdMainloop<
         rows = 1;
       }
       return make_tensor(
-          K_2D.data() + int64_t(surf) * k_surf_shift,
-          make_layout(make_shape(rows, get<1>(K_2D.shape())), K_2D.stride()));
+          K_2D_al.data() + int64_t(surf) * k_surf_shift,
+          make_layout(
+              make_shape(rows, get<1>(K_2D_al.shape())), K_2D_al.stride()));
     };
     [[maybe_unused]] auto make_v_surface = [&](int surf) {
       int64_t rem = int64_t(v_cols_total) - int64_t(surf) * rows_per_surface;
@@ -352,8 +366,9 @@ struct FMHAFwdMainloop<
         cols = 1;
       }
       return make_tensor(
-          V_2D.data() + int64_t(surf) * v_surf_shift,
-          make_layout(make_shape(get<0>(V_2D.shape()), cols), V_2D.stride()));
+          V_2D_al.data() + int64_t(surf) * v_surf_shift,
+          make_layout(
+              make_shape(get<0>(V_2D_al.shape()), cols), V_2D_al.stride()));
     };
 
     if constexpr (has_large_surface) {
@@ -386,20 +401,22 @@ struct FMHAFwdMainloop<
       }
 
       K_2D_0 = make_tensor(
-          K_2D.data(),
+          K_2D_al.data(),
           make_layout(
-              make_shape(k_rows0, get<1>(K_2D.shape())), K_2D.stride()));
+              make_shape(k_rows0, get<1>(K_2D_al.shape())), K_2D_al.stride()));
       V_2D_0 = make_tensor(
-          V_2D.data(),
+          V_2D_al.data(),
           make_layout(
-              make_shape(get<0>(V_2D.shape()), v_cols0), V_2D.stride()));
+              make_shape(get<0>(V_2D_al.shape()), v_cols0), V_2D_al.stride()));
 
-      cK = make_identity_tensor(make_shape(
-          PagedKV ? rows_per_surface : k_rows_total,
-          get<1>(K_2D.shape())));  // (k,d)
-      cV = make_identity_tensor(make_shape(
-          get<0>(V_2D.shape()),
-          PagedKV ? rows_per_surface : v_cols_total));  // (v,k)
+      cK = make_shifted_identity_tensor<1>(
+          make_shape(
+              PagedKV ? rows_per_surface : k_rows_total, get<1>(K_2D.shape())),
+          x_shift_k);  // (k,d)
+      cV = make_shifted_identity_tensor<0>(
+          make_shape(
+              get<0>(V_2D.shape()), PagedKV ? rows_per_surface : v_cols_total),
+          x_shift_v);  // (v,k)
     }
 
     /* Partition global tensors into workgroup tiles */
@@ -419,7 +436,7 @@ struct FMHAFwdMainloop<
         Step<X, _1, _1>{});  // (v,k,VV,K)
 
     /* Create global -> register copies */
-    TiledCopyQ copy_q{Q_2D};
+    TiledCopyQ copy_q{Q_2D_al};
     TiledCopyK copy_k{K_2D_0};
     TiledCopyV copy_v{V_2D_0};
 
@@ -517,8 +534,12 @@ struct FMHAFwdMainloop<
         prefetch_v =
             make_block_2d_prefetch<SGPerWG::value>(tile_shape_v, V_2D_n);
 
-        Tensor cK_n = make_identity_tensor(K_2D_n.shape());  // (k,d)
-        Tensor cV_n = make_identity_tensor(V_2D_n.shape());  // (v,k)
+        Tensor cK_n = make_shifted_identity_tensor<1>(
+            make_shape(get<0>(K_2D_n.shape()), get<1>(K_2D.shape())),
+            x_shift_k);  // (k,d)
+        Tensor cV_n = make_shifted_identity_tensor<0>(
+            make_shape(get<0>(V_2D.shape()), get<1>(V_2D_n.shape())),
+            x_shift_v);  // (v,k)
 
         Tensor gK_n = local_tile(
             cK_n,
@@ -629,23 +650,25 @@ struct FMHAFwdMainloop<
           tSrS(i) = sycl::fmin(tSrS(i), broadcast<1>(k_rem_mask, tSrS, i));
         }
       }
-      /* Local masking */
+      /* Local masking: row j keeps keys [lo_j, hi_j] */
       if constexpr (LocalMask) {
         const bool need_left = (K < blk_local_l_safe);
         const bool need_right = (K > blk_local_r_safe);
         if (need_left || need_right) {
-          Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
-          Tensor gP = local_tile(
-              cPgP, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), K));
-          auto cS_thread = thr_mma_qk.partition_C(gP);
+          constexpr int n_reps = tile_k / intel::sg_size;
+          constexpr int elems_per_n = tSrS.size() / n_reps;
+          auto sg = get_sub_group();
+          int const k_base = K * tile_k + lane_id;
           CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < tSrS.size(); ++i) {
-            int row_idx = get<0>(cS_thread(i));
-            int col_idx = get<1>(cS_thread(i)) - full_tile_offset;
-            bool left_mask = col_idx < row_idx - params.local_left;
-            bool right_mask = col_idx > row_idx + params.local_right;
-            if (left_mask || right_mask) {
-              tSrS(i) = ElementS(-INFINITY);
+          for (int j = 0; j < elems_per_n; j++) {
+            int const lo_j = group_broadcast(sg, row_lo, j);
+            int const hi_j = group_broadcast(sg, row_hi, j);
+            CUTLASS_PRAGMA_UNROLL
+            for (int n = 0; n < n_reps; n++) {
+              int const col = k_base + n * intel::sg_size;
+              if (col < lo_j || col > hi_j) {
+                tSrS(n * elems_per_n + j) = ElementS(-INFINITY);
+              }
             }
           }
         }
@@ -941,14 +964,23 @@ struct DecodeFwdMainloop<
     auto tile_shape_v =
         make_shape(get<1>(TileShapePV{}) * C<VTiles>{}, get<2>(TileShapePV{}));
 
-    /* Create proxy coordinate tensors for Q/K/P/V */
-    Tensor cQ = make_identity_tensor(Q_2D.shape());               // (q,d)
-    Tensor cK = make_identity_tensor(K_2D.shape());               // (k,d)
-    Tensor cV = make_identity_tensor(V_2D.shape());               // (v,k)
-    Tensor cP = make_identity_tensor(take<0, 2>(TileShapeQK{}));  // (q,k)
+    /* 64B-align the per-head block-2D surfaces (see block_2d_align.hpp) */
+    int x_shift_q, x_shift_k, x_shift_v;
+    auto Q_2D_al = align_block_2d_base<1>(Q_2D, x_shift_q);
+    auto K_2D_al = align_block_2d_base<1>(K_2D, x_shift_k);
+    auto V_2D_al = align_block_2d_base<0>(V_2D, x_shift_v);
 
-    auto K_2D_0 = K_2D;
-    auto V_2D_0 = V_2D;
+    /* Create proxy coordinate tensors for Q/K/P/V */
+    Tensor cQ =
+        make_shifted_identity_tensor<1>(Q_2D.shape(), x_shift_q);  // (q,d)
+    Tensor cK =
+        make_shifted_identity_tensor<1>(K_2D.shape(), x_shift_k);  // (k,d)
+    Tensor cV =
+        make_shifted_identity_tensor<0>(V_2D.shape(), x_shift_v);  // (v,k)
+    Tensor cP = make_identity_tensor(take<0, 2>(TileShapeQK{}));   // (q,k)
+
+    auto K_2D_0 = K_2D_al;
+    auto V_2D_0 = V_2D_al;
 
     // --- Xe 2D-block surface-height split
     // ------------------------------------- The Xe LSC 2D block-load descriptor
@@ -986,8 +1018,9 @@ struct DecodeFwdMainloop<
         rows = 1;
       }
       return make_tensor(
-          K_2D.data() + int64_t(surf) * k_surf_shift,
-          make_layout(make_shape(rows, get<1>(K_2D.shape())), K_2D.stride()));
+          K_2D_al.data() + int64_t(surf) * k_surf_shift,
+          make_layout(
+              make_shape(rows, get<1>(K_2D_al.shape())), K_2D_al.stride()));
     };
     [[maybe_unused]] auto make_v_surface = [&](int surf) {
       int64_t rem = int64_t(v_cols_total) - int64_t(surf) * rows_per_surface;
@@ -996,8 +1029,9 @@ struct DecodeFwdMainloop<
         cols = 1;
       }
       return make_tensor(
-          V_2D.data() + int64_t(surf) * v_surf_shift,
-          make_layout(make_shape(get<0>(V_2D.shape()), cols), V_2D.stride()));
+          V_2D_al.data() + int64_t(surf) * v_surf_shift,
+          make_layout(
+              make_shape(get<0>(V_2D_al.shape()), cols), V_2D_al.stride()));
     };
 
     if constexpr (has_large_surface) {
@@ -1030,20 +1064,22 @@ struct DecodeFwdMainloop<
       }
 
       K_2D_0 = make_tensor(
-          K_2D.data(),
+          K_2D_al.data(),
           make_layout(
-              make_shape(k_rows0, get<1>(K_2D.shape())), K_2D.stride()));
+              make_shape(k_rows0, get<1>(K_2D_al.shape())), K_2D_al.stride()));
       V_2D_0 = make_tensor(
-          V_2D.data(),
+          V_2D_al.data(),
           make_layout(
-              make_shape(get<0>(V_2D.shape()), v_cols0), V_2D.stride()));
+              make_shape(get<0>(V_2D_al.shape()), v_cols0), V_2D_al.stride()));
 
-      cK = make_identity_tensor(make_shape(
-          PagedKV ? rows_per_surface : k_rows_total,
-          get<1>(K_2D.shape())));  // (k,d)
-      cV = make_identity_tensor(make_shape(
-          get<0>(V_2D.shape()),
-          PagedKV ? rows_per_surface : v_cols_total));  // (v,k)
+      cK = make_shifted_identity_tensor<1>(
+          make_shape(
+              PagedKV ? rows_per_surface : k_rows_total, get<1>(K_2D.shape())),
+          x_shift_k);  // (k,d)
+      cV = make_shifted_identity_tensor<0>(
+          make_shape(
+              get<0>(V_2D.shape()), PagedKV ? rows_per_surface : v_cols_total),
+          x_shift_v);  // (v,k)
     }
 
     /* Partition global tensors into workgroup tiles */
@@ -1063,7 +1099,7 @@ struct DecodeFwdMainloop<
         Step<X, _1, _1>{});  // (v,k,VV,K)
 
     /* Create global -> register copies */
-    TiledCopyQ copy_q{Q_2D};
+    TiledCopyQ copy_q{Q_2D_al};
     TiledCopyK copy_k{K_2D_0};
     TiledCopyV copy_v{V_2D_0};
 
@@ -1149,8 +1185,12 @@ struct DecodeFwdMainloop<
         prefetch_v =
             make_block_2d_prefetch<SGPerWG::value>(tile_shape_v, V_2D_n);
 
-        Tensor cK_n = make_identity_tensor(K_2D_n.shape());  // (k,d)
-        Tensor cV_n = make_identity_tensor(V_2D_n.shape());  // (v,k)
+        Tensor cK_n = make_shifted_identity_tensor<1>(
+            make_shape(get<0>(K_2D_n.shape()), get<1>(K_2D.shape())),
+            x_shift_k);  // (k,d)
+        Tensor cV_n = make_shifted_identity_tensor<0>(
+            make_shape(get<0>(V_2D.shape()), get<1>(V_2D_n.shape())),
+            x_shift_v);  // (v,k)
 
         Tensor gK_n = local_tile(
             cK_n,

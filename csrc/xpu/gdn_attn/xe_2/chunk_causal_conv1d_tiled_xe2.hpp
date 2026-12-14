@@ -43,7 +43,7 @@ struct chunk_causal_conv1d_tiled_kernel {
       const T* conv_weights,
       const T* conv_bias,
       T* conv_states,
-      const int conv_states_stride_0,
+      const ConvStateStrides conv_states_strides,
       T* conv_states_tmp,
       int* query_start_loc,
       int* cache_indices,
@@ -60,7 +60,9 @@ struct chunk_causal_conv1d_tiled_kernel {
       const int& conv_elems,
       const int& num_virtual_tokens,
       char* slm_data,
-      const bool fuse_l2norm)
+      const bool fuse_l2norm,
+      const int* checkpoint_offsets = nullptr,
+      const int* checkpoint_state_indices = nullptr)
       : q_out(q_out),
         k_out(k_out),
         v_out(v_out),
@@ -72,7 +74,7 @@ struct chunk_causal_conv1d_tiled_kernel {
         conv_weights(conv_weights),
         conv_bias(conv_bias),
         conv_states(conv_states),
-        conv_states_stride_0(conv_states_stride_0),
+        conv_states_strides(conv_states_strides),
         conv_states_tmp(conv_states_tmp),
         query_start_loc(query_start_loc),
         cache_indices(cache_indices),
@@ -89,7 +91,9 @@ struct chunk_causal_conv1d_tiled_kernel {
         conv_elems(conv_elems),
         num_virtual_tokens(num_virtual_tokens),
         slm_data(slm_data),
-        fuse_l2norm(fuse_l2norm) {}
+        fuse_l2norm(fuse_l2norm),
+        checkpoint_offsets(checkpoint_offsets),
+        checkpoint_state_indices(checkpoint_state_indices) {}
 
   inline int lookup(int t) const { return token_indx ? token_indx[t] : t; }
 
@@ -207,7 +211,7 @@ struct chunk_causal_conv1d_tiled_kernel {
     }
 
     int states_id = cache_indices[batch_id];
-    if (states_id == pad_slot_id) {
+    if (states_id <= pad_slot_id) {
       return;
     }
 
@@ -217,7 +221,8 @@ struct chunk_causal_conv1d_tiled_kernel {
     const bool has_init_conv_states =
         (has_initial_state == nullptr ||
          (has_initial_state != nullptr && has_initial_state[batch_id]));
-    T* conv_states_ptr = conv_states + states_id * conv_states_stride_0;
+    T* conv_states_ptr = conv_states + static_cast<int64_t>(states_id) *
+                                           conv_states_strides.slot;
 
     // ========================================================================
     // Phase 1: COOPERATIVE load of (TileT + Width - 1) tokens into SLM
@@ -301,8 +306,8 @@ struct chunk_causal_conv1d_tiled_kernel {
           if (has_init_conv_states && state_row >= 0 && state_row < Width - 1) {
 #pragma unroll
             for (int e = 0; e < elems_per_item; ++e) {
-              vals[e] =
-                  conv_states_ptr[state_row * conv_elems + reordered_feat + e];
+              vals[e] = conv_states_ptr[conv_states_strides.offset(
+                  state_row, reordered_feat + e)];
             }
           } else {
 #pragma unroll
@@ -582,14 +587,39 @@ struct chunk_causal_conv1d_tiled_kernel {
         }
       }
     } else if (seq_len == 1) {
-      T* st = conv_states + states_id * conv_states_stride_0;
+      T* st = conv_states +
+              static_cast<int64_t>(states_id) * conv_states_strides.slot;
 #pragma unroll
       for (int i = 0; i < Width - 1; ++i) {
         int slot = i + 1;
 #pragma unroll
         for (int e = 0; e < elems_per_item; ++e) {
-          st[i * conv_elems + reordered_feat + e] =
+          st[conv_states_strides.offset(i, reordered_feat + e)] =
               slm_input[slot * feats_per_wg + local_feat + e];
+        }
+      }
+    }
+
+    // The tile holding the token that ends an internal prefill checkpoint
+    // writes that token's conv window into the checkpoint slot.
+    if (checkpoint_offsets != nullptr && seq_len > 1) {
+      const int ckpt_offset = checkpoint_offsets[batch_id];
+      const int ckpt_states_id = checkpoint_state_indices[batch_id];
+      const int ckpt_token = ckpt_offset - 1;
+      if (ckpt_offset > 0 && ckpt_states_id > pad_slot_id &&
+          ckpt_token >= tile_start_in_seq &&
+          ckpt_token < tile_start_in_seq + tile_tokens) {
+        T* st = conv_states +
+                static_cast<int64_t>(ckpt_states_id) * conv_states_strides.slot;
+        const int ckpt_slot = (ckpt_token - tile_start_in_seq) + (Width - 1);
+#pragma unroll
+        for (int i = 0; i < Width - 1; ++i) {
+          int slot = ckpt_slot - (Width - 2) + i;
+#pragma unroll
+          for (int e = 0; e < elems_per_item; ++e) {
+            st[conv_states_strides.offset(i, reordered_feat + e)] =
+                slm_input[slot * feats_per_wg + local_feat + e];
+          }
         }
       }
     }
@@ -607,7 +637,7 @@ struct chunk_causal_conv1d_tiled_kernel {
   const T* conv_weights;
   const T* conv_bias;
   T* conv_states;
-  const int conv_states_stride_0;
+  const ConvStateStrides conv_states_strides;
   T* conv_states_tmp;
   const int32_t* query_start_loc;
   const int* cache_indices;
@@ -625,6 +655,8 @@ struct chunk_causal_conv1d_tiled_kernel {
   const int num_virtual_tokens;
   char* slm_data;
   const bool fuse_l2norm;
+  const int* checkpoint_offsets;
+  const int* checkpoint_state_indices;
 };
 
 template <typename T, int Width, int TileT, bool ReorderInput>
@@ -641,7 +673,7 @@ void tiled_kernel_launcher(
     const T* conv_weights,
     const T* conv_bias,
     T* conv_states,
-    const int conv_states_stride_0,
+    const ConvStateStrides conv_states_strides,
     T* conv_states_tmp,
     int* query_start_loc,
     int* cache_indices,
@@ -661,7 +693,9 @@ void tiled_kernel_launcher(
     const int& conv_elems,
     const int& num_prefills,
     const int& num_decodes,
-    const bool fuse_l2norm) {
+    const bool fuse_l2norm,
+    const int* checkpoint_offsets,
+    const int* checkpoint_state_indices) {
   // Note: z_out, b_out, a_out, mixed_ba are passed through to the
   // ZBA reorder kernel below, not to the tiled conv1d kernel itself.
   using KERNEL_MAIN =
@@ -690,7 +724,7 @@ void tiled_kernel_launcher(
           conv_weights,
           conv_bias,
           conv_states,
-          conv_states_stride_0,
+          conv_states_strides,
           conv_states_tmp,
           query_start_loc,
           cache_indices,
@@ -707,7 +741,9 @@ void tiled_kernel_launcher(
           conv_elems,
           num_virtual_tokens,
           slm_ptr,
-          fuse_l2norm);
+          fuse_l2norm,
+          checkpoint_offsets,
+          checkpoint_state_indices);
       task(item);
     });
   });
@@ -720,7 +756,7 @@ void tiled_kernel_launcher(
     queue.submit([&](sycl::handler& cgh) {
       KERNEL_UPDATE task(
           conv_states,
-          conv_states_stride_0,
+          conv_states_strides,
           conv_states_tmp,
           cache_indices,
           Width,
@@ -755,7 +791,9 @@ void chunk_causal_conv1d_tiled_xe2(
     const bool reorder_input,
     const int* token_indx = nullptr,
     int num_actual_tokens_override = -1,
-    const bool fuse_l2norm = false) {
+    const bool fuse_l2norm = false,
+    const int* checkpoint_offsets = nullptr,
+    const int* checkpoint_state_indices = nullptr) {
   if (num_prefills == 0 && num_decodes == 0) {
     return;
   }
@@ -772,7 +810,8 @@ void chunk_causal_conv1d_tiled_xe2(
   const int qkvz_elems = mixed_qkvz.size(1);
   const int conv_elems = conv_weights.size(0);
   const int width = conv_weights.size(1);
-  const int conv_states_stride_0 = conv_states.stride(0);
+  const ConvStateStrides conv_states_strides =
+      get_conv_state_strides(conv_states, conv_elems, width);
 
   // Upper bound on tile count: each token can start a new tile at worst,
   // plus each batch boundary can add one partial tile. The kernel handles
@@ -807,7 +846,7 @@ void chunk_causal_conv1d_tiled_xe2(
           ? reinterpret_cast<scalar_t*>(conv_bias->data_ptr())     \
           : nullptr,                                               \
       reinterpret_cast<scalar_t*>(conv_states.data_ptr()),         \
-      conv_states_stride_0,                                        \
+      conv_states_strides,                                         \
       reinterpret_cast<scalar_t*>(conv_states_tmp.data_ptr()),     \
       reinterpret_cast<int*>(query_start_loc.data_ptr()),          \
       reinterpret_cast<int*>(cache_indices.data_ptr()),            \
@@ -829,7 +868,9 @@ void chunk_causal_conv1d_tiled_xe2(
       conv_elems,                                                  \
       num_prefills,                                                \
       num_decodes,                                                 \
-      fuse_l2norm);
+      fuse_l2norm,                                                 \
+      checkpoint_offsets,                                          \
+      checkpoint_state_indices);
 
 #define TILED_WIDTH_DISPATCH(scalar_t, width, reorder_input) \
   switch (width) {                                           \

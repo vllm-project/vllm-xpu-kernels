@@ -34,14 +34,6 @@ envs = load_module_from_path('envs', os.path.join(ROOT_DIR, 'tools',
 VLLM_TARGET_DEVICE = envs.VLLM_TARGET_DEVICE
 
 
-def is_sccache_available() -> bool:
-    return which("sccache") is not None
-
-
-def is_ccache_available() -> bool:
-    return which("ccache") is not None
-
-
 def is_ninja_available() -> bool:
     return which("ninja") is not None
 
@@ -163,16 +155,11 @@ class cmake_build_ext(build_ext):
         if verbose:
             cmake_args += ['-DCMAKE_VERBOSE_MAKEFILE=ON']
 
-        if is_sccache_available():
-            cmake_args += [
-                '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
-                '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache',
-            ]
-        elif is_ccache_available():
-            cmake_args += [
-                '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
-                '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
-            ]
+        compiler_cache = envs.get_compiler_cache()
+        cmake_args += [
+            f'-DCMAKE_C_COMPILER_LAUNCHER={compiler_cache}',
+            f'-DCMAKE_CXX_COMPILER_LAUNCHER={compiler_cache}',
+        ]
 
         # Pass the python executable to cmake so it can find an exact
         # match.
@@ -187,7 +174,6 @@ class cmake_build_ext(build_ext):
         _kernel_options = [
             "BUILD_SYCL_TLA_KERNELS",
             "VLLM_XPU_ENABLE_XE2",
-            "VLLM_XPU_ENABLE_XE_DEFAULT",
             "BASIC_KERNELS_ENABLED",
             "FA2_KERNELS_ENABLED",
             "MOE_KERNELS_ENABLED",
@@ -196,6 +182,7 @@ class cmake_build_ext(build_ext):
             "XPU_SPECIFIC_KERNELS_ENABLED",
             "XPUMEM_ALLOCATOR_ENABLED",
             "VLLM_XPU_ENABLE_ONEDNN",
+            "BUILD_QUANT_ASM_XE3",
         ]
         for opt in _kernel_options:
             cmake_args.append('-D{}={}'.format(
@@ -503,7 +490,7 @@ if envs.VLLM_USE_PRECOMPILED:
     print(f"version: get_vllm_version()={get_vllm_version()}")
     wheel_location = os.getenv(
         "VLLM_PRECOMPILED_WHEEL_LOCATION",
-        f"./vllm_xpu_kernels-{get_vllm_version()}-cp312-cp312-linux_x86_64.whl"
+        f"./vllm_xpu_kernels-{get_vllm_version()}-cp38-abi3-linux_x86_64.whl"
     )
     if wheel_location is not None:
         wheel_url = wheel_location
@@ -555,6 +542,15 @@ ext_modules = []
 # Only include libraries whose cmake targets will actually be built, based on
 # the architecture and TLA kernel options.
 additional_libraries = {}
+# Xe3-only companion libraries are built independently of the SYCL-TLA kernels;
+# keep these conditions in sync with add_xe3_companion_library in
+# CMakeLists.txt.
+if (_is_enabled("VLLM_XPU_ENABLE_XE3P", default="ON")
+        and _is_enabled("BUILD_QUANT_ASM_XE3")):
+    if _is_enabled("BASIC_KERNELS_ENABLED"):
+        additional_libraries["quant_asm_xe_3"] = ""
+    if _is_enabled("XPU_SPECIFIC_KERNELS_ENABLED"):
+        additional_libraries["inv_rope_asm_xe_3"] = ""
 if _is_enabled("BUILD_SYCL_TLA_KERNELS"):
     if _is_enabled("VLLM_XPU_ENABLE_XE2"):
         if _is_enabled("FA2_KERNELS_ENABLED"):
@@ -571,15 +567,12 @@ if _is_enabled("BUILD_SYCL_TLA_KERNELS"):
         if _is_enabled("MOE_KERNELS_ENABLED"):
             additional_libraries["grouped_gemm_xe_2"] = (
                 "/csrc/xpu/grouped_gemm/xe_2")
-    # Attention-only XE3 upstreaming: the XE3 grouped_gemm / quant_asm
-    # components are intentionally not wired here.
-    if _is_enabled("VLLM_XPU_ENABLE_XE3P", default="ON") and _is_enabled(
-            "FA2_KERNELS_ENABLED"):
-        additional_libraries["attn_kernels_xe_3"] = "/csrc/xpu/attn/xe_3"
-    if _is_enabled("VLLM_XPU_ENABLE_XE_DEFAULT") and _is_enabled(
-            "MOE_KERNELS_ENABLED"):
-        additional_libraries["grouped_gemm_xe_default"] = (
-            "/csrc/xpu/grouped_gemm/xe_default")
+    if _is_enabled("VLLM_XPU_ENABLE_XE3P", default="ON"):
+        if _is_enabled("FA2_KERNELS_ENABLED"):
+            additional_libraries["attn_kernels_xe_3"] = "/csrc/xpu/attn/xe_3"
+        if _is_enabled("MOE_KERNELS_ENABLED"):
+            additional_libraries["grouped_gemm_xe_3"] = (
+                "/csrc/xpu/grouped_gemm/xe_3")
 
 if _build_custom_ops():
     if _is_enabled("BASIC_KERNELS_ENABLED"):
@@ -605,4 +598,5 @@ setup(
     ext_modules=ext_modules,
     cmdclass=cmdclass,
     package_data=package_data,
+    options={"bdist_wheel": {"py_limited_api": "cp38"}},
 )

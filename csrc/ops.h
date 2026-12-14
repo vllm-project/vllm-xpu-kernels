@@ -127,14 +127,17 @@ void silu_and_mul_per_block_quant(
     int64_t group_size,
     std::optional<torch::Tensor> scale_ub,
     bool is_scale_transposed,
-    bool scale_ue8m0);
+    bool scale_ue8m0,
+    std::optional<torch::Tensor> expert_scale_desc,
+    std::optional<double> swiglu_limit);
 
 void silu_and_mul_mxfp4_quant(
     torch::Tensor& out,
     torch::Tensor const& input,
     torch::Tensor& scales,
     int64_t group_size,
-    double eps);
+    double eps,
+    std::optional<double> swiglu_limit);
 
 void mul_and_silu(torch::Tensor& out, torch::Tensor& input);
 
@@ -202,7 +205,8 @@ void concat_and_cache_mla(
     torch::Tensor& kv_cache,
     torch::Tensor& slot_mapping,
     const std::string& kv_cache_dtype,
-    torch::Tensor& scale);
+    torch::Tensor& scale,
+    bool skip_scale);
 
 void gather_cache(
     torch::Tensor const& src_cache,    // [NUM_BLOCKS, BLOCK_SIZE, ENTRIES...]
@@ -211,6 +215,33 @@ void gather_cache(
     torch::Tensor const& cu_seq_lens,  // [BATCH+1]
     int64_t batch_size,
     std::optional<torch::Tensor> seq_starts = std::nullopt);
+
+void cp_gather_cache(
+    torch::Tensor const& src_cache,
+    torch::Tensor const& dst,
+    torch::Tensor const& block_table,
+    torch::Tensor const& cu_seq_lens,
+    int64_t batch_size,
+    std::optional<torch::Tensor> seq_starts = std::nullopt);
+
+void cp_gather_and_upconvert_fp8_kv_cache(
+    torch::Tensor const& src_cache,         // [NUM_BLOCKS, BLOCK_SIZE, 656]
+    torch::Tensor const& dst,               // [TOT_TOKENS, 576]
+    torch::Tensor const& block_table,       // [BATCH, BLOCK_INDICES]
+    torch::Tensor const& workspace_starts,  // [BATCH]
+    int64_t batch_size,
+    std::optional<torch::Tensor> seq_starts = std::nullopt,
+    std::optional<torch::Tensor> host_cache = std::nullopt,
+    std::optional<torch::Tensor> host_row_ids = std::nullopt,
+    std::optional<torch::Tensor> device_row_ids = std::nullopt);
+void dequantize_and_gather_k_cache(
+    torch::Tensor& out,             // [batch, max_tokens, 512]
+    torch::Tensor const& k_cache,   // [num_blocks, block_bytes] uint8
+    torch::Tensor const& seq_lens,  // [batch]
+    const std::optional<torch::Tensor>& gather_lens,  // [batch] or None
+    torch::Tensor const& block_table,  // [batch, max_blocks_per_seq]
+    int64_t block_size,
+    int64_t offset);
 
 void indexer_k_quant_and_cache(
     torch::Tensor& k,             // [num_tokens, head_dim]
@@ -263,14 +294,25 @@ void per_token_group_quant_fp8(
     double fp8_max,
     bool scale_ue8m0,
     bool dummy_is_scale_transposed = false,
-    bool dummy_is_tma_aligned = false);
+    bool dummy_is_tma_aligned = false,
+    const c10::optional<torch::Tensor>& expert_scale_desc = c10::nullopt);
 
 void per_token_group_quant_mxfp4(
     const torch::Tensor& input,
     torch::Tensor& output_q,
     torch::Tensor& output_s,
     int64_t group_size,
-    double eps);
+    double eps,
+    const c10::optional<torch::Tensor>& expert_scale_desc = c10::nullopt);
+
+void silu_and_mul_per_token_group_quant_mxfp4(
+    const torch::Tensor& input,
+    torch::Tensor& output_q,
+    torch::Tensor& output_s,
+    int64_t group_size,
+    double eps,
+    const c10::optional<torch::Tensor>& expert_scale_desc = c10::nullopt,
+    std::optional<double> swiglu_limit = std::nullopt);
 
 void swigluoai_and_mul(
     torch::Tensor& out,
@@ -282,6 +324,13 @@ void relu2_no_mul(torch::Tensor& out, torch::Tensor& input);
 
 void swiglustep_and_mul(
     torch::Tensor& out, torch::Tensor& input, double limit = 7.0);
+
+void silu_and_mul_with_clamp(
+    torch::Tensor& out,
+    torch::Tensor& input,
+    double limit,
+    double alpha = 1.0,
+    double beta = 0.0);
 
 torch::Tensor get_xpu_view_from_cpu_tensor(torch::Tensor& cpu_tensor);
 
@@ -302,6 +351,53 @@ void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
     const torch::Tensor& dst_ptrs,
     const torch::Tensor& sizes);
+
+void hisparse_resolve_residency(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& hot_block_table,
+    const torch::Tensor& global_indices,
+    torch::Tensor& hot_indices,
+    torch::Tensor& device_global_indices,
+    torch::Tensor& lru_slots,
+    const std::optional<torch::Tensor>& request_state_indices,
+    int64_t region_stride,
+    int64_t max_union_rows,
+    const std::optional<torch::Tensor>& stats,
+    const std::optional<torch::Tensor>& attention_indices,
+    int64_t attention_block_stride,
+    const std::optional<torch::Tensor>& request_ids,
+    const std::optional<torch::Tensor>& source_block_table,
+    int64_t source_block_size,
+    const std::optional<torch::Tensor>& valid_counts,
+    const std::optional<torch::Tensor>& swap_host_physical_rows,
+    const std::optional<torch::Tensor>& swap_device_physical_rows,
+    const std::optional<torch::Tensor>& swap_counts,
+    const std::optional<torch::Tensor>& resident_block_table,
+    int64_t resident_block_size,
+    const std::optional<torch::Tensor>& num_valid_rows);
+
+void hisparse_invalidate_written_slots(
+    const torch::Tensor& device_global_indices_ptrs,
+    const torch::Tensor& request_state_indices,
+    const torch::Tensor& req_id_per_token,
+    const torch::Tensor& written_slots,
+    int64_t num_state_rows,
+    int64_t region_stride);
+
+void hisparse_gather_plan(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& global_indices,
+    const torch::Tensor& hot_indices,
+    const torch::Tensor& miss_mask);
+
+void hisparse_gather_compact(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& miss_global_indices,
+    const torch::Tensor& miss_hot_indices,
+    const torch::Tensor& miss_counts);
 
 void top_k_per_row_decode(
     const torch::Tensor& logits,
@@ -343,5 +439,18 @@ void merge_attn_states(
     const torch::Tensor& suffix_lse,
     std::optional<int64_t> prefill_tokens_with_context = std::nullopt,
     const std::optional<torch::Tensor>& output_scale = std::nullopt);
+
+// LongCat n-gram embedding index kernel (see ngram_embedding_kernels.cpp).
+void ngram_compute_n_gram_ids(
+    int64_t ne_n,
+    int64_t ne_k,
+    torch::Tensor& ne_weights,
+    torch::Tensor& ne_mods,
+    torch::Tensor& exclusive_ne_embedder_size_sums,
+    torch::Tensor& exclusive_req_len_sums,
+    torch::Tensor& ne_token_table,
+    torch::Tensor& row_indices,
+    torch::Tensor& column_starts,
+    torch::Tensor& n_gram_ids);
 
 std::tuple<int64_t, int64_t> getMemoryInfo(int64_t device_index);

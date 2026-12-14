@@ -2,7 +2,7 @@
 
 #include "cutlass/epilogue/collective/default_epilogue.hpp"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
+#include "csrc/xpu/attn/fmha_fusion.hpp"
 #include "cutlass/util/packed_stride.hpp"
 #include "cutlass/util/GPU_Clock.hpp"
 #include <cute/tensor.hpp>
@@ -13,7 +13,7 @@
 #include "cutlass/util/reference/device/gemm_complex.h"
 #include "cutlass/util/reference/device/tensor_compare.h"
 
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #ifndef VLLM_GRF_SIZE
   #define VLLM_GRF_SIZE 256
@@ -442,7 +442,7 @@ struct DecodeKernelLauncher {
     };
     compat::experimental::kernel_properties kernel_props{
         syclex::sub_group_size<cute::intel::sg_size>,
-        intelex::grf_size<VLLM_GRF_SIZE>};
+        intelex::maximum_registers<VLLM_GRF_SIZE>};
     compat::experimental::launch_policy policy{
         sycl_grid, sycl_block, launch_props, kernel_props};
     compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(
@@ -533,7 +533,8 @@ struct PagedDecodeConfig {
     static_assert(
         get<0>(TileShapeOutput{}) == get<0>(TileShapePV{}),
         "Output tile and P*V tile have different sizes in Q dimension");
-    constexpr int VTiles = get<1>(TileShapeOutput{}) / get<1>(TileShapePV{});
+    constexpr int VTiles =
+        ceil_div(get<1>(TileShapeOutput{}), get<1>(TileShapePV{}));
 
     auto make_dummy_tensor = [&](auto val, auto stride) {
       return make_tensor(

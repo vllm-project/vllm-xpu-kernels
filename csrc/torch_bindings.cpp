@@ -141,7 +141,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "int group_size, "
       "Tensor? scale_ub=None, "
       "bool is_scale_transposed=False, "
-      "bool scale_ue8m0=False) -> ()");
+      "bool scale_ue8m0=False, "
+      "Tensor? expert_scale_desc=None, "
+      "float? swiglu_limit=None) -> ()");
   ops.impl(
       "silu_and_mul_per_block_quant",
       torch::kXPU,
@@ -150,7 +152,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def(
       "silu_and_mul_mxfp4_quant("
       "Tensor! out, Tensor input, Tensor! scales, "
-      "int group_size, float eps=1e-10) -> ()");
+      "int group_size, float eps=1e-10, float? swiglu_limit=None) -> ()");
   ops.impl("silu_and_mul_mxfp4_quant", torch::kXPU, &silu_and_mul_mxfp4_quant);
 
   ops.def("mul_and_silu(Tensor! out, Tensor input) -> ()");
@@ -223,7 +225,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "per_token_group_fp8_quant(Tensor input, Tensor! output_q, Tensor! "
       "output_s, "
       "int group_size, float eps, float fp8_min, float fp8_max, bool "
-      "scale_ue8m0, bool dummy_is_scale_transposed, bool dummy_is_tma_aligned "
+      "scale_ue8m0, bool dummy_is_scale_transposed, bool dummy_is_tma_aligned, "
+      "Tensor? expert_scale_desc=None"
       ") -> ()");
   ops.impl(
       "per_token_group_fp8_quant", torch::kXPU, &per_token_group_quant_fp8);
@@ -231,9 +234,21 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   // Compute per-token-group MXFP4 quantized tensor and scaling factor.
   ops.def(
       "per_token_group_quant_mxfp4(Tensor input, Tensor! output_q, Tensor! "
-      "output_s, int group_size, float eps) -> ()");
+      "output_s, int group_size, float eps, Tensor? expert_scale_desc=None) "
+      "-> ()");
   ops.impl(
       "per_token_group_quant_mxfp4", torch::kXPU, &per_token_group_quant_mxfp4);
+
+  // As above, but folds silu_and_mul over a [M, 2N] gate/up input into the
+  // quantiser so the bf16 activation is never materialised.
+  ops.def(
+      "silu_and_mul_per_token_group_quant_mxfp4(Tensor input, Tensor! "
+      "output_q, Tensor! output_s, int group_size, float eps, "
+      "Tensor? expert_scale_desc=None, float? swiglu_limit=None) -> ()");
+  ops.impl(
+      "silu_and_mul_per_token_group_quant_mxfp4",
+      torch::kXPU,
+      &silu_and_mul_per_token_group_quant_mxfp4);
 
   // swigluoai_and_mul
   ops.def(
@@ -251,6 +266,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "swiglustep_and_mul(Tensor! out, Tensor input, float limit=7.0) "
       "-> ()");
   ops.impl("swiglustep_and_mul", torch::kXPU, &swiglustep_and_mul);
+
+  // silu_and_mul_with_clamp
+  ops.def(
+      "silu_and_mul_with_clamp(Tensor! out, Tensor input, float limit, "
+      "float alpha=1.0, float beta=0.0) -> ()");
+  ops.impl("silu_and_mul_with_clamp", torch::kXPU, &silu_and_mul_with_clamp);
 
   ops.def(
       "get_xpu_view_from_cpu_tensor(Tensor cpu_tensor) -> "
@@ -303,6 +324,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "    int? prefill_tokens_with_context=None,"
       "    Tensor? output_scale=None) -> ()");
   ops.impl("merge_attn_states", torch::kXPU, &merge_attn_states);
+
+  // LongCat n-gram embedding index kernel. Schema mirrors upstream vLLM.
+  ops.def(
+      "ngram_compute_n_gram_ids(int ne_n, int ne_k, Tensor(a!) ne_weights, "
+      "Tensor(b!) ne_mods, Tensor(c!) exclusive_ne_embedder_size_sums, "
+      "Tensor(d!) exclusive_req_len_sums, Tensor(e!) ne_token_table, "
+      "Tensor(f!) row_indices, Tensor(g!) column_starts, "
+      "Tensor(h!) n_gram_ids) -> ()");
+  ops.impl("ngram_compute_n_gram_ids", torch::kXPU, &ngram_compute_n_gram_ids);
 }
 
 TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
@@ -332,7 +362,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "                     Tensor! kv_cache,"
       "                     Tensor slot_mapping,"
       "                     str kv_cache_dtype,"
-      "                     Tensor scale) -> ()");
+      "                     Tensor scale,"
+      "                     bool skip_scale=False) -> ()");
   cache_ops.impl("concat_and_cache_mla", torch::kXPU, &concat_and_cache_mla);
 
   // Gather cache blocks from src_cache to dst.
@@ -340,6 +371,34 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "gather_cache(Tensor src_cache, Tensor! dst, Tensor block_table, "
       "Tensor cu_seq_lens, int batch_size, Tensor? seq_starts) -> ()");
   cache_ops.impl("gather_cache", torch::kXPU, &gather_cache);
+
+  cache_ops.def(
+      "cp_gather_cache(Tensor src_cache, Tensor! dst, Tensor block_table, "
+      "Tensor cu_seq_lens, int batch_size, Tensor? seq_starts=None) -> ()");
+  cache_ops.impl("cp_gather_cache", torch::kXPU, &cp_gather_cache);
+
+  // Gather DSV3.2 packed fp8_ds_mla entries into a dense BF16 workspace.
+  cache_ops.def(
+      "cp_gather_and_upconvert_fp8_kv_cache(Tensor src_cache, Tensor! dst, "
+      "Tensor block_table, Tensor workspace_starts, int batch_size, "
+      "Tensor? seq_starts, Tensor? host_cache=None, Tensor? host_row_ids=None, "
+      "Tensor? device_row_ids=None) -> ()");
+  cache_ops.impl(
+      "cp_gather_and_upconvert_fp8_kv_cache",
+      torch::kXPU,
+      &cp_gather_and_upconvert_fp8_kv_cache);
+  cache_ops.def(
+      "dequantize_and_gather_k_cache(Tensor! out,"
+      "                              Tensor k_cache,"
+      "                              Tensor seq_lens,"
+      "                              Tensor? gather_lens,"
+      "                              Tensor block_table,"
+      "                              int block_size,"
+      "                              int offset) -> ()");
+  cache_ops.impl(
+      "dequantize_and_gather_k_cache",
+      torch::kXPU,
+      &dequantize_and_gather_k_cache);
 
   // Convert between FP8 and FP16/BF16/FP32 formats with scaling
   cache_ops.def(
@@ -359,6 +418,41 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "swap_blocks_batch(Tensor src_ptrs, Tensor dst_ptrs,"
       "                  Tensor sizes) -> ()");
   cache_ops.impl("swap_blocks_batch", torch::kCPU, &swap_blocks_batch);
+
+  // HiSparse decode hot-buffer ops; schemas match vLLM's CUDA kernels.
+  cache_ops.def(
+      "hisparse_resolve_residency(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor hot_block_table, Tensor global_indices, Tensor! hot_indices, "
+      "Tensor! device_global_indices, Tensor! lru_slots, "
+      "Tensor? request_state_indices, int region_stride, "
+      "int max_union_rows, Tensor(a!)? stats=None, "
+      "Tensor(b!)? attention_indices=None, int attention_block_stride=0, "
+      "Tensor? request_ids=None, Tensor? source_block_table=None, "
+      "int source_block_size=0, Tensor(c!)? valid_counts=None, "
+      "Tensor(d!)? swap_host_physical_rows=None, "
+      "Tensor(e!)? swap_device_physical_rows=None, "
+      "Tensor(f!)? swap_counts=None, Tensor? resident_block_table=None, "
+      "int resident_block_size=0, Tensor? num_valid_rows=None) -> ()");
+  cache_ops.impl(
+      "hisparse_resolve_residency", torch::kXPU, &hisparse_resolve_residency);
+  cache_ops.def(
+      "hisparse_invalidate_written_slots(Tensor device_global_indices_ptrs, "
+      "Tensor request_state_indices, Tensor req_id_per_token, "
+      "Tensor written_slots, int num_state_rows, int region_stride) -> ()");
+  cache_ops.impl(
+      "hisparse_invalidate_written_slots",
+      torch::kXPU,
+      &hisparse_invalidate_written_slots);
+  cache_ops.def(
+      "hisparse_gather_plan(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor global_indices, Tensor hot_indices, Tensor miss_mask) -> ()");
+  cache_ops.impl("hisparse_gather_plan", torch::kXPU, &hisparse_gather_plan);
+  cache_ops.def(
+      "hisparse_gather_compact(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor miss_global_indices, Tensor miss_hot_indices, "
+      "Tensor miss_counts) -> ()");
+  cache_ops.impl(
+      "hisparse_gather_compact", torch::kXPU, &hisparse_gather_compact);
   cache_ops.def(
       "indexer_k_quant_and_cache(Tensor k, Tensor! kv_cache,"
       "Tensor slot_mapping, int quant_block_size, str scale_fmt) -> ()");
