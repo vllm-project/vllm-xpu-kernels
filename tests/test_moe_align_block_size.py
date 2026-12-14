@@ -88,6 +88,53 @@ def test_moe_align_scatter_masks_invalid_routes(num_experts, num_tokens,
     torch.testing.assert_close(expert_ids, baseline[1])
 
 
+@pytest.mark.parametrize(
+    "num_tokens,topk,num_experts",
+    [
+        (16, 2, 4),
+        (16, 2, 8),
+        (16, 2, 32),
+        (16, 2, 64),
+        (511, 2, 64),
+        (512, 2, 64),
+        (16, 2, 65),
+    ],
+)
+def test_moe_align_block_size_small_batch_expert_boundary(
+    num_tokens: int,
+    topk: int,
+    num_experts: int,
+):
+    """Cover both sides of the small_batch_expert_mode dispatch boundary
+    (numel < 1024 and num_experts <= 64) and verify non-zero padded counts
+    and exact expert/token alignment against the PyTorch reference."""
+    block_size = 16
+    torch.manual_seed(42)
+    topk_ids = torch.randint(0,
+                             num_experts, (num_tokens, topk),
+                             dtype=torch.int32,
+                             device="xpu")
+
+    actual_sorted, actual_experts, actual_npad = moe_align_block_size(
+        topk_ids, block_size, num_experts)
+    golden_sorted, golden_experts, golden_npad = torch_moe_align_block_size(
+        topk_ids, block_size, num_experts)
+
+    assert actual_npad.item() > 0
+    assert torch.equal(actual_npad, golden_npad)
+    valid_blocks = golden_npad.item() // block_size
+    assert torch.equal(actual_experts[:valid_blocks],
+                       golden_experts[:valid_blocks])
+    _verify_expert_level_sorting(
+        actual_sorted,
+        golden_sorted,
+        golden_experts,
+        block_size,
+        golden_npad.item(),
+        topk_ids.numel(),
+    )
+
+
 def _group_tokens_by_expert(
     sorted_ids: torch.Tensor,
     expert_ids: torch.Tensor,
