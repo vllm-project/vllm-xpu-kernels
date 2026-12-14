@@ -344,44 +344,6 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "gated_delta_rule_non_spec", torch::kXPU, &gated_delta_rule_non_spec);
 
   xpu_ops.def(
-      "kda_causal_conv1d(Tensor q_proj, Tensor k_proj, Tensor v_proj, "
-      "Tensor! conv_state, Tensor q_conv_weight, Tensor k_conv_weight, "
-      "Tensor v_conv_weight, int num_prefills, int num_decodes, int "
-      "num_spec_decodes, Tensor? has_initial_state, Tensor? "
-      "non_spec_query_start_loc, Tensor? non_spec_token_indx, Tensor? "
-      "non_spec_state_indices, Tensor? spec_query_start_loc, Tensor? "
-      "spec_token_indx, Tensor? spec_state_indices, Tensor? "
-      "num_accepted_tokens, int num_actual_tokens) -> Tensor[]");
-  xpu_ops.impl("kda_causal_conv1d", torch::kXPU, &kda_causal_conv1d);
-
-  // `raw_gate` and `raw_beta` are both raw projection outputs; the kernels
-  // apply the gate activation and sigmoid(raw_beta) themselves.
-  xpu_ops.def(
-      "kda_gated_delta_rule(Tensor! core_attn_out, Tensor q, Tensor k, "
-      "Tensor v, Tensor raw_gate, Tensor raw_beta, Tensor! recurrent_state, "
-      "Tensor A_log, Tensor dt_bias, int num_prefills, int num_decodes, int "
-      "num_spec_decodes, Tensor? has_initial_state, Tensor? "
-      "non_spec_query_start_loc, Tensor? non_spec_token_indx, Tensor? "
-      "non_spec_state_indices, Tensor? spec_query_start_loc, Tensor? "
-      "spec_token_indx, Tensor? spec_state_indices, Tensor? "
-      "num_accepted_tokens, int num_actual_tokens, float? gate_lower_bound="
-      "None) -> ()");
-  xpu_ops.impl("kda_gated_delta_rule", torch::kXPU, &kda_gated_delta_rule);
-
-  xpu_ops.def(
-      "kda_attention(Tensor! core_attn_out, Tensor q_proj, Tensor k_proj, "
-      "Tensor v_proj, Tensor raw_gate, Tensor raw_beta, Tensor! conv_state, "
-      "Tensor! recurrent_state, Tensor q_conv_weight, Tensor k_conv_weight, "
-      "Tensor v_conv_weight, Tensor A_log, Tensor dt_bias, int num_prefills, "
-      "int num_decodes, int num_spec_decodes, Tensor? has_initial_state, "
-      "Tensor? non_spec_query_start_loc, Tensor? non_spec_token_indx, Tensor? "
-      "non_spec_state_indices, Tensor? spec_query_start_loc, Tensor? "
-      "spec_token_indx, Tensor? spec_state_indices, Tensor? "
-      "num_accepted_tokens, int num_actual_tokens, float? gate_lower_bound="
-      "None) -> ()");
-  xpu_ops.impl("kda_attention", torch::kXPU, &kda_attention);
-
-  xpu_ops.def(
       "gdn_attention(Tensor! core_attn_out, Tensor! z, Tensor "
       "projected_states_qkvz, Tensor projected_states_ba,"
       "int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim,"
@@ -437,6 +399,26 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "Tensor! logits, Tensor? k, Tensor? p, str logprobs_mode, Tensor! seeds, "
       "float lambda) -> ()");
   xpu_ops.impl("topk_topp_sampler", torch::kXPU, &topk_topp_sampler);
+
+#ifdef VLLM_KDA_ENABLED
+  // Kimi Delta Attention. Same semantics as vLLM's Triton
+  // `chunk_kda_with_fused_gate` and `fused_recurrent_kda`; both apply the gate
+  // activation and sigmoid(raw_beta) in-kernel.
+  xpu_ops.def(
+      "kda_prefill(Tensor! out, Tensor q, Tensor k, Tensor v, Tensor raw_g, "
+      "Tensor raw_beta, Tensor A_log, Tensor? dt_bias, float scale, float? "
+      "lower_bound, bool use_qk_l2norm, Tensor cu_seqlens, Tensor? "
+      "initial_state, Tensor(a!)? final_state, Tensor(b!)? "
+      "checkpoint_state=None, Tensor? checkpoint_offsets=None) -> ()");
+  xpu_ops.impl("kda_prefill", torch::kXPU, &kda_prefill);
+
+  xpu_ops.def(
+      "kda_recurrent(Tensor! out, Tensor q, Tensor k, Tensor v, Tensor raw_g, "
+      "Tensor raw_beta, Tensor A_log, Tensor? dt_bias, float scale, float? "
+      "lower_bound, bool use_qk_l2norm, Tensor! state, Tensor cu_seqlens, "
+      "Tensor ssm_state_indices, Tensor? num_accepted_tokens=None) -> ()");
+  xpu_ops.impl("kda_recurrent", torch::kXPU, &kda_recurrent);
+#endif
 
 #ifdef VLLM_MQA_LOGITS_ENABLED
   xpu_ops.def(

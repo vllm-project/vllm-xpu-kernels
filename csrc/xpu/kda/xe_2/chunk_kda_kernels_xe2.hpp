@@ -4,15 +4,15 @@
 #include <sycl/sycl.hpp>
 #include <torch/all.h>
 
-#include "gemm.hpp"
-#include "gdn_attn_utils.h"
-#include "../kda_gate.hpp"
+#include "kda_gemm.hpp"
+#include "../kda_common.hpp"
 #include "csrc/utils.h"
 
-// Chunked (WY-representation) Kimi Delta Attention recurrence for the prefill /
-// mixed path, running the heavy contractions on the XMX matrix engine.
+// Chunked (WY-representation) Kimi Delta Attention recurrence for
+// `kda_prefill`, running the heavy contractions on the XMX matrix engine.
 //
-// The sequential `opt` backend walks one token at a time, which makes
+// The token-serial kernel (kda_recurrent.hpp) walks one token at a time, which
+// makes
 // prefill latency bound (~0.5 M tok/s at head_dim=128 on Xe2). This pipeline
 // mirrors the proven GDN chunk pipeline
 // (`chunk_gated_delta_rule_kernels_xe2.hpp`): the only sequential dependency
@@ -30,58 +30,68 @@
 //   G[c,j]  = inclusive cumsum of g over the chunk (reset at each chunk)
 //   Ka[c,j] = k_hat[c,j] * exp( G[c,j])
 //   Kb[c,j] = k_hat[c,j] * exp(-G[c,j]) * beta[c]      <- beta folded in
-//   Qt[c,j] = q_hat[c,j] * exp( G[c,j]) / sqrt(head_dim)
+//   Qt[c,j] = q_hat[c,j] * exp( G[c,j]) * scale
 //   Tl[j]   = exp(G[n-1,j])                            <- end-of-chunk decay
+//   Kd[c,j] = Kb[c,j] * Tl[j] = k_hat * beta * exp(G[n-1,j] - G[c,j])
 //
 //   A       = I + tril_strict(Ka @ Kb^T)
 //   W       = A^-1 @ Ka          U0 = A^-1 @ V
 //   U       = U0 - W  @ S0^T
 //   O       = Qt @ S0^T + tril(Qt @ Kb^T) @ U
-//   S_new   = (S0 + U^T @ Kb) * diag(Tl)               <- per-channel, on keys
+//   S_new   = S0 * diag(Tl) + U^T @ Kd                 <- per-channel, on keys
+//
+// The state update uses the decay difference `exp(G_last - G)` in (0, 1], like
+// FLA's `chunk_gated_delta_rule_fwd_h`, so its products stay bounded by the
+// values themselves; only the intra-chunk tiles combine exp(G) with exp(-G).
 //
 // Because `exp(-G)` grows without bound, `G` is clamped to `g_floor` and the
 // cumsum restarts every chunk, which keeps both operands inside the bf16/fp16
-// exponent range. Clipping changes the recurrence, so saturation detection
-// must reject the chunked path whenever the clamp engages.
+// exponent range. Clipping changes the recurrence, so a sequence whose clamp
+// engages is flagged by `prepare`, skipped by `fwd_o` and recomputed by the
+// sequential backend instead.
 //
 // Everything the GEMM stages read is written by `prepare` into a chunk-aligned,
-// zero-padded workspace, so no stage below needs predication and the KDA conv
-// kernel and op schema stay untouched.
+// zero-padded workspace, so no stage below needs predication.
 
 namespace kda_xe2 {
 using namespace cute;
-// The DPAS GEMM helpers (gemm_TTS, gemm_TTS_fused_2A, ...) live in `gdn` and
-// are pure templates, so they are safe to share across translation units.
+// The basic DPAS GEMM helpers live in `gdn` and are pure templates, so they
+// are safe to share across translation units.
 using gdn::gemm_STS;
 using gdn::gemm_TTS;
 using gdn::gemm_TTS_fused_2A;
-using gdn::gemm_TTS_fused_2B;
 
 static constexpr int MaxThreadsPerSM = 512;
 static constexpr int sub_group_size = 16;
-static constexpr int chunk_size = gdn::chunk_size_xe2;
+static constexpr int chunk_size = 64;
 static constexpr float l2norm_eps = 0.000001f;
-static constexpr int pad_slot_id = -1;
 // Numerical precondition of every chunked delta-rule formulation: the
 // intra-chunk term needs exp(G[s] - G[r]) expressed as exp(G[s]) * exp(-G[r]),
 // so the per-channel cumulative log-decay across one chunk must fit in the
-// float exponent range. exp(80) ~ 5.5e34 leaves headroom below the bf16/fp32
-// maximum of 3.4e38 (both have an 8-bit exponent, so fp32 operands would not
-// help). The unbounded softplus gate can exceed this for valid inputs. The
-// bounded sigmoid gate decays by up to `lower_bound` per token, so at
-// `lower_bound = -5` an average gate activation above 0.25 already crosses it.
-// The dispatcher therefore guards both gate modes (except provably safe
-// shallow sigmoid bounds): it synchronizes after
-// `prepare` and, if the clamp engaged, runs the recurrent kernel instead. Set
-// `VLLM_XPU_KDA_CHUNK_STRICT=1` to raise on that condition instead.
-static constexpr float g_floor = -80.0f;
+// float exponent range. At -60, exp(+-60) ~ 1.1e26 / 8.8e-27 leaves about
+// 1e12 of headroom both below the bf16/fp32 maximum (3.4e38) for the
+// intra-chunk products and above the bf16 normal minimum (1.2e-38) for small
+// key and query components, which would otherwise flush to zero. The
+// unbounded softplus gate can exceed this for valid inputs. The bounded
+// sigmoid gate decays by up to `lower_bound` per token, so at
+// `lower_bound = -5` an average gate activation above 0.19 already crosses it.
+// `kda_prefill` therefore guards both gate modes (except provably safe shallow
+// sigmoid bounds): `prepare` flags every sequence whose clamp engaged, `fwd_o`
+// leaves those sequences alone and the op always enqueues the token-serial
+// kernel restricted to the flagged ones, so no host synchronization is needed.
+static constexpr float g_floor = -60.0f;
 
-// `prepare` raises this flag when the clamp above actually engages, i.e. when
-// the remaining stages would stop matching the sequential recurrence. It is
-// only allocated when the caller asks for the check, so the nullptr test below
-// is uniform across the launch and costs nothing otherwise.
-CUTE_DEVICE void report_decay_saturation(int* saturated) {
-  if (saturated == nullptr) {
+static_assert(
+    chunk_size == kda::checkpoint_alignment,
+    "prefill checkpoints must land on chunk boundaries");
+
+// `prepare` raises the sequence's flag when the clamp above actually engages,
+// i.e. when the remaining stages would stop matching the sequential
+// recurrence. The flags are only allocated when the caller asks for the check,
+// so the nullptr test below is uniform across the launch and costs nothing
+// otherwise.
+CUTE_DEVICE void report_decay_saturation(int* fallback_flags, int batch_id) {
+  if (fallback_flags == nullptr) {
     return;
   }
   sycl::atomic_ref<
@@ -89,7 +99,7 @@ CUTE_DEVICE void report_decay_saturation(int* saturated) {
       sycl::memory_order::relaxed,
       sycl::memory_scope::device,
       sycl::access::address_space::global_space>
-      flag(*saturated);
+      flag(fallback_flags[batch_id]);
   flag.store(1);
 }
 
@@ -102,13 +112,18 @@ static constexpr int prepare_work_group_size = 256;
 // write of `Vp` - together a quarter of the stage's traffic, and `prepare` runs
 // at the streaming bandwidth limit.
 //
-// That substitution needs the chunk's rows to map affinely onto the token axis,
-// so it is only taken when there is no speculative token gather and the chunk
-// is full. The tail chunk of a sequence would otherwise have the 2D block load
-// read past the end of `v`, so it keeps the materialized copy; at one such
-// chunk per sequence the remaining traffic is negligible.
-CUTE_DEVICE inline bool chunk_kda_needs_vp(const int* token_indx, int valid) {
-  return token_indx != nullptr || valid < chunk_size;
+// That substitution is only taken for full chunks. The tail chunk of a
+// sequence would otherwise have the 2D block load read past the end of `v`, so
+// it keeps the materialized copy; at one such chunk per sequence the remaining
+// traffic is negligible.
+CUTE_DEVICE bool chunk_kda_needs_vp(int valid) { return valid < chunk_size; }
+
+// Only a sequence's tail chunk is materialized, so `Vp` holds one chunk per
+// (head, sequence) instead of spanning the whole virtual token space.
+CUTE_DEVICE int64_t
+chunk_kda_vp_offset(int head_id, int batch_id, int batch_size, int head_dim) {
+  return (static_cast<int64_t>(head_id) * batch_size + batch_id) * chunk_size *
+         head_dim;
 }
 
 // DPAS tiling policies. These mirror the GDN chunk pipeline's proven shapes but
@@ -240,6 +255,7 @@ template <typename T, int V>
 CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
     T* Ka,
     T* Kb,
+    T* Kd,
     T* Qt,
     T* Vp,
     float* Tl,
@@ -247,13 +263,14 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
     const T* k,
     const T* v,
     const T* raw_gate,
-    const float* raw_beta,
+    const kda::RawBeta raw_beta,
     const float* a_log,
     const float* dt_bias,
     const float lower_bound,
-    int* saturated,
+    const float scale,
+    const bool use_qk_l2norm,
+    int* fallback_flags,
     const int* query_start_loc,
-    const int* token_indx,
     const int total_virtual_seqlen,
     const int batch_size,
     const int num_heads,
@@ -278,13 +295,16 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
   }
 
   const float head_a = -sycl::native::exp(a_log[head_id]);
-  const float q_scale = sycl::native::rsqrt(static_cast<float>(head_dim));
   const int64_t token_stride = static_cast<int64_t>(num_heads) * head_dim;
   const int64_t lane_off = static_cast<int64_t>(head_id) * head_dim + lane * V;
   const int num_virtual_chunks = total_virtual_seqlen / chunk_size;
 
   float bias[V];
-  {
+  CUTE_UNROLL
+  for (int e = 0; e < V; ++e) {
+    bias[e] = 0.0f;
+  }
+  if (dt_bias != nullptr) {
     const VecPack<float, V> bias_pack = load_pack<float, V>(
         dt_bias + static_cast<int64_t>(head_id) * head_dim + lane * V);
     CUTE_UNROLL
@@ -308,10 +328,13 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
     while (chunk_id < cumsum_chunks) {
       const int chunk_token_start = (chunk_id - pre_chunks) * chunk_size;
       const int valid = sycl::min(chunk_size, seq_len - chunk_token_start);
-      const bool materialize_vp = chunk_kda_needs_vp(token_indx, valid);
+      const bool materialize_vp = chunk_kda_needs_vp(valid);
       const int64_t out_base =
           static_cast<int64_t>(head_id) * total_virtual_seqlen * head_dim +
           static_cast<int64_t>(chunk_id) * chunk_size * head_dim + lane * V;
+      const int64_t vp_base =
+          chunk_kda_vp_offset(head_id, batch_id, batch_size, head_dim) +
+          lane * V;
 
       float log_cum[V];
       float last_decay[V];
@@ -323,10 +346,8 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
 
       for (int c = 0; c < valid; ++c) {
         const int local_token = seq_start + chunk_token_start + c;
-        const int global_token =
-            token_indx == nullptr ? local_token : token_indx[local_token];
         const int64_t in_off =
-            static_cast<int64_t>(global_token) * token_stride + lane_off;
+            static_cast<int64_t>(local_token) * token_stride + lane_off;
 
         const VecPack<T, V> v_pack =
             materialize_vp ? load_pack<T, V>(v + in_off) : VecPack<T, V>{};
@@ -337,7 +358,7 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
         pack_to_float<T, V>(load_pack<T, V>(k + in_off), kv);
         pack_to_float<T, V>(load_pack<T, V>(raw_gate + in_off), gv);
         const float beta_value = kda_gate::native_beta_from_logit(
-            raw_beta[static_cast<int64_t>(global_token) * num_heads + head_id]);
+            raw_beta.load(local_token, head_id));
 
         float q_sum = 0.0f;
         float k_sum = 0.0f;
@@ -348,10 +369,14 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
         }
         // One sub-group spans the whole row, so this single reduction is the
         // complete L2 norm; the scalar variant needs a separate SLM phase.
-        q_sum = sycl::reduce_over_group(sg, q_sum, sycl::plus<>());
-        k_sum = sycl::reduce_over_group(sg, k_sum, sycl::plus<>());
-        const float q_inv = sycl::native::rsqrt(q_sum + l2norm_eps) * q_scale;
-        const float k_inv = sycl::native::rsqrt(k_sum + l2norm_eps);
+        float q_inv = scale;
+        float k_inv = 1.0f;
+        if (use_qk_l2norm) {
+          q_sum = sycl::reduce_over_group(sg, q_sum, sycl::plus<>());
+          k_sum = sycl::reduce_over_group(sg, k_sum, sycl::plus<>());
+          q_inv *= sycl::native::rsqrt(q_sum + l2norm_eps);
+          k_inv = sycl::native::rsqrt(k_sum + l2norm_eps);
+        }
 
         float ka[V];
         float kb[V];
@@ -362,7 +387,7 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
               log_cum[e] +
               kda_gate::native_log_gate(gv[e] + bias[e], head_a, lower_bound);
           if (log_raw < g_floor) {
-            report_decay_saturation(saturated);
+            report_decay_saturation(fallback_flags, batch_id);
           }
           log_cum[e] = sycl::fmax(log_raw, g_floor);
           const float decay = sycl::native::exp(log_cum[e]);
@@ -380,8 +405,22 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
         store_from_float<T, V>(Kb + out_off, kb);
         store_from_float<T, V>(Qt + out_off, qt);
         if (materialize_vp) {
-          store_pack<T, V>(Vp + out_off, v_pack);
+          store_pack<T, V>(
+              Vp + vp_base + static_cast<int64_t>(c) * head_dim, v_pack);
         }
+      }
+
+      // `Kd = Kb * exp(G_last)`, i.e. `k * beta * exp(G_last - G)`, the key
+      // operand of the state update. The lane rereads its own `Kb` stores.
+      for (int c = 0; c < valid; ++c) {
+        const int64_t out_off = out_base + static_cast<int64_t>(c) * head_dim;
+        float kd[V];
+        pack_to_float<T, V>(load_pack<T, V>(Kb + out_off), kd);
+        CUTE_UNROLL
+        for (int e = 0; e < V; ++e) {
+          kd[e] *= last_decay[e];
+        }
+        store_from_float<T, V>(Kd + out_off, kd);
       }
 
       // The GEMM stages read whole chunks unpredicated, so the tail past the
@@ -396,8 +435,10 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
           const int64_t out_off = out_base + static_cast<int64_t>(c) * head_dim;
           store_pack<T, V>(Ka + out_off, zero_pack);
           store_pack<T, V>(Kb + out_off, zero_pack);
+          store_pack<T, V>(Kd + out_off, zero_pack);
           store_pack<T, V>(Qt + out_off, zero_pack);
-          store_pack<T, V>(Vp + out_off, zero_pack);
+          store_pack<T, V>(
+              Vp + vp_base + static_cast<int64_t>(c) * head_dim, zero_pack);
         }
       }
 
@@ -431,6 +472,7 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
     const sycl::local_accessor<float, 1>& slm_mem_const,
     T* Ka,
     T* Kb,
+    T* Kd,
     T* Qt,
     T* Vp,
     float* Tl,
@@ -438,13 +480,14 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
     const T* k,
     const T* v,
     const T* raw_gate,
-    const float* raw_beta,
+    const kda::RawBeta raw_beta,
     const float* a_log,
     const float* dt_bias,
     const float lower_bound,
-    int* saturated,
+    const float scale,
+    const bool use_qk_l2norm,
+    int* fallback_flags,
     const int* query_start_loc,
-    const int* token_indx,
     const int total_virtual_seqlen,
     const int batch_size,
     const int num_heads,
@@ -481,7 +524,6 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
   int* token_slm = reinterpret_cast<int*>(beta_slm + chunk_size);
 
   const float head_a = -sycl::native::exp(a_log[head_id]);
-  const float q_scale = sycl::native::rsqrt(static_cast<float>(head_dim));
   const int keys_per_lane = head_dim / prepare_sub_group_size;
   const bool vectorizable = (keys_per_lane & 3) == 0;
   const int64_t token_stride = static_cast<int64_t>(num_heads) * head_dim;
@@ -502,7 +544,7 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
       const int local_chunk = chunk_id - pre_chunks;
       const int chunk_token_start = local_chunk * chunk_size;
       const int valid = sycl::min(chunk_size, seq_len - chunk_token_start);
-      const bool materialize_vp = chunk_kda_needs_vp(token_indx, valid);
+      const bool materialize_vp = chunk_kda_needs_vp(valid);
 
       item.barrier(sycl::access::fence_space::local_space);
 
@@ -513,9 +555,7 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
         float beta_value = 0.0f;
         int global_token = 0;
         if (c < valid) {
-          const int local_token = seq_start + chunk_token_start + c;
-          global_token =
-              token_indx == nullptr ? local_token : token_indx[local_token];
+          global_token = seq_start + chunk_token_start + c;
           const int64_t base =
               static_cast<int64_t>(global_token) * token_stride +
               static_cast<int64_t>(head_id) * head_dim;
@@ -549,14 +589,16 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
             }
           }
           beta_value = kda_gate::native_beta_from_logit(
-              raw_beta
-                  [static_cast<int64_t>(global_token) * num_heads + head_id]);
+              raw_beta.load(global_token, head_id));
         }
         q_sum = sycl::reduce_over_group(sg, q_sum, sycl::plus<>());
         k_sum = sycl::reduce_over_group(sg, k_sum, sycl::plus<>());
         if (sg_local_id == 0) {
-          q_inv_slm[c] = sycl::native::rsqrt(q_sum + l2norm_eps) * q_scale;
-          k_inv_slm[c] = sycl::native::rsqrt(k_sum + l2norm_eps);
+          q_inv_slm[c] = use_qk_l2norm
+                             ? sycl::native::rsqrt(q_sum + l2norm_eps) * scale
+                             : scale;
+          k_inv_slm[c] =
+              use_qk_l2norm ? sycl::native::rsqrt(k_sum + l2norm_eps) : 1.0f;
           beta_slm[c] = beta_value;
           token_slm[c] = global_token;
         }
@@ -567,12 +609,16 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
       // --- phase B: serial per-channel cumsum (one thread per key channel) ---
       for (int j = local_id; j < head_dim; j += local_range) {
         const float bias =
-            dt_bias[static_cast<int64_t>(head_id) * head_dim + j];
+            dt_bias == nullptr
+                ? 0.0f
+                : dt_bias[static_cast<int64_t>(head_id) * head_dim + j];
         const int64_t out_base =
             static_cast<int64_t>(head_id) * total_virtual_seqlen * head_dim +
             static_cast<int64_t>(chunk_id) * chunk_size * head_dim + j;
         const int64_t in_head_off =
             static_cast<int64_t>(head_id) * head_dim + j;
+        const int64_t vp_base =
+            chunk_kda_vp_offset(head_id, batch_id, batch_size, head_dim) + j;
         float log_cum = 0.0f;
         float last_decay = 1.0f;
 
@@ -586,7 +632,7 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
           log_cum +=
               kda_gate::native_log_gate(gate + bias, head_a, lower_bound);
           if (log_cum < g_floor) {
-            report_decay_saturation(saturated);
+            report_decay_saturation(fallback_flags, batch_id);
           }
           log_cum = sycl::fmax(log_cum, g_floor);
           const float decay = sycl::native::exp(log_cum);
@@ -602,7 +648,7 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
           Kb[out_off] = static_cast<T>(k_hat * inv_decay * beta_slm[c]);
           Qt[out_off] = static_cast<T>(q_hat * decay);
           if (materialize_vp) {
-            Vp[out_off] = vv;
+            Vp[vp_base + static_cast<int64_t>(c) * head_dim] = vv;
           }
         };
 
@@ -640,14 +686,23 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
               static_cast<float>(q[in_off]),
               materialize_vp ? v[in_off] : static_cast<T>(0.0f));
         }
+        // `Kd = Kb * exp(G_last)`, the state update's key operand; this
+        // thread rereads its own `Kb` stores.
+        for (int r = 0; r < valid; ++r) {
+          const int64_t out_off = out_base + static_cast<int64_t>(r) * head_dim;
+          Kd[out_off] =
+              static_cast<T>(static_cast<float>(Kb[out_off]) * last_decay);
+        }
         // Tail padding: the GEMM stages read the whole chunk unpredicated, so
         // the workspace has to be zero-filled past the sequence end.
         for (; c < chunk_size; ++c) {
           const int64_t out_off = out_base + static_cast<int64_t>(c) * head_dim;
           Ka[out_off] = static_cast<T>(0.0f);
           Kb[out_off] = static_cast<T>(0.0f);
+          Kd[out_off] = static_cast<T>(0.0f);
           Qt[out_off] = static_cast<T>(0.0f);
-          Vp[out_off] = static_cast<T>(0.0f);
+          Vp[vp_base + static_cast<int64_t>(c) * head_dim] =
+              static_cast<T>(0.0f);
         }
         Tl[static_cast<int64_t>(head_id) * (total_virtual_seqlen / chunk_size) *
                head_dim +
@@ -669,6 +724,7 @@ CUTE_DEVICE void chunk_kda_compute_A_kernel(
     const T* Ka,
     const T* Kb,
     const int* query_start_loc,
+    const int* fallback_flags,
     const int total_virtual_seqlen,
     const int batch_size,
     const int num_heads,
@@ -710,6 +766,15 @@ CUTE_DEVICE void chunk_kda_compute_A_kernel(
     const int cumsum_chunks = pre_chunks + current_chunks;
 
     if (chunk_id >= cumsum_chunks) {
+      pre_chunks = cumsum_chunks;
+      continue;
+    }
+    // A sequence `prepare` flagged is recomputed token by token, so none of
+    // its chunks are needed.
+    if (fallback_flags != nullptr && fallback_flags[batch_id] != 0) {
+      while (chunk_id < cumsum_chunks) {
+        chunk_id += global_chunk_range;
+      }
       pre_chunks = cumsum_chunks;
       continue;
     }
@@ -792,6 +857,7 @@ CUTE_DEVICE void chunk_kda_inverse_kernel(
     const sycl::local_accessor<float, 1>& slm_mem_const,
     T* A,
     const int* query_start_loc,
+    const int* fallback_flags,
     const int total_virtual_seqlen,
     const int batch_size,
     const int num_heads) {
@@ -815,6 +881,15 @@ CUTE_DEVICE void chunk_kda_inverse_kernel(
     const int cumsum_chunks = pre_chunks + current_chunks;
 
     if (chunk_id >= cumsum_chunks) {
+      pre_chunks = cumsum_chunks;
+      continue;
+    }
+    // A sequence `prepare` flagged is recomputed token by token, so none of
+    // its chunks are needed.
+    if (fallback_flags != nullptr && fallback_flags[batch_id] != 0) {
+      while (chunk_id < cumsum_chunks) {
+        chunk_id += global_chunk_range;
+      }
       pre_chunks = cumsum_chunks;
       continue;
     }
@@ -874,6 +949,7 @@ template <typename T, class TiledMMA>
 CUTE_DEVICE void chunk_kda_inverse_opt_kernel(
     T* A,
     const int* query_start_loc,
+    const int* fallback_flags,
     const int total_virtual_seqlen,
     const int batch_size,
     const int num_heads) {
@@ -907,6 +983,15 @@ CUTE_DEVICE void chunk_kda_inverse_opt_kernel(
     const int cumsum_chunks = pre_chunks + current_chunks;
 
     if (chunk_id >= cumsum_chunks) {
+      pre_chunks = cumsum_chunks;
+      continue;
+    }
+    // A sequence `prepare` flagged is recomputed token by token, so none of
+    // its chunks are needed.
+    if (fallback_flags != nullptr && fallback_flags[batch_id] != 0) {
+      while (chunk_id < cumsum_chunks) {
+        chunk_id += global_chunk_range;
+      }
       pre_chunks = cumsum_chunks;
       continue;
     }
@@ -1177,7 +1262,7 @@ CUTE_DEVICE void chunk_kda_compute_wu_kernel(
     const T* Vp,
     const T* v,
     const int* query_start_loc,
-    const int* token_indx,
+    const int* fallback_flags,
     const int total_virtual_seqlen,
     const int batch_size,
     const int num_heads,
@@ -1200,6 +1285,15 @@ CUTE_DEVICE void chunk_kda_compute_wu_kernel(
     const int cumsum_chunks = pre_chunks + current_chunks;
 
     if (chunk_id >= cumsum_chunks) {
+      pre_chunks = cumsum_chunks;
+      continue;
+    }
+    // A sequence `prepare` flagged is recomputed token by token, so none of
+    // its chunks are needed.
+    if (fallback_flags != nullptr && fallback_flags[batch_id] != 0) {
+      while (chunk_id < cumsum_chunks) {
+        chunk_id += global_chunk_range;
+      }
       pre_chunks = cumsum_chunks;
       continue;
     }
@@ -1234,10 +1328,11 @@ CUTE_DEVICE void chunk_kda_compute_wu_kernel(
         const int chunk_token_start = (chunk_id - pre_chunks) * chunk_size;
         const int valid = sycl::min(chunk_size, seq_len - chunk_token_start);
         const int token_stride = num_heads * head_dim;
-        const bool materialized = chunk_kda_needs_vp(token_indx, valid);
+        const bool materialized = chunk_kda_needs_vp(valid);
         const T* v_ptr =
             materialized
-                ? Vp + operand_offset
+                ? Vp + chunk_kda_vp_offset(
+                           head_id, batch_id, batch_size, head_dim)
                 : v +
                       static_cast<int64_t>(seq_start + chunk_token_start) *
                           token_stride +
@@ -1303,6 +1398,11 @@ CUTE_DEVICE void chunk_kda_compute_wu_kernel(
 //   U  = U0 - W @ S0^T
 //   O  = Qt @ S0^T + tril(Qt @ Kb^T) @ U
 //   S  = (S0 + U^T @ Kb) * diag(Tl)
+//
+// `S` is carried in the sequence's row of the fp32 `state` buffer, so a prefill
+// checkpoint is a copy of that row taken at the chunk boundary it names.
+// Sequences flagged in `fallback_flags` by `prepare` are skipped entirely:
+// their output and state are produced by the sequential backend afterwards.
 // ---------------------------------------------------------------------------
 template <typename T, typename StateT, class TiledMMA>
 CUTE_DEVICE void chunk_kda_fwd_o_kernel(
@@ -1313,13 +1413,14 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
     T* U,
     const T* Qt,
     const T* Kb,
+    const T* Kd,
     const float* Tl,
-    StateT* recurrent_state,
-    const int64_t recurrent_state_stride_0,
+    StateT* state,  // [batch, heads, dim, dim], one row per sequence
     const int* query_start_loc,
-    const int* state_indices,
-    const bool* has_initial_state,
-    const int* token_indx,
+    // False when `state` was not initialized, so the first chunk starts empty.
+    const bool has_initial_state,
+    const kda::PrefillCheckpoints checkpoints,
+    const int* fallback_flags,
     const int batch_size,
     const int total_virtual_seqlen,
     const int num_heads,
@@ -1371,20 +1472,38 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
       continue;
     }
 
-    const int slot = state_indices[batch_id];
-    if (slot == pad_slot_id) {
+    if (fallback_flags != nullptr && fallback_flags[batch_id] != 0) {
       return;
     }
-    const bool initial_state =
-        has_initial_state == nullptr || has_initial_state[batch_id];
+    const bool initial_state = has_initial_state;
 
-    StateT* state_ptr = recurrent_state +
-                        static_cast<int64_t>(slot) * recurrent_state_stride_0 +
-                        static_cast<int64_t>(head_id) * head_dim * head_dim;
+    StateT* state_ptr =
+        state + (static_cast<int64_t>(batch_id) * num_heads + head_id) *
+                    head_dim * head_dim;
     auto S_tensor = make_tensor(
         make_gmem_ptr(state_ptr),
         make_layout(
             make_shape(head_dim, head_dim), make_stride(head_dim, _1{})));
+
+    const int checkpoint_tokens = checkpoints.resolve(batch_id, seq_len);
+    const int checkpoint_chunk =
+        checkpoint_tokens > 0 ? checkpoint_tokens / chunk_size : -1;
+    // Copies the value rows this work-group owns; the other dv groups copy
+    // theirs. Callers order it after the carried state's last store.
+    auto copy_checkpoint = [&]() {
+      const int64_t head_base =
+          static_cast<int64_t>(head_id) * head_dim * head_dim;
+      const int block_elems = chunk_size * head_dim;
+      for (int dv = dv_group; dv < head_dim / chunk_size; dv += dv_groups) {
+        const int64_t block = static_cast<int64_t>(dv) * block_elems;
+        for (int e = local_id; e < block_elems; e += local_range) {
+          checkpoints.state.store(
+              batch_id,
+              head_base + block + e,
+              static_cast<float>(state_ptr[block + e]));
+        }
+      }
+    };
 
     for (int local_chunk = 0; local_chunk < current_chunks; ++local_chunk) {
       const bool has_prev_state = (local_chunk != 0) || initial_state;
@@ -1401,6 +1520,11 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
       // chunk reads `S` back as a GEMM operand, and `Tl_slm` must not be
       // refilled while a sub-group is still reading it.
       sycl::group_barrier(item.get_group());
+      // `S` now holds the state after `local_chunk` chunks; it is next
+      // overwritten only after the barrier ahead of this chunk's state update.
+      if (local_chunk == checkpoint_chunk) {
+        copy_checkpoint();
+      }
       for (int j = local_id; j < head_dim; j += local_range) {
         Tl_slm[j] =
             Tl[static_cast<int64_t>(head_id) * num_virtual_chunks * head_dim +
@@ -1433,6 +1557,10 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
           make_gmem_ptr(Kb + operand_offset),
           make_layout(
               make_shape(head_dim, chunk_size), make_stride(_1{}, head_dim)));
+      auto Kd_tensor_T = make_tensor(
+          make_gmem_ptr(Kd + operand_offset),
+          make_layout(
+              make_shape(head_dim, chunk_size), make_stride(_1{}, head_dim)));
 
       auto O2_ptr =
           A +
@@ -1446,26 +1574,10 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
               make_shape(current_chunk_size, chunk_size),
               make_stride(chunk_size, _1{})));
 
-      // `token_indx` maps each row of the chunk to an arbitrary row of
-      // `core_attn_out`, so a base pointer plus a fixed row stride only
-      // describes the destination when this chunk's rows happen to land
-      // consecutively. Probe that here and fall back to a per-row scatter
-      // otherwise; the probe reduces over the same indices in every sub-group,
-      // so its result is uniform across the work-group.
-      const int out_token =
-          token_indx == nullptr ? out_token_start : token_indx[out_token_start];
-      bool out_contiguous = true;
-      if (token_indx != nullptr) {
-        bool lane_contiguous = true;
-        for (int i = sg_local_id; i < current_chunk_size; i += sub_group_size) {
-          lane_contiguous &= token_indx[out_token_start + i] == out_token + i;
-        }
-        out_contiguous = sycl::all_of_group(sg, lane_contiguous);
-      }
       auto O_tensor = make_tensor(
           make_gmem_ptr(
               core_attn_out +
-              static_cast<int64_t>(out_token) * num_heads * head_dim +
+              static_cast<int64_t>(out_token_start) * num_heads * head_dim +
               static_cast<int64_t>(head_id) * head_dim),
           make_layout(
               make_shape(current_chunk_size, head_dim),
@@ -1526,33 +1638,10 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
       // must already be published to global memory by the caller.
       auto accumulate_and_store_o = [&](auto& tSrO, auto const& gO_C, int dv) {
         gemm_TTS(O2_tensor, U_tensor_T, tSrO, 0, dv, mma);
-        if (out_contiguous) {
-          auto tCrO_d = thr_copy_O_d.partition_sg_fragment_S(gO_C);
-          auto tCgO_d = thr_copy_O_d.partition_D(gO_C);
-          reorder(tSrO, tCrO_d);
-          copy(copy_O_d, tCrO_d, tCgO_d);
-          return;
-        }
-        // Permuted destination rows cannot be expressed as a strided tile, so
-        // scatter the accumulator one row at a time. Lanes still cover
-        // consecutive channels, so each row stays coalesced.
-        CUTE_UNROLL
-        for (int sn = 0; sn < SG_N / sub_group_size; ++sn) {
-          const int n_idx =
-              dv * chunk_size + n_sg_start + sn * sub_group_size + sg_local_id;
-          CUTE_UNROLL
-          for (int sm = 0; sm < SG_M; ++sm) {
-            const int m_idx = m_sg_start + sm;
-            if (m_idx >= current_chunk_size) {
-              continue;
-            }
-            const int64_t out_row = token_indx[out_token_start + m_idx];
-            core_attn_out
-                [out_row * num_heads * head_dim +
-                 static_cast<int64_t>(head_id) * head_dim + n_idx] =
-                    static_cast<T>(tSrO(sn * SG_M + sm));
-          }
-        }
+        auto tCrO_d = thr_copy_O_d.partition_sg_fragment_S(gO_C);
+        auto tCgO_d = thr_copy_O_d.partition_D(gO_C);
+        reorder(tSrO, tCrO_d);
+        copy(copy_O_d, tCrO_d, tCgO_d);
       };
 
       if (has_prev_state) {
@@ -1603,25 +1692,26 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
         }
       }
 
-      // --- S := (S0 + U^T @ Kb) * diag(Tl) -------------------------------
+      // --- S := S0 * diag(Tl) + U^T @ Kd --------------------------------
+      // `Kd = Kb * diag(Tl)` keeps the decay difference exp(G_last - G) <= 1
+      // inside the key operand, so the product cannot overflow the way
+      // `(S0 + U^T @ Kb) * diag(Tl)` can when exp(-G) is large.
       // Separates the reads of the carried `S` above from the stores below,
       // and publishes the final `U` to the sub-groups that read other blocks
       // of it. Both operands are in global memory.
       sycl::group_barrier(item.get_group());
-      // Load the carried state into the accumulator (or start from zero on the
-      // first chunk of a fresh sequence).
-      auto init_state = [&](auto& tSrS, auto const& gS_C) {
-        if (has_prev_state) {
-          auto tCgS_c = thr_copy_S_c.partition_S(gS_C);
-          auto tCrS_c = thr_copy_S_c.partition_sg_fragment_D(gS_C);
-          copy(copy_S_c, tCgS_c, tCrS_c);
-          reorder(tCrS_c, tSrS);
-        } else {
+      // Load the carried state decayed to the chunk end (or start from zero on
+      // the first chunk of a fresh sequence). The decay is per key channel,
+      // i.e. per output column.
+      auto init_state = [&](auto& tSrS, auto const& gS_C, int dk) {
+        if (!has_prev_state) {
           clear(tSrS);
+          return;
         }
-      };
-      // The end-of-chunk decay is per key channel, i.e. per output column.
-      auto scale_and_store = [&](auto& tSrS, auto const& gS_C, int dk) {
+        auto tCgS_c = thr_copy_S_c.partition_S(gS_C);
+        auto tCrS_c = thr_copy_S_c.partition_sg_fragment_D(gS_C);
+        copy(copy_S_c, tCgS_c, tCrS_c);
+        reorder(tCrS_c, tSrS);
         CUTE_UNROLL
         for (int sn = 0; sn < SG_N / sub_group_size; ++sn) {
           const int n_idx =
@@ -1632,6 +1722,8 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
             tSrS(sn * SG_M + sm) *= scale;
           }
         }
+      };
+      auto store_state = [&](auto& tSrS, auto const& gS_C) {
         auto tCrS_d = thr_copy_S_d.partition_sg_fragment_S(gS_C);
         auto tCgS_d = thr_copy_S_d.partition_D(gS_C);
         reorder(tSrS, tCrS_d);
@@ -1649,13 +1741,13 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
               cS, wg_tile, make_coord(dv, dk + 1, 0), Step<_1, _1, X>{});
           auto tSrS0 = thr_mma.partition_sg_fragment_C(gS_C0);
           auto tSrS1 = thr_mma.partition_sg_fragment_C(gS_C1);
-          init_state(tSrS0, gS_C0);
-          init_state(tSrS1, gS_C1);
+          init_state(tSrS0, gS_C0, dk);
+          init_state(tSrS1, gS_C1, dk + 1);
 
           gemm_TTS_fused_2B(
               U_tensor_T,
-              Kb_tensor_T,
-              Kb_tensor_T,
+              Kd_tensor_T,
+              Kd_tensor_T,
               tSrS0,
               tSrS1,
               dv,
@@ -1663,18 +1755,22 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
               dk + 1,
               mma);
 
-          scale_and_store(tSrS0, gS_C0, dk);
-          scale_and_store(tSrS1, gS_C1, dk + 1);
+          store_state(tSrS0, gS_C0);
+          store_state(tSrS1, gS_C1);
         }
         for (; dk < num_d_tiles; ++dk) {
           Tensor gS_C =
               local_tile(cS, wg_tile, make_coord(dv, dk, 0), Step<_1, _1, X>{});
           auto tSrS = thr_mma.partition_sg_fragment_C(gS_C);
-          init_state(tSrS, gS_C);
-          gemm_TTS(U_tensor_T, Kb_tensor_T, tSrS, dv, dk, mma);
-          scale_and_store(tSrS, gS_C, dk);
+          init_state(tSrS, gS_C, dk);
+          gemm_TTS(U_tensor_T, Kd_tensor_T, tSrS, dv, dk, mma);
+          store_state(tSrS, gS_C);
         }
       }
+    }
+    if (checkpoint_chunk == current_chunks) {
+      sycl::group_barrier(item.get_group());
+      copy_checkpoint();
     }
     return;
   }

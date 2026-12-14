@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <functional>
 #include <type_traits>
 
 #include <sycl/sycl.hpp>
@@ -26,42 +25,42 @@ class ChunkKdaComputeWUKernel;
 template <typename T, typename StateT>
 class ChunkKdaFwdOKernel;
 
-// Returns false when `abort_after_prepare` reports that stage 1 produced a
-// cumulative log-decay the later stages cannot represent. In that case only the
-// scratch buffers have been written, so the caller is free to fall back to the
-// `opt` backend with the inputs and the state cache untouched.
+// When `fallback_flags` is set, stage 1 flags every sequence whose cumulative
+// log-decay the later stages cannot represent and stage 5 leaves its output and
+// state untouched, so the caller can rerun just those sequences on the
+// token-serial kernel without a host round trip.
 template <typename T, typename StateT>
-bool chunk_kda_launcher(
+void chunk_kda_launcher(
     sycl::queue& queue,
     T* core_attn_out,
     const T* q,
     const T* k,
     const T* v,
     const T* raw_gate,
-    const float* raw_beta,
+    const kda::RawBeta raw_beta,
     const float* a_log,
     const float* dt_bias,
     const float lower_bound,
-    int* saturated,
+    const float scale,
+    const bool use_qk_l2norm,
+    int* fallback_flags,
     T* Ka,
     T* Kb,
+    T* Kd,
     T* Qt,
-    T* Vp,
+    T* Vp,  // [heads, batch * chunk, dim]: tail chunks only
     T* A,
     T* W,
     T* U,
     float* Tl,
-    StateT* recurrent_state,
-    int64_t recurrent_state_stride_0,
+    StateT* state,
     const int* query_start_loc,
-    const int* state_indices,
-    const bool* has_initial_state,
-    const int* token_indx,
+    const bool has_initial_state,
+    const kda::PrefillCheckpoints checkpoints,
     const int batch_size,
     const int total_virtual_seqlen,
     const int num_heads,
-    const int head_dim,
-    const std::function<bool()>* abort_after_prepare = nullptr) {
+    const int head_dim) {
   using Element_non_CV = cutlass::platform::remove_cv_t<T>;
   auto op = XE_DPAS_TT<8, float, Element_non_CV>{};
 
@@ -110,6 +109,7 @@ bool chunk_kda_launcher(
               chunk_kda_prepare_vec_kernel<T, V>(
                   Ka,
                   Kb,
+                  Kd,
                   Qt,
                   Vp,
                   Tl,
@@ -121,9 +121,10 @@ bool chunk_kda_launcher(
                   a_log,
                   dt_bias,
                   lower_bound,
-                  saturated,
+                  scale,
+                  use_qk_l2norm,
+                  fallback_flags,
                   query_start_loc,
-                  token_indx,
                   total_virtual_seqlen,
                   batch_size,
                   num_heads,
@@ -156,6 +157,7 @@ bool chunk_kda_launcher(
                 local_mem,
                 Ka,
                 Kb,
+                Kd,
                 Qt,
                 Vp,
                 Tl,
@@ -167,19 +169,16 @@ bool chunk_kda_launcher(
                 a_log,
                 dt_bias,
                 lower_bound,
-                saturated,
+                scale,
+                use_qk_l2norm,
+                fallback_flags,
                 query_start_loc,
-                token_indx,
                 total_virtual_seqlen,
                 batch_size,
                 num_heads,
                 head_dim);
           });
     });
-  }
-
-  if (abort_after_prepare != nullptr && (*abort_after_prepare)()) {
-    return false;
   }
 
   // --- stage 2: A = I + tril_strict(Ka @ Kb^T) ------------------------------
@@ -202,6 +201,7 @@ bool chunk_kda_launcher(
                 Ka,
                 Kb,
                 query_start_loc,
+                fallback_flags,
                 total_virtual_seqlen,
                 batch_size,
                 num_heads,
@@ -230,6 +230,7 @@ bool chunk_kda_launcher(
             chunk_kda_inverse_opt_kernel<T, MMAInverse>(
                 A,
                 query_start_loc,
+                fallback_flags,
                 total_virtual_seqlen,
                 batch_size,
                 num_heads);
@@ -250,6 +251,7 @@ bool chunk_kda_launcher(
                 local_mem,
                 A,
                 query_start_loc,
+                fallback_flags,
                 total_virtual_seqlen,
                 batch_size,
                 num_heads);
@@ -280,7 +282,7 @@ bool chunk_kda_launcher(
                 Vp,
                 v,
                 query_start_loc,
-                token_indx,
+                fallback_flags,
                 total_virtual_seqlen,
                 batch_size,
                 num_heads,
@@ -315,13 +317,13 @@ bool chunk_kda_launcher(
                 U,
                 Qt,
                 Kb,
+                Kd,
                 Tl,
-                recurrent_state,
-                recurrent_state_stride_0,
+                state,
                 query_start_loc,
-                state_indices,
                 has_initial_state,
-                token_indx,
+                checkpoints,
+                fallback_flags,
                 batch_size,
                 total_virtual_seqlen,
                 num_heads,
@@ -330,8 +332,6 @@ bool chunk_kda_launcher(
           });
     });
   }
-
-  return true;
 }
 
 }  // namespace kda_xe2

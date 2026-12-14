@@ -84,7 +84,7 @@ Important build environment variables:
   `VLLM_XPU_ENABLE_XE3P`, and are selected at runtime on Xe3p devices; set
   `VLLM_XPU_DISABLE_QUANT_ASM=1` to force the portable path.
 - `BASIC_KERNELS_ENABLED`, `FA2_KERNELS_ENABLED`, `MOE_KERNELS_ENABLED`,
-  `GDN_KERNELS_ENABLED`, `MQA_LOGITS_KERNELS_ENABLED`,
+  `GDN_KERNELS_ENABLED`, `KDA_KERNELS_ENABLED`, `MQA_LOGITS_KERNELS_ENABLED`,
   `XPU_SPECIFIC_KERNELS_ENABLED`, `XPUMEM_ALLOCATOR_ENABLED`: extension or
   kernel-family toggles forwarded from `setup.py` to CMake.
 - `VLLM_XPU_ENABLE_ONEDNN`: enable or disable the oneDNN-backed GEMM kernels in
@@ -127,7 +127,7 @@ The build produces Python extension modules under `vllm_xpu_kernels/`:
 | `_C` | `csrc/*.cpp`, `csrc/quantization/**` | Core ops such as RMS norm, activations, RoPE, cache ops, quantization, tensor utilities, memory info, and top-k per row. |
 | `_vllm_fa2_C` | `csrc/flash_attn/*.cpp`, `csrc/xpu/attn/**` | Flash attention and variable-length attention interfaces. |
 | `_moe_C` | `csrc/moe/*.cpp` | MoE ops such as align, gather, sum, grouped top-k, and fused grouped top-k. |
-| `_xpu_C` | `csrc/xpu/*.cpp` and subdirectories | XPU-specific ops such as LoRA, grouped GEMM, GDN attention, MQA logits, samplers, and RoPE variants. |
+| `_xpu_C` | `csrc/xpu/*.cpp` and subdirectories | XPU-specific ops such as LoRA, grouped GEMM, GDN attention, KDA attention, MQA logits, samplers, and RoPE variants. |
 | `xpumem_allocator` | `csrc/utils/mem_alloc.cpp` | XPU memory allocator hooks with Python callbacks. |
 
 Op registration generally follows this pattern:

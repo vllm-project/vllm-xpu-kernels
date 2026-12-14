@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Cross-check the two ``kda_prefill`` backends.
+
+``VLLM_XPU_KDA_PREFILL_BACKEND`` is read once and cached inside the extension,
+so each backend runs in its own process: the tests re-invoke this module as
+``python <this file> <out.pt>``. The token-serial backend is pinned against a
+PyTorch reference in test_kda.py; here it is the golden the chunked XMX
+pipeline has to reproduce, including the sequences the pipeline hands back
+when its decay clamp engages.
+"""
+
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+DEVICE = "xpu"
+NUM_HEADS = 4
+GATE_LOWER_BOUND = -5.0
+# Trained sigmoid-gate models sit in the retention regime: strongly negative
+# logits. Without the shift the bounded gate saturates the chunked pipeline's
+# clamp, which the `_sat` cases do on purpose.
+RETENTION_SHIFT = -2.5
+
+# name: (sequence lengths, head_dim, final state dtype, gate lower bound,
+#        gate shift per sequence, checkpoint offsets)
+CASES = {
+    "b1_d128": ((256, ), 128, "float32", None, (0.0, ), (128, )),
+    "b3_d64_mixed": ((1, 192, 333), 64, "float32", None, (0.0, ) * 3,
+                     (0, 64, 320)),
+    "b2_d256": ((130, 200), 256, "float32", None, (0.0, ) * 2, (64, 0)),
+    "b2_d128_bf16_state": ((160, 160), 128, "bfloat16", None, (0.0, ) * 2,
+                           (128, 64)),
+    "b2_d128_lb": ((192, 256), 128, "float32", GATE_LOWER_BOUND,
+                   (RETENTION_SHIFT, ) * 2, (64, 128)),
+    "b4_d64_empty": ((0, 300, 1, 211), 64, "float32", None, (0.0, ) * 4,
+                     (0, 256, 0, 64)),
+    # Every sequence saturates the clamp and is recomputed token by token.
+    "b2_d128_lb_sat": ((192, 160), 128, "float32", GATE_LOWER_BOUND,
+                       (0.0, 0.0), (64, 128)),
+    # Only the second sequence saturates: the hand-off is per sequence.
+    "b3_d64_lb_onesat": ((256, 192, 130), 64, "float32", GATE_LOWER_BOUND,
+                         (RETENTION_SHIFT, 8.0, RETENTION_SHIFT),
+                         (128, 64, 64)),
+    "b2_d128_softplus_sat": ((200, 256), 128, "float32", None, (0.0, 6.0),
+                             (128, 192)),
+}
+
+
+def _build(case, seed):
+    lens, head_dim, state_dtype, lower_bound, shifts, offsets = case
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    def rand(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=gen) * scale).to(DEVICE)
+
+    T, N, H, D = sum(lens), len(lens), NUM_HEADS, head_dim
+    cu = torch.zeros(N + 1, dtype=torch.int32)
+    cu[1:] = torch.tensor(lens).cumsum(0)
+    raw_g = rand(1, T, H, D, scale=0.5)
+    for n, shift in enumerate(shifts):
+        raw_g[:, cu[n]:cu[n + 1]] += shift
+    # q/k/v are row-strided slices of one projection, like vLLM's mixed_qkv.
+    packed = rand(T, 3 * H * D + 64, scale=0.5).to(torch.bfloat16)
+    q, k, v = (packed[:, i * H * D:(i + 1) * H * D].view(1, T, H, D)
+               for i in range(3))
+    return dict(
+        out=torch.zeros(1, T, H, D, dtype=torch.bfloat16, device=DEVICE),
+        q=q,
+        k=k,
+        v=v,
+        raw_g=raw_g.to(torch.bfloat16),
+        raw_beta=rand(T, H + 3).to(torch.bfloat16)[:, :H].unsqueeze(0),
+        A_log=rand(H, scale=0.1),
+        dt_bias=rand(H * D, scale=0.1),
+        lower_bound=lower_bound,
+        cu=cu.to(DEVICE),
+        initial=rand(N, H, D, D, scale=0.1),
+        final=torch.zeros(N, H, D, D, dtype=getattr(torch, state_dtype),
+                          device=DEVICE),
+        ckpt=torch.full((N, H, D, D), 7.0, device=DEVICE),
+        offsets=torch.tensor(offsets, dtype=torch.int32, device=DEVICE),
+    )
+
+
+def _build_large_value(per_token_logit, value):
+    """One 128-token sequence of unit keys with beta ~ 1 and one large value.
+
+    With the bounded gate at -5 and `A_log = 0`, a gate logit of -1.1 decays
+    by ~-1.25 per token, i.e. ~-80 over a 64-token chunk, past the pipeline's
+    clamp; -1.49 stays just inside it at ~-59. A state update that multiplies
+    the values by exp(-G) before applying the decay overflows fp32 on these
+    inputs.
+    """
+    T, H, D = 128, NUM_HEADS, 128
+    gen = torch.Generator(device="cpu").manual_seed(5)
+    unit = torch.zeros(1, T, H, D)
+    unit[..., 0] = 1.0
+    v = torch.randn(1, T, H, D, generator=gen) * 0.1
+    v[0, 0, :, 3] = value
+    return dict(
+        out=torch.zeros(1, T, H, D, dtype=torch.bfloat16, device=DEVICE),
+        q=unit.to(DEVICE, torch.bfloat16),
+        k=unit.to(DEVICE, torch.bfloat16),
+        v=v.to(DEVICE, torch.bfloat16),
+        raw_g=torch.full((1, T, H, D), per_token_logit, dtype=torch.bfloat16,
+                         device=DEVICE),
+        raw_beta=torch.full((1, T, H), 10.0, dtype=torch.bfloat16,
+                            device=DEVICE),
+        A_log=torch.zeros(H, device=DEVICE),
+        dt_bias=None,
+        lower_bound=GATE_LOWER_BOUND,
+        cu=torch.tensor([0, T], dtype=torch.int32, device=DEVICE),
+        initial=(torch.randn(1, H, D, D, generator=gen) * 0.1).to(DEVICE),
+        final=torch.zeros(1, H, D, D, device=DEVICE),
+        ckpt=torch.zeros(1, H, D, D, device=DEVICE),
+        offsets=torch.tensor([64], dtype=torch.int32, device=DEVICE),
+    )
+
+
+LARGE_VALUE_CASES = {
+    "large_value_at_clamp": (-1.1, 2.0**17),
+    "large_value_inside_clamp": (-1.49, 2.0**45),
+}
+
+
+def _run(t):
+    from torch.profiler import ProfilerActivity, profile
+
+    D = t["q"].shape[-1]
+    with profile(activities=[ProfilerActivity.XPU]) as prof:
+        torch.ops._xpu_C.kda_prefill(t["out"], t["q"], t["k"], t["v"],
+                                     t["raw_g"], t["raw_beta"], t["A_log"],
+                                     t["dt_bias"], D**-0.5, t["lower_bound"],
+                                     True, t["cu"], t["initial"], t["final"],
+                                     t["ckpt"], t["offsets"])
+        torch.xpu.synchronize()
+    result = {name: t[name].float().cpu() for name in ("out", "final", "ckpt")}
+    # Which backend actually ran, so a forced backend cannot silently fall
+    # back to the other one.
+    result["chunk_ran"] = any("ChunkKdaFwdO" in event.name
+                              for event in prof.events())
+    return result
+
+
+def _worker(out_path):
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    results = {
+        name: _run(_build(case, seed))
+        for seed, (name, case) in enumerate(sorted(CASES.items()))
+    }
+    for name, (logit, value) in LARGE_VALUE_CASES.items():
+        results[name] = _run(_build_large_value(logit, value))
+    torch.save(results, out_path)
+
+
+def _collect(backend, tmp_path):
+    out_path = str(tmp_path / f"{backend}.pt")
+    env = dict(os.environ)
+    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = backend
+    env.setdefault("PYTHONPATH", os.getcwd())
+    subprocess.run([sys.executable, os.path.abspath(__file__), out_path],
+                   check=True,
+                   env=env)
+    return torch.load(out_path)
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
+def test_chunk_matches_the_serial_backend(tmp_path):
+    reference = _collect("serial", tmp_path)
+    actual = _collect("chunk", tmp_path)
+    assert reference.keys() == actual.keys()
+    for case in reference:
+        assert actual[case]["chunk_ran"], case
+        assert not reference[case]["chunk_ran"], case
+        if case in LARGE_VALUE_CASES:
+            # Errors scale with the 2^17 value, so compare relative to the
+            # largest magnitude.
+            for name in ("out", "final", "ckpt"):
+                act, ref = actual[case][name], reference[case][name]
+                assert torch.isfinite(act).all(), f"{case}/{name}"
+                err = (act - ref).abs().max() / ref.abs().max()
+                assert err < 2e-2, f"{case}/{name}: relative error {err}"
+            continue
+        for name in ("out", "final", "ckpt"):
+            torch.testing.assert_close(
+                actual[case][name],
+                reference[case][name],
+                atol=6e-2,
+                rtol=6e-2,
+                msg=lambda m, c=case, n=name: f"{c}/{n} mismatch\n{m}")
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
+def test_unknown_backend_is_rejected(tmp_path):
+    env = dict(os.environ)
+    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = "recurrent"
+    env.setdefault("PYTHONPATH", os.getcwd())
+    done = subprocess.run(
+        [sys.executable,
+         os.path.abspath(__file__),
+         str(tmp_path / "rejected.pt")],
+        env=env,
+        capture_output=True,
+        text=True)
+    assert done.returncode != 0
+    assert "auto, chunk or serial" in done.stderr
+
+
+if __name__ == "__main__":
+    _worker(sys.argv[1])

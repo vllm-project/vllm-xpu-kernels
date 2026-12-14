@@ -1,0 +1,491 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Kimi Delta Attention ops against a PyTorch reference.
+
+``kda_prefill`` and ``kda_recurrent`` mirror vLLM's Triton
+``chunk_kda_with_fused_gate`` and ``fused_recurrent_kda``; the reference below
+re-implements those functions' semantics token by token in fp32.
+"""
+
+import pytest
+import torch
+
+import vllm_xpu_kernels._xpu_C  # noqa: F401
+from tests.utils import run_with_xpu_graph
+
+DEVICE = "xpu"
+CHUNK = 64
+
+
+# ---------------------------------------------------------------------------
+# Reference
+# ---------------------------------------------------------------------------
+
+
+def _ref_gate(raw_g, A_log, dt_bias, lower_bound):
+    """Log-domain decay for ``[tokens, heads, dim]`` raw gates."""
+    H, D = raw_g.shape[-2:]
+    x = raw_g.float()
+    if dt_bias is not None:
+        x = x + dt_bias.float().view(H, D)
+    a = A_log.float().exp().view(H, 1)
+    if lower_bound is None:
+        return -a * torch.where(x > 20.0, x, torch.log1p(torch.exp(x)))
+    return lower_bound * torch.sigmoid(a * x)
+
+
+def _ref_step(state, q, k, v, g, beta, scale, use_qk_l2norm):
+    """One token for all heads; ``state`` is ``[heads, V, K]`` fp32."""
+    q, k, v = q.float(), k.float(), v.float()
+    if use_qk_l2norm:
+        q = q / torch.sqrt(q.square().sum(-1, keepdim=True) + 1e-6)
+        k = k / torch.sqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+    q = q * scale
+    state = state * g.exp().unsqueeze(1)
+    v = (v - (state * k.unsqueeze(1)).sum(-1)) * beta.unsqueeze(-1)
+    state = state + v.unsqueeze(-1) * k.unsqueeze(1)
+    return state, (state * q.unsqueeze(1)).sum(-1)
+
+
+def ref_prefill(q, k, v, raw_g, raw_beta, A_log, dt_bias, scale, lower_bound,
+                use_qk_l2norm, cu_seqlens, initial_state, checkpoint_offsets):
+    """``chunk_kda_with_fused_gate``: returns out, final states, checkpoints."""
+    _, T, H, D = q.shape
+    out = torch.zeros(T, H, D, device=q.device)
+    g = _ref_gate(raw_g[0], A_log, dt_bias, lower_bound)
+    beta = raw_beta[0].float().sigmoid()
+    finals, checkpoints = [], {}
+    cu = cu_seqlens.tolist()
+    for n in range(len(cu) - 1):
+        state = (initial_state[n].float().clone()
+                 if initial_state is not None else torch.zeros(
+                     H, D, D, device=q.device))
+        start, end = cu[n], cu[n + 1]
+        offset = (int(checkpoint_offsets[n])
+                  if checkpoint_offsets is not None else 0)
+        for t in range(start, end):
+            state, out[t] = _ref_step(state, q[0, t], k[0, t], v[0, t], g[t],
+                                      beta[t], scale, use_qk_l2norm)
+            # Triton stores only chunk-aligned offsets strictly inside the
+            # sequence.
+            if (t - start + 1 == offset and offset % CHUNK == 0
+                    and offset < end - start):
+                checkpoints[n] = state.clone()
+        finals.append(state)
+    return out, torch.stack(finals), checkpoints
+
+
+def ref_recurrent(out, q, k, v, raw_g, raw_beta, A_log, dt_bias, scale,
+                  lower_bound, use_qk_l2norm, state, cu_seqlens, indices,
+                  num_accepted_tokens):
+    """``fused_recurrent_kda``, updating ``out`` and the ``state`` pool."""
+    g = _ref_gate(raw_g[0], A_log, dt_bias, lower_bound)
+    beta = raw_beta[0].float().sigmoid()
+    cu = cu_seqlens.tolist()
+    spec = indices.dim() == 2
+    for n in range(len(cu) - 1):
+        start, end = cu[n], cu[n + 1]
+        if end <= start:
+            continue
+        column = 0
+        if num_accepted_tokens is not None:
+            column = max(int(num_accepted_tokens[n]) - 1, 0)
+        slot = int(indices[n, column] if spec else indices[n])
+        if slot <= 0:
+            out[0, start] = 0
+            continue
+        s = state[slot].float()
+        for t in range(start, end):
+            s, o = _ref_step(s, q[0, t], k[0, t], v[0, t], g[t], beta[t],
+                             scale, use_qk_l2norm)
+            out[0, t] = o.to(out.dtype)
+            if spec:
+                target = int(indices[n, t - start])
+                if target > 0:
+                    state[target] = s.to(state.dtype)
+        if not spec:
+            state[slot] = s.to(state.dtype)
+
+
+# ---------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------
+
+
+def _make(num_tokens, H, D, dtype, *, layout="dense", beta_dtype=None,
+          gate_shift=0.0, seed=0):
+    """q/k/v/raw_g/raw_beta/A_log/dt_bias for ``num_tokens`` tokens.
+
+    ``layout="packed"`` slices q/k/v out of one wider projection row, like
+    vLLM's ``mixed_qkv``; ``"odd"`` also gives that row an odd pitch, which
+    rules out vector messages. ``raw_beta`` is always a token-strided view.
+    """
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    def rand(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=gen) * scale).to(DEVICE)
+
+    hidden = H * D
+    if layout == "dense":
+        q, k, v = (rand(1, num_tokens, H, D, scale=0.5).to(dtype)
+                   for _ in range(3))
+    else:
+        pitch = 3 * hidden + (3 if layout == "odd" else 24)
+        packed = rand(num_tokens, pitch, scale=0.5).to(dtype)
+        q, k, v = (packed[:, i * hidden:(i + 1) * hidden].view(
+            1, num_tokens, H, D) for i in range(3))
+    raw_g = (rand(1, num_tokens, H, D, scale=0.5) + gate_shift).to(dtype)
+    beta_rows = rand(num_tokens, H + 5).to(beta_dtype or dtype)
+    raw_beta = beta_rows[:, 2:2 + H].unsqueeze(0)
+    A_log = rand(H, scale=0.1)
+    dt_bias = rand(hidden, scale=0.1)
+    return q, k, v, raw_g, raw_beta, A_log, dt_bias
+
+
+def _cu(lens):
+    return torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()],
+                        dtype=torch.int32,
+                        device=DEVICE)
+
+
+def _tol(dtype):
+    return {
+        torch.bfloat16: 6e-2,
+        torch.float16: 2e-2,
+        torch.float32: 2e-3
+    }[dtype]
+
+
+# ---------------------------------------------------------------------------
+# kda_prefill
+# ---------------------------------------------------------------------------
+
+# name: (sequence lengths, checkpoint offsets). Offsets cover 0 ("none"), an
+# unaligned value, an offset equal to the sequence length (not stored) and
+# aligned ones strictly inside a sequence. Long bf16 batches take the chunked
+# pipeline, short ones the token-serial kernel.
+PREFILL_CASES = {
+    "short": ((5, 0, 37, 1), (0, 0, 0, 0)),
+    "long": ((256, 1, 0, 320, 128), (128, 0, 0, 192, 128)),
+    "long_unaligned": ((192, 160), (100, 64)),
+}
+
+
+@pytest.mark.parametrize("case", list(PREFILL_CASES))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_kda_prefill(case, dtype, lower_bound, state_dtype):
+    lens, offsets = PREFILL_CASES[case]
+    H, D = 4, 64
+    T, N = sum(lens), len(lens)
+    # A retention-regime logit keeps the bounded gate inside the chunked
+    # pipeline's decay range; test_kda_backends.py covers the fallback.
+    shift = -2.5 if lower_bound is not None else 0.0
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(
+        T, H, D, dtype, layout="packed", beta_dtype=torch.bfloat16,
+        gate_shift=shift, seed=len(case))
+    cu = _cu(lens)
+    initial = (torch.randn(N, H, D, D, device=DEVICE) * 0.1).to(state_dtype)
+    final = torch.full((N, H, D, D), 7.0, dtype=state_dtype, device=DEVICE)
+    checkpoint_offsets = torch.tensor(offsets, dtype=torch.int32,
+                                      device=DEVICE)
+    checkpoint_state = torch.full((N, H, D, D), 7.0, dtype=state_dtype,
+                                  device=DEVICE)
+    out = torch.empty(1, T, H, D, dtype=dtype, device=DEVICE)
+    scale = D**-0.5
+
+    torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
+                                 scale, lower_bound, True, cu, initial, final,
+                                 checkpoint_state, checkpoint_offsets)
+
+    ref_out, ref_final, ref_ckpt = ref_prefill(q, k, v, raw_g, raw_beta, A_log,
+                                               dt_bias, scale, lower_bound,
+                                               True, cu, initial,
+                                               checkpoint_offsets)
+    tol = max(_tol(dtype), _tol(state_dtype))
+    torch.testing.assert_close(out[0].float(), ref_out, atol=tol, rtol=tol)
+    torch.testing.assert_close(final.float(), ref_final, atol=tol, rtol=tol)
+    for n in range(N):
+        if n in ref_ckpt:
+            torch.testing.assert_close(checkpoint_state[n].float(),
+                                       ref_ckpt[n],
+                                       atol=tol,
+                                       rtol=tol)
+        else:
+            assert (checkpoint_state[n] == 7.0).all(), n
+
+
+@pytest.mark.parametrize("case", ["short", "long"])
+@torch.inference_mode()
+def test_kda_prefill_optional_arguments(case):
+    """No initial or final state, no dt_bias, no L2 norm and a custom scale,
+    with q/k/v and out all strided."""
+    lens = PREFILL_CASES[case][0]
+    H, D, dtype = 2, 128, torch.bfloat16
+    T = sum(lens)
+    q, k, v, raw_g, raw_beta, A_log, _ = _make(T, H, D, dtype,
+                                               layout="packed",
+                                               beta_dtype=torch.float32)
+    q, k = q * 0.2, k * 0.2
+    cu = _cu(lens)
+    out_rows = torch.full((T, H * D + 16), 5.0, dtype=dtype, device=DEVICE)
+    out = out_rows[:, :H * D].view(1, T, H, D)
+    torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log, None,
+                                 0.3, None, False, cu, None, None)
+    ref_out, _, _ = ref_prefill(q, k, v, raw_g, raw_beta, A_log, None, 0.3,
+                                None, False, cu, None, None)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
+    assert (out_rows[:, H * D:] == 5.0).all()
+
+
+@torch.inference_mode()
+def test_kda_prefill_final_state_of_empty_sequences():
+    """An empty sequence reports its initial (or zero) state as final."""
+    H, D = 2, 32
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(3, H, D, torch.float16)
+    cu = _cu((0, 3, 0))
+    out = torch.empty_like(q)
+    initial = torch.randn(3, H, D, D, device=DEVICE)
+    for init in (initial, None):
+        final = torch.full_like(initial, 7.0)
+        torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log,
+                                     dt_bias, D**-0.5, None, True, cu, init,
+                                     final)
+        for n in (0, 2):
+            expected = initial[n] if init is not None else torch.zeros_like(
+                initial[n])
+            torch.testing.assert_close(final[n], expected)
+
+
+@torch.inference_mode()
+def test_kda_prefill_chunk_fallback_runs_in_a_graph():
+    """The chunked pipeline hands saturating sequences to the token-serial
+    kernel on the device. A host synchronization could not be captured, and
+    the replay has to match the reference including the saturated
+    sequence."""
+    H, D, dtype = 2, 64, torch.bfloat16
+    lens = (192, 160)
+    T = sum(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, dtype,
+                                                     gate_shift=-2.5)
+    # Saturate the bounded gate of the second sequence only.
+    raw_g[:, lens[0]:] += 8.0
+    cu = _cu(lens)
+    initial = torch.randn(2, H, D, D, device=DEVICE) * 0.1
+
+    def run(q, k, v, raw_g, raw_beta, cu, initial):
+        out = torch.empty(1, T, H, D, dtype=dtype, device=DEVICE)
+        final = torch.empty(2, H, D, D, device=DEVICE)
+        torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log,
+                                     dt_bias, D**-0.5, -5.0, True, cu, initial,
+                                     final)
+        return out, final
+
+    out, final = run_with_xpu_graph(run,
+                                    [q, k, v, raw_g, raw_beta, cu, initial])
+    ref_out, ref_final, _ = ref_prefill(q, k, v, raw_g, raw_beta, A_log,
+                                        dt_bias, D**-0.5, -5.0, True, cu,
+                                        initial, None)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(final, ref_final, atol=6e-2, rtol=6e-2)
+
+
+# ---------------------------------------------------------------------------
+# kda_recurrent
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["decode", "spec", "spec_no_accepted"])
+@pytest.mark.parametrize("layout", ["dense", "packed", "odd"])
+@pytest.mark.parametrize("dtype,state_dtype", [
+    (torch.bfloat16, torch.float32),
+    (torch.bfloat16, torch.bfloat16),
+    (torch.float16, torch.float32),
+    (torch.float32, torch.float32),
+])
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+@torch.inference_mode()
+def test_kda_recurrent(mode, layout, dtype, state_dtype, lower_bound):
+    H, D, num_slots = 4, 128, 16
+    if mode == "decode":
+        lens = (1, 1, 1, 1)
+        # Slot 0 (vLLM's null block) and -1 are padding.
+        indices = torch.tensor([3, 0, 7, -1], dtype=torch.int32,
+                               device=DEVICE)
+        accepted = None
+    else:
+        lens = (3, 3, 0, 3)
+        indices = torch.tensor(
+            [[1, 2, 3], [4, 0, 6], [8, 9, 10], [0, 12, 13]],
+            dtype=torch.int32,
+            device=DEVICE)
+        accepted = (torch.tensor([3, 1, 2, 2], dtype=torch.int32,
+                                 device=DEVICE)
+                    if mode == "spec" else None)
+    T = sum(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(
+        T, H, D, dtype, layout=layout, beta_dtype=torch.bfloat16)
+    cu = _cu(lens)
+    state = (torch.randn(num_slots, H, D, D, device=DEVICE) * 0.1).to(
+        state_dtype)
+    out = torch.full((1, T, H, D), 7.0, dtype=dtype, device=DEVICE)
+    ref_state, ref_out = state.clone(), out.clone()
+
+    torch.ops._xpu_C.kda_recurrent(out, q, k, v, raw_g, raw_beta, A_log,
+                                   dt_bias, D**-0.5, lower_bound, True, state,
+                                   cu, indices, accepted)
+    ref_recurrent(ref_out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5,
+                  lower_bound, True, ref_state, cu, indices, accepted)
+
+    tol = max(_tol(dtype), _tol(state_dtype))
+    torch.testing.assert_close(out, ref_out, atol=tol, rtol=tol)
+    torch.testing.assert_close(state, ref_state, atol=tol, rtol=tol)
+
+
+@torch.inference_mode()
+def test_kda_recurrent_packed_decode_view():
+    """``fused_recurrent_kda_packed_decode`` is the decode call on q/k/v views
+    of the packed post-conv ``mixed_qkv``: one token per sequence, a 1D slot
+    per sequence and ``cu_seqlens = arange``."""
+    H, D, B, dtype = 8, 128, 5, torch.bfloat16
+    gen = torch.Generator(device="cpu").manual_seed(3)
+    mixed = (torch.randn(B, 4 * H * D, generator=gen) * 0.5).to(DEVICE, dtype)
+    q, k, v = (mixed[:, i * H * D:(i + 1) * H * D].view(1, B, H, D)
+               for i in range(3))
+    _, _, _, raw_g, raw_beta, A_log, dt_bias = _make(B, H, D, dtype)
+    state = torch.randn(9, H, D, D, device=DEVICE) * 0.1
+    indices = torch.tensor([2, 4, 0, 6, 8], dtype=torch.int32, device=DEVICE)
+    cu = torch.arange(B + 1, dtype=torch.int32, device=DEVICE)
+    out = torch.empty(1, B, H, D, dtype=dtype, device=DEVICE)
+    ref_state, ref_out = state.clone(), torch.empty_like(out)
+    torch.ops._xpu_C.kda_recurrent(out, q, k, v, raw_g, raw_beta, A_log,
+                                   dt_bias, D**-0.5, -5.0, True, state, cu,
+                                   indices)
+    ref_recurrent(ref_out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5,
+                  -5.0, True, ref_state, cu, indices, None)
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
+
+
+@torch.inference_mode()
+def test_kda_recurrent_rejects_accepted_tokens_with_1d_indices():
+    H, D = 2, 32
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(2, H, D, torch.float16)
+    state = torch.zeros(4, H, D, D, device=DEVICE)
+    with pytest.raises(RuntimeError, match="2D ssm_state_indices"):
+        torch.ops._xpu_C.kda_recurrent(
+            torch.empty_like(q), q, k, v, raw_g, raw_beta, A_log, dt_bias,
+            D**-0.5, None, True, state,
+            torch.arange(3, dtype=torch.int32, device=DEVICE),
+            torch.tensor([1, 2], dtype=torch.int32, device=DEVICE),
+            torch.ones(2, dtype=torch.int32, device=DEVICE))
+
+
+
+# ---------------------------------------------------------------------------
+# Malformed metadata and overlapping outputs
+# ---------------------------------------------------------------------------
+
+
+@torch.inference_mode()
+def test_kda_recurrent_ignores_out_of_range_metadata():
+    """Bad spec columns, slots past the pool and sequence bounds past the
+    activations are handled on the device instead of touching memory outside
+    the tensors; well-formed sequences in the same batch are unaffected."""
+    H, D, num_slots = 2, 64, 8
+    T = 12
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D,
+                                                     torch.bfloat16)
+    # The last sequence claims tokens past the end of the activations.
+    cu = torch.tensor([0, 3, 6, 9, 40], dtype=torch.int32, device=DEVICE)
+    indices = torch.tensor(
+        [[1, 2, 3], [4, 9, 5], [6, -7, 7], [0, 0, 0]],
+        dtype=torch.int32,
+        device=DEVICE)
+    # Sequence 2 reads its state from a column past the end of its row.
+    accepted = torch.tensor([3, 1, 9, 1], dtype=torch.int32, device=DEVICE)
+    # The pool is a view of a larger buffer, so stray writes past it (slot 9)
+    # would be visible.
+    buffer = torch.randn(num_slots + 4, H, D, D, device=DEVICE) * 0.1
+    pool = buffer[:num_slots]
+    beyond = buffer[num_slots:].clone()
+    out = torch.full((1, T, H, D), 7.0, dtype=torch.bfloat16, device=DEVICE)
+    ref_state, ref_out = pool.clone(), out.clone()
+    torch.ops._xpu_C.kda_recurrent(out, q, k, v, raw_g, raw_beta, A_log,
+                                   dt_bias, D**-0.5, -5.0, True, pool, cu,
+                                   indices, accepted)
+    # Expected: bounds clamped to T, the out-of-pool slot skipped and the
+    # out-of-row read column treated as a padding slot.
+    ref_recurrent(ref_out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5,
+                  -5.0, True, ref_state, torch.tensor([0, 3, 6, 9, 12]),
+                  torch.tensor([[1, 2, 3], [4, 0, 5], [0, 0, 0], [0, 0, 0]]),
+                  torch.tensor([3, 1, 1, 1]))
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(pool, ref_state, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(buffer[num_slots:], beyond, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("cu", [(0, 200, 400), (0, 300, 180), (-5, 128, 384)])
+@torch.inference_mode()
+def test_kda_prefill_sanitizes_sequence_bounds(cu):
+    """Sequence bounds are clamped to the activations and made monotonic, so
+    malformed `cu_seqlens` cannot index past `T` in either backend."""
+    H, D, T = 2, 64, 384
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, torch.bfloat16)
+    cu = torch.tensor(cu, dtype=torch.int32, device=DEVICE)
+    clean = cu.clamp(0, T).cummax(0).values
+    out = torch.zeros(1, T, H, D, dtype=torch.bfloat16, device=DEVICE)
+    final = torch.empty(2, H, D, D, device=DEVICE)
+    torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
+                                 D**-0.5, None, True, cu, None, final)
+    ref_out, ref_final, _ = ref_prefill(q, k, v, raw_g, raw_beta, A_log,
+                                        dt_bias, D**-0.5, None, True, clean,
+                                        None, None)
+    covered = int(clean[-1]) - int(clean[0])
+    lo = int(clean[0])
+    torch.testing.assert_close(out[0, lo:lo + covered].float(),
+                               ref_out[lo:lo + covered],
+                               atol=6e-2,
+                               rtol=6e-2)
+    torch.testing.assert_close(final, ref_final, atol=6e-2, rtol=6e-2)
+
+
+@pytest.mark.parametrize("bad", [
+    "out_stride0", "state_rows_overlap", "out_overlaps_q", "final_is_ckpt",
+    "final_overlaps_out"
+])
+@torch.inference_mode()
+def test_kda_rejects_overlapping_outputs(bad):
+    H, D, T = 2, 32, 4
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, torch.float16)
+    cu = _cu((T, ))
+    out = torch.empty(1, T, H, D, dtype=torch.float16, device=DEVICE)
+    state = torch.zeros(4, H, D, D, device=DEVICE)
+    final = torch.zeros(1, H, D, D, device=DEVICE)
+    if bad in ("out_stride0", "state_rows_overlap", "out_overlaps_q"):
+        if bad == "out_stride0":
+            out = out[:, :1].expand(1, T, H, D)
+        elif bad == "state_rows_overlap":
+            state = torch.zeros(H * D * D + 32, device=DEVICE).as_strided(
+                (4, H, D, D), (8, D * D, D, 1))
+        else:
+            out = q
+        with pytest.raises(RuntimeError, match="overlap"):
+            torch.ops._xpu_C.kda_recurrent(
+                out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5, None,
+                True, state, cu,
+                torch.ones(1, dtype=torch.int32, device=DEVICE))
+        return
+    ckpt = final if bad == "final_is_ckpt" else None
+    if bad == "final_overlaps_out":
+        final = torch.zeros(1, H, D, D, dtype=torch.float16,
+                            device=DEVICE).view(1, H, D, D)
+        out = final.view(-1)[:T * H * D].view(1, T, H, D)
+    with pytest.raises(RuntimeError, match="overlap"):
+        torch.ops._xpu_C.kda_prefill(
+            out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5, None, True,
+            cu, None, final, ckpt,
+            None if ckpt is None else torch.zeros(
+                1, dtype=torch.int32, device=DEVICE))

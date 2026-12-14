@@ -30,9 +30,9 @@ Kernels are written in SYCL/DPC++ and leverage [oneDNN](https://github.com/oneap
 
 | Category | Operations |
 |---|---|
-| **Normalization** | RMS norm, fused add-RMS norm, layer norm |
+| **Normalization** | RMS norm, fused add-RMS norm, gated RMS norm, layer norm |
 | **Activation** | SiLU-and-mul, mul-and-SiLU, GeLU (fast/new/quick/tanh), SwigluOAI, SituGLU |
-| **Attention** | Flash attention (variable-length), GDN and Kimi Delta attention, XE2 attention variants |
+| **Attention** | Flash attention (variable-length), GDN and Kimi Delta attention (KDA prefill and recurrent decode), XE2 attention variants |
 | **KV Cache** | Paged cache gather, CUDA-aligned page-wise context-parallel cache gather with token-level sequence offsets and aligned 16-byte copies (`_C_cache_ops.cp_gather_cache`) |
 | **Positional Encoding** | Rotary embedding (NeoX and GPT-J styles), DeepSeek scaling RoPE |
 | **Mixture of Experts** | TopK scoring (softmax/sigmoid), grouped TopK, fused grouped TopK; MoE align sum, MoE gather, expert remapping |

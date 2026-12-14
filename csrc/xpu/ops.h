@@ -359,79 +359,6 @@ void gated_delta_rule_non_spec(
     const std::optional<torch::Tensor>& checkpoint_offsets,
     const std::optional<torch::Tensor>& checkpoint_state_indices);
 
-std::vector<torch::Tensor> kda_causal_conv1d(
-    const torch::Tensor& q_proj,
-    const torch::Tensor& k_proj,
-    const torch::Tensor& v_proj,
-    torch::Tensor& conv_state,
-    const torch::Tensor& q_conv_weight,
-    const torch::Tensor& k_conv_weight,
-    const torch::Tensor& v_conv_weight,
-    const int64_t num_prefills,
-    const int64_t num_decodes,
-    const int64_t num_spec_decodes,
-    const std::optional<torch::Tensor>& has_initial_state,
-    const std::optional<torch::Tensor>& non_spec_query_start_loc,
-    const std::optional<torch::Tensor>& non_spec_token_indx,
-    const std::optional<torch::Tensor>& non_spec_state_indices,
-    const std::optional<torch::Tensor>& spec_query_start_loc,
-    const std::optional<torch::Tensor>& spec_token_indx,
-    const std::optional<torch::Tensor>& spec_state_indices,
-    const std::optional<torch::Tensor>& num_accepted_tokens,
-    const int64_t num_actual_tokens);
-
-void kda_gated_delta_rule(
-    torch::Tensor& core_attn_out,
-    const torch::Tensor& q,
-    const torch::Tensor& k,
-    const torch::Tensor& v,
-    const torch::Tensor& raw_gate,
-    const torch::Tensor& raw_beta,
-    torch::Tensor& recurrent_state,
-    const torch::Tensor& A_log,
-    const torch::Tensor& dt_bias,
-    const int64_t num_prefills,
-    const int64_t num_decodes,
-    const int64_t num_spec_decodes,
-    const std::optional<torch::Tensor>& has_initial_state,
-    const std::optional<torch::Tensor>& non_spec_query_start_loc,
-    const std::optional<torch::Tensor>& non_spec_token_indx,
-    const std::optional<torch::Tensor>& non_spec_state_indices,
-    const std::optional<torch::Tensor>& spec_query_start_loc,
-    const std::optional<torch::Tensor>& spec_token_indx,
-    const std::optional<torch::Tensor>& spec_state_indices,
-    const std::optional<torch::Tensor>& num_accepted_tokens,
-    const int64_t num_actual_tokens,
-    const std::optional<double>& gate_lower_bound);
-
-void kda_attention(
-    torch::Tensor& core_attn_out,
-    const torch::Tensor& q_proj,
-    const torch::Tensor& k_proj,
-    const torch::Tensor& v_proj,
-    const torch::Tensor& raw_gate,
-    const torch::Tensor& raw_beta,
-    torch::Tensor& conv_state,
-    torch::Tensor& recurrent_state,
-    const torch::Tensor& q_conv_weight,
-    const torch::Tensor& k_conv_weight,
-    const torch::Tensor& v_conv_weight,
-    const torch::Tensor& A_log,
-    const torch::Tensor& dt_bias,
-    const int64_t num_prefills,
-    const int64_t num_decodes,
-    const int64_t num_spec_decodes,
-    const std::optional<torch::Tensor>& has_initial_state,
-    const std::optional<torch::Tensor>& non_spec_query_start_loc,
-    const std::optional<torch::Tensor>& non_spec_token_indx,
-    const std::optional<torch::Tensor>& non_spec_state_indices,
-    const std::optional<torch::Tensor>& spec_query_start_loc,
-    const std::optional<torch::Tensor>& spec_token_indx,
-    const std::optional<torch::Tensor>& spec_state_indices,
-    const std::optional<torch::Tensor>& num_accepted_tokens,
-    const int64_t num_actual_tokens,
-    const std::optional<double>& gate_lower_bound);
-
 // Legacy fused entry point kept for API backward compatibility. Internally
 // chains causal_conv1d and gated_delta_rule to reproduce the original
 // gdn_attention behavior.
@@ -572,3 +499,41 @@ torch::Tensor
 vmm_tensor_from_ptr(int64_t ptr, int64_t num_bytes, int64_t device_index);
 torch::Tensor vmm_owning_tensor(
     int64_t ptr, int64_t size, int64_t device_index, int64_t handle);
+
+#ifdef VLLM_KDA_ENABLED
+// Kimi Delta Attention, see csrc/xpu/kda/kda_interface.cpp.
+void kda_prefill(
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& raw_g,
+    const torch::Tensor& raw_beta,
+    const torch::Tensor& A_log,
+    const std::optional<torch::Tensor>& dt_bias,
+    double scale,
+    const std::optional<double>& lower_bound,
+    bool use_qk_l2norm,
+    const torch::Tensor& cu_seqlens,
+    const std::optional<torch::Tensor>& initial_state,
+    const std::optional<torch::Tensor>& final_state,
+    const std::optional<torch::Tensor>& checkpoint_state,
+    const std::optional<torch::Tensor>& checkpoint_offsets);
+
+void kda_recurrent(
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& raw_g,
+    const torch::Tensor& raw_beta,
+    const torch::Tensor& A_log,
+    const std::optional<torch::Tensor>& dt_bias,
+    double scale,
+    const std::optional<double>& lower_bound,
+    bool use_qk_l2norm,
+    torch::Tensor& state,
+    const torch::Tensor& cu_seqlens,
+    const torch::Tensor& ssm_state_indices,
+    const std::optional<torch::Tensor>& num_accepted_tokens);
+#endif
