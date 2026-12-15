@@ -272,7 +272,12 @@ set(CMAKE_INSTALL_RPATH "$ORIGIN")
 if(VLLM_GPU_LANG STREQUAL "SYCL")
   # Kernels use the SYCL maximum_registers property and the
   # -fsycl-targets=intel_gpu_<arch> AOT targets, both need DPC++ >= 2026.2.
-  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "2026.2")
+  # Torch's FindSYCLToolkit maps dpclang 7.2.0 to oneAPI 20260200.
+  if(XPU_SYCL_COMPILER STREQUAL "dpclang")
+    if(NOT SYCL_COMPILER_VERSION OR SYCL_COMPILER_VERSION LESS 20260200)
+      message(FATAL_ERROR "dpclang >= 7.2 is required.")
+    endif()
+  elseif(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "2026.2")
     message(
       FATAL_ERROR
         "DPC++ >= 2026.2 is required (found ${CMAKE_CXX_COMPILER_VERSION}).")

@@ -48,6 +48,18 @@ def is_url_available(url: str) -> bool:
     return status == 200
 
 
+def print_sycl_compiler_version(build_dir: str) -> None:
+    """Report the driver CMake selected, even on incremental builds."""
+    with (Path(build_dir) / "CMakeCache.txt").open() as cache:
+        for line in cache:
+            if line.startswith("CMAKE_CXX_COMPILER:"):
+                compiler = line.split("=", 1)[1].strip()
+                print(f"SYCL compiler: {compiler}", flush=True)
+                subprocess.check_call([compiler, "--version"])
+                return
+    raise RuntimeError("CMAKE_CXX_COMPILER not found in CMakeCache.txt")
+
+
 def _build_custom_ops() -> bool:
     return True
 
@@ -217,6 +229,7 @@ class cmake_build_ext(build_ext):
         subprocess.check_call(
             ['cmake', ext.cmake_lists_dir, *build_tool, *cmake_args],
             cwd=self.build_temp)
+        print_sycl_compiler_version(self.build_temp)
 
     def build_extensions(self) -> None:
         # Ensure that CMake is present and working
