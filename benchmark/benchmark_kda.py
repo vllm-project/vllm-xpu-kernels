@@ -28,10 +28,17 @@ bootstrap_benchmark_env(__file__)
 
 import vllm_xpu_kernels._xpu_C  # noqa: F401
 from tests.utils import parse_args, seed_everything
-from benchmark_gdn_attn import WORKLOADS, _simple_random_distribute
+from benchmark_gdn_attn import WORKLOADS, Workload, _simple_random_distribute
 # isort: on
 
 DEVICE = "xpu"
+
+# Many short sequences per prefill call, where the per-call handling of
+# `cu_seqlens` weighs more than the attention itself.
+KDA_WORKLOADS = WORKLOADS + [
+    Workload("prefill_b1024_8", "prefill", 1024, 8),
+    Workload("mix_b1024_32_d075", "mix", 1024, 32, decode_frac=0.75),
+]
 
 
 @dataclass(frozen=True)
@@ -139,7 +146,7 @@ def estimate_bytes_moved(op, kwargs):
 
 def benchmark_kda(shape_name, workload_name, dtype_str, provider, iterations):
     shape = next(s for s in MODEL_SHAPES if s.name == shape_name)
-    workload = next(w for w in WORKLOADS if w.name == workload_name)
+    workload = next(w for w in KDA_WORKLOADS if w.name == workload_name)
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}[dtype_str]
     op, kwargs = make_inputs(shape, workload, dtype)
     for _ in range(5):
@@ -190,7 +197,7 @@ if __name__ == "__main__":
     seed_everything(1234)
     torch.xpu.set_device("xpu:0")
     configs = [(shape.name, workload.name, "bf16") for shape in MODEL_SHAPES
-               for workload in WORKLOADS]
+               for workload in KDA_WORKLOADS]
     benchmark = get_benchmark(configs, iterations=30)
     save_path = ensure_save_path_exists(args.save_path)
     benchmark.run(print_data=True, save_path=save_path)

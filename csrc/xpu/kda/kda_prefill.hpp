@@ -45,22 +45,35 @@ inline kda::PrefillCheckpoints make_checkpoints(
 // clamped to [0, num_tokens] and made non-decreasing (a running maximum). It
 // is a no-op for valid metadata and keeps malformed metadata from walking
 // outside the activations or the chunked pipeline's workspace, without a host
-// round trip.
+// round trip. One work-group scans the bounds in blocks, carrying the running
+// maximum across them.
 inline torch::Tensor sanitize_cu_seqlens(
     sycl::queue& queue, const torch::Tensor& cu_seqlens, int64_t num_tokens) {
+  constexpr int block = 256;
   torch::Tensor clean = torch::empty_like(cu_seqlens);
   const int* src = reinterpret_cast<const int*>(cu_seqlens.data_ptr());
   int* dst = reinterpret_cast<int*>(clean.data_ptr());
   const int count = static_cast<int>(cu_seqlens.size(0));
   const int limit = static_cast<int>(num_tokens);
-  queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
-    const int i = static_cast<int>(id[0]);
-    int value = 0;
-    for (int j = 0; j <= i; ++j) {
-      value = sycl::max(value, src[j]);
-    }
-    dst[i] = sycl::min(value, limit);
-  });
+  queue.parallel_for(
+      sycl::nd_range<1>(block, block), [=](sycl::nd_item<1> item) {
+        const auto group = item.get_group();
+        const int lane = static_cast<int>(item.get_local_id(0));
+        int carry = 0;
+        for (int base = 0; base < count; base += block) {
+          const int i = base + lane;
+          const int value =
+              i < count ? sycl::min(sycl::max(src[i], 0), limit) : 0;
+          const int prefix = sycl::max(
+              sycl::inclusive_scan_over_group(
+                  group, value, sycl::maximum<int>()),
+              carry);
+          if (i < count) {
+            dst[i] = prefix;
+          }
+          carry = sycl::group_broadcast(group, prefix, block - 1);
+        }
+      });
   return clean;
 }
 

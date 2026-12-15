@@ -462,7 +462,12 @@ def test_kda_recurrent_ignores_out_of_range_metadata():
     torch.testing.assert_close(buffer[num_slots:], beyond, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("cu", [(0, 200, 400), (0, 300, 180), (-5, 128, 384)])
+@pytest.mark.parametrize("cu", [
+    (0, 200, 400),
+    (0, 300, 180),
+    (-5, 128, 384),
+    tuple(((i * 37) % 431) - 20 for i in range(601)),
+])
 @torch.inference_mode()
 def test_kda_prefill_sanitizes_sequence_bounds(cu):
     """Sequence bounds are clamped to the activations and made monotonic, so
@@ -472,7 +477,7 @@ def test_kda_prefill_sanitizes_sequence_bounds(cu):
     cu = torch.tensor(cu, dtype=torch.int32, device=DEVICE)
     clean = cu.clamp(0, T).cummax(0).values
     out = torch.zeros(1, T, H, D, dtype=torch.bfloat16, device=DEVICE)
-    final = torch.empty(2, H, D, D, device=DEVICE)
+    final = torch.empty(cu.numel() - 1, H, D, D, device=DEVICE)
     torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
                                  D**-0.5, None, True, cu, None, final)
     ref_out, ref_final, _ = ref_prefill(q, k, v, raw_g, raw_beta, A_log,
