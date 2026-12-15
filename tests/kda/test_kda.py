@@ -524,3 +524,96 @@ def test_kda_rejects_overlapping_outputs(bad):
             cu, None, final, ckpt,
             None if ckpt is None else torch.zeros(
                 1, dtype=torch.int32, device=DEVICE))
+
+
+def _prefill_call(H, D, T, **overrides):
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, torch.float32,
+                                                     layout="dense")
+    args = dict(out=torch.zeros(1, T, H, D, device=DEVICE), q=q, k=k, v=v,
+                raw_g=raw_g, raw_beta=raw_beta, A_log=A_log, dt_bias=dt_bias,
+                scale=D**-0.5, lower_bound=None, use_qk_l2norm=True,
+                cu_seqlens=_cu((T, )),
+                initial_state=torch.randn(1, H, D, D, device=DEVICE),
+                final_state=torch.zeros(1, H, D, D, device=DEVICE),
+                checkpoint_state=None, checkpoint_offsets=None)
+    args.update(overrides)
+    return args
+
+
+def _alias_case(bad):
+    """Arguments for a call whose written tensor overlaps another argument,
+    and the name of the tensor the error must mention."""
+    H, D, T = 2, 32, 4
+    if bad == "out_overlaps_initial":
+        initial = torch.randn(1, H, D, D, device=DEVICE)
+        out = initial.view(-1)[:T * H * D].view(1, T, H, D)
+        return "prefill", _prefill_call(H, D, T, out=out,
+                                        initial_state=initial,
+                                        final_state=None), "initial_state"
+    if bad == "out_overlaps_dt_bias":
+        out = torch.zeros(1, T, H, D, device=DEVICE)
+        return "prefill", _prefill_call(H, D, T, out=out,
+                                        dt_bias=out.view(-1)[:H * D]), \
+            "dt_bias"
+    if bad == "final_overlaps_a_log":
+        final = torch.zeros(1, H, D, D, device=DEVICE)
+        return "prefill", _prefill_call(H, D, T, final_state=final,
+                                        A_log=final.view(-1)[:H]), "A_log"
+    if bad == "final_overlaps_cu_seqlens":
+        final = torch.zeros(1, H, D, D, device=DEVICE)
+        cu = final.view(torch.int32).view(-1)[:2]
+        cu[1] = T
+        return "prefill", _prefill_call(H, D, T, final_state=final,
+                                        cu_seqlens=cu), "cu_seqlens"
+    if bad == "checkpoint_overlaps_offsets":
+        ckpt = torch.zeros(1, H, D, D, device=DEVICE)
+        offsets = ckpt.view(torch.int32).view(-1)[:1]
+        return "prefill", _prefill_call(H, D, T, checkpoint_state=ckpt,
+                                        checkpoint_offsets=offsets), \
+            "checkpoint_offsets"
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(2, H, D, torch.float32,
+                                                     layout="dense")
+    state = torch.randn(4, H, D, D, device=DEVICE)
+    args = dict(out=torch.zeros(1, 2, H, D, device=DEVICE), q=q, k=k, v=v,
+                raw_g=raw_g, raw_beta=raw_beta, A_log=A_log, dt_bias=dt_bias,
+                scale=D**-0.5, lower_bound=None, use_qk_l2norm=True,
+                state=state, cu_seqlens=_cu((1, 1)),
+                ssm_state_indices=torch.tensor([1, 2], dtype=torch.int32,
+                                               device=DEVICE),
+                num_accepted_tokens=None)
+    if bad == "state_overlaps_indices":
+        indices = state.view(torch.int32).view(-1)[-2:]
+        indices.copy_(args["ssm_state_indices"])
+        args["ssm_state_indices"] = indices
+        return "recurrent", args, "ssm_state_indices"
+    if bad == "state_overlaps_dt_bias":
+        args["dt_bias"] = state.view(-1)[:H * D]
+        return "recurrent", args, "dt_bias"
+    assert bad == "out_overlaps_accepted_tokens"
+    accepted = args["out"].view(torch.int32).view(-1)[:2]
+    accepted.fill_(1)
+    args.update(ssm_state_indices=torch.tensor([[1], [2]], dtype=torch.int32,
+                                               device=DEVICE),
+                num_accepted_tokens=accepted)
+    return "recurrent", args, "num_accepted_tokens"
+
+
+@pytest.mark.parametrize("bad", [
+    "out_overlaps_initial", "out_overlaps_dt_bias", "final_overlaps_a_log",
+    "final_overlaps_cu_seqlens", "checkpoint_overlaps_offsets",
+    "state_overlaps_indices", "state_overlaps_dt_bias",
+    "out_overlaps_accepted_tokens"
+])
+@torch.inference_mode()
+def test_kda_rejects_writes_over_other_arguments(bad):
+    """A written tensor may not overlap the initial state, the gate parameters
+    or the index tensors; the call is rejected before anything is written."""
+    op, args, other = _alias_case(bad)
+    before = {
+        name: t.clone()
+        for name, t in args.items() if isinstance(t, torch.Tensor)
+    }
+    with pytest.raises(RuntimeError, match=f"must not overlap {other}"):
+        getattr(torch.ops._xpu_C, f"kda_{op}")(**args)
+    for name, t in before.items():
+        assert torch.equal(args[name], t), name

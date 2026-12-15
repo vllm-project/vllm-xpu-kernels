@@ -40,8 +40,8 @@
 // checked on the device, never on the host: sequence bounds are clamped to the
 // activations (and, for the prefill, made non-decreasing), and slots outside
 // the state pool or spec columns outside `ssm_state_indices` act as padding.
-// Writable outputs must not overlap each other or the inputs, except that
-// `out` may be `v` itself.
+// Writable outputs must not overlap each other or any other argument, except
+// that `out` may be `v` itself and `final_state` may be `initial_state` itself.
 //
 // Host code layout:
 //   kda_validation.hpp  shapes, dtypes, devices and aliasing rules

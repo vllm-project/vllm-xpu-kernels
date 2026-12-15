@@ -3,6 +3,7 @@
 #include <torch/all.h>
 
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <utility>
 
@@ -12,7 +13,8 @@
 // layouts, dtypes and devices, and the read/write aliasing rules. Index
 // tensor contents are never read on the host (see kda_interface.cpp).
 //
-// Aliasing: written tensors must not overlap each other or the activations,
+// Aliasing: every written tensor (`out`, the state pool, `final_state`,
+// `checkpoint_state`) must be disjoint from every other tensor of the call,
 // with two exceptions that mirror the Triton functions: `out` may be `v`
 // itself, and `final_state` may be `initial_state` itself.
 
@@ -198,6 +200,30 @@ inline bool same_view(const torch::Tensor& a, const torch::Tensor& b) {
          a.strides() == b.strides();
 }
 
+// A tensor that a written tensor is checked against; `t` is null for an absent
+// optional argument.
+struct Named {
+  const torch::Tensor* t;
+  const char* name;
+};
+
+inline const torch::Tensor* opt(const std::optional<torch::Tensor>& t) {
+  return t.has_value() ? &*t : nullptr;
+}
+
+inline void check_disjoint(
+    const torch::Tensor& written,
+    const char* name,
+    std::initializer_list<Named> others) {
+  for (const Named& other : others) {
+    TORCH_CHECK(
+        other.t == nullptr || !overlaps(written, *other.t),
+        name,
+        " must not overlap ",
+        other.name);
+  }
+}
+
 // `out` may alias `v` exactly (like the Triton prefill, which writes into `v`
 // when no output is given: every element of `v` is read before the same token's
 // output is written) but must not otherwise overlap the inputs.
@@ -310,6 +336,19 @@ inline PrefillLayout check_prefill(
             checkpoint_offsets->size(0) >= num_seqs,
         "checkpoint_offsets must be contiguous with one value per sequence");
   }
+  check_disjoint(out, "out", {{opt(initial_state), "initial_state"}});
+  const std::initializer_list<Named> params = {
+      {&a_log, "A_log"},
+      {opt(dt_bias), "dt_bias"},
+      {&cu_seqlens, "cu_seqlens"},
+      {opt(checkpoint_offsets), "checkpoint_offsets"}};
+  check_disjoint(out, "out", params);
+  if (final_state.has_value()) {
+    check_disjoint(*final_state, "final_state", params);
+  }
+  if (checkpoint_state.has_value()) {
+    check_disjoint(*checkpoint_state, "checkpoint_state", params);
+  }
   return {shape, num_seqs};
 }
 
@@ -366,6 +405,14 @@ inline RecurrentLayout check_recurrent(
             num_accepted_tokens->size(0) >= num_seqs,
         "num_accepted_tokens must be contiguous with one value per sequence");
   }
+  const std::initializer_list<Named> params = {
+      {&a_log, "A_log"},
+      {opt(dt_bias), "dt_bias"},
+      {&cu_seqlens, "cu_seqlens"},
+      {&ssm_state_indices, "ssm_state_indices"},
+      {opt(num_accepted_tokens), "num_accepted_tokens"}};
+  check_disjoint(out, "out", params);
+  check_disjoint(state, "state", params);
   return {shape, num_seqs, spec};
 }
 
