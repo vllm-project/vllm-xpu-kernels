@@ -327,6 +327,42 @@ def test_kda_prefill_mixed_recompute_in_place(with_initial):
         torch.testing.assert_close(ckpt[n], ref_ckpt[n], atol=6e-2, rtol=6e-2)
 
 
+@pytest.mark.parametrize("with_initial", [True, False])
+@torch.inference_mode()
+def test_kda_prefill_unaligned_final_state(with_initial):
+    """A dense fp32 `final_state` whose base is not 64-byte aligned cannot be
+    the chunked pipeline's working buffer; the result has to match the
+    reference and an aligned `final_state` exactly."""
+    H, D, dtype = 2, 64, torch.bfloat16
+    lens = (256, 192)
+    T, N = sum(lens), len(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, dtype,
+                                                     layout="packed",
+                                                     gate_shift=-2.5,
+                                                     seed=5)
+    cu = _cu(lens)
+    initial = torch.randn(N, H, D, D, device=DEVICE) * 0.1 \
+        if with_initial else None
+    buf = torch.full((N * H * D * D + 1, ), 7.0, device=DEVICE)
+    final = buf[1:].view(N, H, D, D)
+    assert final.is_contiguous() and final.data_ptr() % 64 != 0
+    aligned = torch.full((N, H, D, D), 7.0, device=DEVICE)
+    out = torch.empty(1, T, H, D, dtype=dtype, device=DEVICE)
+    aligned_out = torch.empty_like(out)
+    for o, f in ((out, final), (aligned_out, aligned)):
+        torch.ops._xpu_C.kda_prefill(o, q, k, v, raw_g, raw_beta, A_log,
+                                     dt_bias, D**-0.5, -0.9, True, cu,
+                                     initial, f)
+    ref_out, ref_final, _ = ref_prefill(q, k, v, raw_g, raw_beta, A_log,
+                                        dt_bias, D**-0.5, -0.9, True, cu,
+                                        initial, None)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(final, ref_final, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(final, aligned, atol=0, rtol=0)
+    torch.testing.assert_close(out, aligned_out, atol=0, rtol=0)
+    assert buf[0] == 7.0
+
+
 # ---------------------------------------------------------------------------
 # kda_recurrent
 # ---------------------------------------------------------------------------

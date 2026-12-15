@@ -77,12 +77,17 @@ inline torch::Tensor sanitize_cu_seqlens(
   return clean;
 }
 
+// The chunked kernels use 2D block messages and wide loads on their tensors
+// and state, which need a 64-byte aligned, dense base.
+inline bool is_dense_aligned(const torch::Tensor& t) {
+  return t.is_contiguous() &&
+         reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 64 == 0;
+}
+
 #ifdef VLLM_XPU_ENABLE_XE2
-// The chunked kernels use 2D block messages and wide loads on these tensors,
-// which need a 64-byte aligned, dense base; other layouts are copied.
+// Copies tensors the chunked kernels cannot read in place.
 inline torch::Tensor dense_aligned(const torch::Tensor& t) {
-  if (t.is_contiguous() &&
-      reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 64 == 0) {
+  if (is_dense_aligned(t)) {
     return t;
   }
   return t.clone(at::MemoryFormat::Contiguous);
@@ -90,7 +95,8 @@ inline torch::Tensor dense_aligned(const torch::Tensor& t) {
 #endif
 
 // The dense fp32 state both backends work on: the caller's `final_state` when
-// it already is a dense fp32 tensor (`is_final`), a scratch buffer otherwise.
+// it already is a dense, aligned fp32 tensor (`is_final`), a scratch buffer
+// otherwise.
 struct WorkState {
   torch::Tensor state;
   bool is_final;
@@ -107,7 +113,7 @@ inline WorkState prepare_work_state(
     const torch::Device& device) {
   const bool is_final = final_state.has_value() &&
                         final_state->scalar_type() == at::kFloat &&
-                        final_state->is_contiguous();
+                        is_dense_aligned(*final_state);
   torch::Tensor work = is_final
                            ? *final_state
                            : torch::empty(

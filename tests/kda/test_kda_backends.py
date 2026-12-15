@@ -154,6 +154,11 @@ def _worker(out_path):
     }
     for name, (logit, value) in LARGE_VALUE_CASES.items():
         results[name] = _run(_build_large_value(logit, value))
+    # A dense fp32 final state whose base is not 64-byte aligned.
+    t = _build(CASES["b2_d128_lb"], len(CASES))
+    buf = torch.zeros(t["final"].numel() + 1, device=DEVICE)
+    t["final"] = buf[1:].view_as(t["final"])
+    results["unaligned_final"] = _run(t)
     torch.save(results, out_path)
 
 
