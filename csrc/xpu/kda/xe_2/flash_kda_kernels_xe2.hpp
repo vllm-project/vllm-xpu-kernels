@@ -35,9 +35,10 @@
 //   X = Kt S^T, U = INV' (V - X), O = Qt S^T + M U,
 //   S = S diag(Gm) + U^T Kr.
 //
-// Launches (`flash_kda_xe2`): the tile prefix once, then K1 and K2 per
+// Launches (`flash_kda_xe2`): the tile order once, then K1 and K2 per
 // segment of global tiles:
-//   prefix  prefix[n] = sum_{m < n} ceil(len_m / 16).
+//   layout  numbers the tiles of all sequences round robin (local tile
+//           index first), so a segment advances every sequence.
 //   K1      one sub-group per (tile, head), fully parallel; writes Qt, Kt, Kr,
 //           INV' | M and Gm into the workspace.
 //   K2      one work-group per (sequence, head), sequential over the
@@ -99,7 +100,11 @@ struct Params {
   float scale;
   bool l2norm;
   const int* cu_seqlens;  // sanitized
-  const int* prefix;      // [num_seqs + 1] tiles before each sequence
+  // Tile order (see `layout_kernel`): tiles[num_seqs] and
+  // tile_offset[max_tiles + 1].
+  const int* tiles;
+  const int* tile_offset;
+  int max_tiles;
   int num_seqs;
   int num_heads;
   // Dense fp32 [num_seqs, heads, dim (value), dim (key)].
@@ -326,32 +331,87 @@ inline int* rows_payload(
 }
 
 // ---------------------------------------------------------------------------
-// Tile prefix
+// Tile order. The tiles of all sequences are numbered round robin, by local
+// tile index first and sequence second: tile j of sequence n is global tile
+//   off[j] + rank_j(n),  cnt[j] = #{m : tiles_m > j},
+//   off[j] = sum_{j' < j} cnt[j'],  rank_j(n) = #{m < n : tiles_m > j}.
+// A segment of consecutive global tiles thus advances every sequence of the
+// batch by about the same number of tiles, so K2 runs all sequences in
+// parallel while the segment's workspace stays in the last-level cache.
 // ---------------------------------------------------------------------------
 
-constexpr int prefix_work_group_size = 256;
+constexpr int layout_work_group_size = 1024;
 
-inline void prefix_kernel(
-    int* prefix, const int* cu_seqlens, int num_seqs, sycl::nd_item<1> item) {
+// One work-group: tiles[n] for n < num_seqs, cnt[j] for j < max_tiles and
+// off[j] for j <= max_tiles (off[max_tiles] is the number of tiles).
+// `max_tiles` bounds every sequence's tile count.
+inline void layout_kernel(
+    int* tiles,
+    int* cnt,
+    int* off,
+    const int* cu_seqlens,
+    int num_seqs,
+    int max_tiles,
+    sycl::nd_item<1> item) {
+  constexpr int W = layout_work_group_size;
   const auto group = item.get_group();
-  const int lane = static_cast<int>(item.get_local_id(0));
-  int carry = 0;
-  if (lane == 0) {
-    prefix[0] = 0;
+  const int lid = static_cast<int>(item.get_local_id(0));
+  for (int j = lid; j < max_tiles; j += W) {
+    cnt[j] = 0;
   }
-  for (int base = 0; base < num_seqs; base += prefix_work_group_size) {
-    const int n = base + lane;
-    const int tiles =
-        n < num_seqs ? (cu_seqlens[n + 1] - cu_seqlens[n] + chunk - 1) / chunk
-                     : 0;
-    const int sum =
-        sycl::inclusive_scan_over_group(group, tiles, sycl::plus<int>()) +
-        carry;
-    if (n < num_seqs) {
-      prefix[n + 1] = sum;
+  sycl::group_barrier(group);
+  // Sequence n counts towards cnt[0 .. tiles_n - 1]: mark its last tile here
+  // and take suffix sums below.
+  for (int n = lid; n < num_seqs; n += W) {
+    const int t = (cu_seqlens[n + 1] - cu_seqlens[n] + chunk - 1) / chunk;
+    tiles[n] = t;
+    if (t > 0) {
+      sycl::atomic_ref<
+          int,
+          sycl::memory_order::relaxed,
+          sycl::memory_scope::work_group,
+          sycl::access::address_space::global_space>(cnt[t - 1])
+          .fetch_add(1);
     }
-    carry = sycl::group_broadcast(group, sum, prefix_work_group_size - 1);
   }
+  sycl::group_barrier(group);
+  int carry = 0;
+  for (int top = (max_tiles + W - 1) / W * W - 1; top >= 0; top -= W) {
+    const int j = top - lid;
+    const int v = j < max_tiles ? cnt[j] : 0;
+    const int sum =
+        sycl::inclusive_scan_over_group(group, v, sycl::plus<int>()) + carry;
+    if (j < max_tiles) {
+      cnt[j] = sum;
+    }
+    carry = sycl::group_broadcast(group, sum, W - 1);
+  }
+  sycl::group_barrier(group);
+  if (lid == 0) {
+    off[0] = 0;
+  }
+  carry = 0;
+  for (int base = 0; base < max_tiles; base += W) {
+    const int j = base + lid;
+    const int v = j < max_tiles ? cnt[j] : 0;
+    const int sum =
+        sycl::inclusive_scan_over_group(group, v, sycl::plus<int>()) + carry;
+    if (j < max_tiles) {
+      off[j + 1] = sum;
+    }
+    carry = sycl::group_broadcast(group, sum, W - 1);
+  }
+}
+
+// rank_j(n): the sequences before `seq` with more than `j` tiles.
+inline int rank_before(const Params& p, int seq, int j) {
+  auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+  const int lane = static_cast<int>(sg.get_local_linear_id());
+  int count = 0;
+  for (int m = lane; m < seq; m += sub_group_size) {
+    count += p.tiles[m] > j ? 1 : 0;
+  }
+  return sycl::reduce_over_group(sg, count, sycl::plus<int>());
 }
 
 // ---------------------------------------------------------------------------
@@ -382,23 +442,38 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
   const int group = static_cast<int>(item.get_group(0));
   const int head = group % num_heads;
   const int tile = p.tile_begin + group / num_heads;
-  if (tile >= sycl::min(p.prefix[p.num_seqs], p.tile_end)) {
+  if (tile >= sycl::min(p.tile_offset[p.max_tiles], p.tile_end)) {
     return;
   }
-  // The sequence owning `tile`: the last one starting at or before it, which
-  // is never empty because `tile < prefix[num_seqs]`.
+  // Local tile j: the last one whose first global tile is at or before
+  // `tile`; then the r-th sequence with more than j tiles.
   int lo = 0;
-  int hi = p.num_seqs - 1;
+  int hi = p.max_tiles - 1;
   while (lo < hi) {
     const int mid = (lo + hi + 1) >> 1;
-    if (p.prefix[mid] <= tile) {
+    if (p.tile_offset[mid] <= tile) {
       lo = mid;
     } else {
       hi = mid - 1;
     }
   }
-  const int t0 = p.cu_seqlens[lo] + (tile - p.prefix[lo]) * chunk;
-  const int valid = sycl::min(chunk, p.cu_seqlens[lo + 1] - t0);
+  const int j = lo;
+  int r = tile - p.tile_offset[j];
+  int seq = -1;
+  for (int m0 = 0; seq < 0 && m0 < p.num_seqs; m0 += sub_group_size) {
+    const int m = m0 + lane;
+    const int more = m < p.num_seqs && p.tiles[m] > j ? 1 : 0;
+    const int before =
+        sycl::exclusive_scan_over_group(sg, more, sycl::plus<int>());
+    seq = sycl::reduce_over_group(
+        sg, more && before == r ? m : -1, sycl::maximum<int>());
+    r -= sycl::reduce_over_group(sg, more, sycl::plus<int>());
+  }
+  if (seq < 0) {
+    return;
+  }
+  const int t0 = p.cu_seqlens[seq] + j * chunk;
+  const int valid = sycl::min(chunk, p.cu_seqlens[seq + 1] - t0);
   const int64_t ws =
       static_cast<int64_t>(tile - p.tile_begin) * num_heads + head;
   const int64_t head_off = static_cast<int64_t>(head) * D;
@@ -742,19 +817,36 @@ inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
   const int head = group % num_heads;
   const int seq = group / num_heads;
 
-  const int seq_tile0 = p.prefix[seq];
-  const int tile_lo = sycl::max(seq_tile0, p.tile_begin);
-  const int tile_hi = sycl::min(p.prefix[seq + 1], p.tile_end);
-  if (tile_lo >= tile_hi) {
+  // The sequence's local tiles in this segment: those whose global tile lies
+  // in [tile_begin, tile_end). Global tiles grow with the local index.
+  const int seq_tiles = p.tiles[seq];
+  auto global_tile = [&](int j) {
+    return p.tile_offset[j] + rank_before(p, seq, j);
+  };
+  auto first_at = [&](int lo, int g) {
+    int hi = seq_tiles;
+    while (lo < hi) {
+      const int mid = (lo + hi) >> 1;
+      if (global_tile(mid) >= g) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return lo;
+  };
+  const int j_lo = first_at(0, p.tile_begin);
+  const int j_hi = first_at(j_lo, p.tile_end);
+  if (j_lo >= j_hi) {
     return;
   }
-  // An earlier segment already folded the sequence's tiles before tile_lo
-  // into the state.
-  const int resumed = tile_lo - seq_tile0;
+  // An earlier segment already folded the sequence's tiles before j_lo into
+  // the state.
+  const int resumed = j_lo;
   const int seq_begin = p.cu_seqlens[seq];
   const int seq_end = p.cu_seqlens[seq + 1];
   const int bos = seq_begin + resumed * chunk;
-  const int n_tiles = tile_hi - tile_lo;
+  const int n_tiles = j_hi - j_lo;
   const int ckpt_tokens = p.checkpoints.resolve(seq, seq_end - seq_begin);
   // Sequence tile after which the checkpoint is taken, -1 for none.
   const int ckpt_tile = ckpt_tokens > 0 ? ckpt_tokens / chunk - 1 : -1;
@@ -764,7 +856,9 @@ inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
       static_cast<int64_t>(head) * D * D + static_cast<int64_t>(v0) * D;
   float* const state = p.state + seq * p.state_stride + state_head;
   auto ws_of = [&](int lt) {
-    return static_cast<int64_t>(tile_lo - p.tile_begin + lt) * num_heads + head;
+    return static_cast<int64_t>(global_tile(j_lo + lt) - p.tile_begin) *
+               num_heads +
+           head;
   };
 
   // The sub-groups of a work-group read the same tile operands; each

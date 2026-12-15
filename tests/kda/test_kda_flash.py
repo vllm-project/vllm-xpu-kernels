@@ -41,13 +41,18 @@ CASES = {
     "final_is_initial": dict(lens=(160, 1, 96), final_is_initial=True,
                              offsets=(128, 0, 64)),
     "odd_pitch": dict(lens=(130, 70), layout="odd", offsets=(128, 64)),
+    # Many sequences, two workspace segments (290 tiles of 4 heads each):
+    # the round-robin tile order splits every long sequence between them.
+    "many_sequences": dict(lens=tuple((37 * i * i + 11 * i) % 311
+                                      for i in range(40)),
+                           offsets=tuple(64 * (i % 4) for i in range(40))),
     # Checkpoint rows that are not 16-byte aligned, in bf16.
     "unaligned_checkpoints": dict(lens=(160, 96), offsets=(128, 64),
                                   ckpt_dtype="bfloat16", ckpt_skew=1),
 }
 
-# Long enough to span several workspace segments (64 MiB at 4 heads of 128
-# is ~19k tokens), with a checkpoint in the second one.
+# Long enough to span many workspace segments (16 MiB, 290 tiles, at 4 heads
+# of 128), with checkpoints in later ones.
 SEGMENTED = dict(lens=(12000, 9000, 33), offsets=(11968, 8960, 0))
 
 

@@ -15,7 +15,7 @@ template <int D>
 class FlashKdaXe2K1Kernel;
 template <int D, bool Ckpt>
 class FlashKdaXe2K2Kernel;
-class FlashKdaXe2PrefixKernel;
+class FlashKdaXe2LayoutKernel;
 }  // namespace kda_flash_xe2
 
 namespace {
@@ -25,10 +25,10 @@ using namespace kda_flash_xe2;
 // K1 and K2 run once per segment of global tiles: K2 resumes every sequence
 // from the state the previous segment left in `state`, and the workspace
 // holds one segment only. Segments are sized to stay in the device's
-// last-level cache (24 MiB on B70) from K1 to K2, which K2's latency-bound
-// recurrence needs far more than the parallelism across the sequences of a
-// larger segment, but cover at least 1024 tokens to bound the number of
-// launches at many heads.
+// last-level cache (24 MiB on B70) from K1 to K2, which K2's recurrence is
+// very sensitive to, but cover at least 64 tiles to bound the number of
+// launches at many heads. The round-robin tile order lets every segment
+// advance all sequences of the batch.
 constexpr int64_t segment_budget_bytes = int64_t{16} << 20;
 constexpr int64_t segment_min_tiles = 64;
 constexpr int64_t plane_alignment = 256;
@@ -59,14 +59,18 @@ void launch_k2(sycl::queue& queue, const Params& p, int64_t num_seqs) {
   });
 }
 
-void launch_prefix(sycl::queue& queue, const Params& p) {
-  int* prefix = const_cast<int*>(p.prefix);
+void launch_layout(sycl::queue& queue, const Params& p, int* cnt) {
+  int* tiles = const_cast<int*>(p.tiles);
+  int* off = const_cast<int*>(p.tile_offset);
   const int* cu = p.cu_seqlens;
   const int n = p.num_seqs;
+  const int max_tiles = p.max_tiles;
   queue.submit([&](sycl::handler& cgh) {
-    cgh.parallel_for<FlashKdaXe2PrefixKernel>(
-        sycl::nd_range<1>(prefix_work_group_size, prefix_work_group_size),
-        [=](sycl::nd_item<1> item) { prefix_kernel(prefix, cu, n, item); });
+    cgh.parallel_for<FlashKdaXe2LayoutKernel>(
+        sycl::nd_range<1>(layout_work_group_size, layout_work_group_size),
+        [=](sycl::nd_item<1> item) {
+          layout_kernel(tiles, cnt, off, cu, n, max_tiles, item);
+        });
   });
 }
 
@@ -165,7 +169,11 @@ void flash_kda_xe2(
   const int64_t kr_at = take(pairs * chunk * head_dim * 2);
   const int64_t im_at = take(pairs * chunk * im_width * 2);
   const int64_t gm_at = take(pairs * head_dim * 4);
-  const int64_t prefix_at = take((num_seqs + 1) * 4);
+  // Every sequence has at most ceil(T / 16) tiles.
+  const int64_t max_tiles = (num_tokens + chunk - 1) / chunk;
+  const int64_t tiles_at = take(num_seqs * 4);
+  const int64_t cnt_at = take(max_tiles * 4);
+  const int64_t off_at = take((max_tiles + 1) * 4);
   torch::Tensor workspace =
       torch::empty({offset}, torch::dtype(torch::kUInt8).device(q.device()));
   auto* base = reinterpret_cast<char*>(workspace.data_ptr());
@@ -188,7 +196,9 @@ void flash_kda_xe2(
   p.scale = scale;
   p.l2norm = use_qk_l2norm;
   p.cu_seqlens = reinterpret_cast<const int*>(cu_seqlens.data_ptr());
-  p.prefix = reinterpret_cast<int*>(base + prefix_at);
+  p.tiles = reinterpret_cast<int*>(base + tiles_at);
+  p.tile_offset = reinterpret_cast<int*>(base + off_at);
+  p.max_tiles = static_cast<int>(max_tiles);
   p.num_seqs = static_cast<int>(num_seqs);
   p.num_heads = static_cast<int>(num_heads);
   p.num_tokens = static_cast<int>(num_tokens);
@@ -202,7 +212,7 @@ void flash_kda_xe2(
   p.im = reinterpret_cast<uint16_t*>(base + im_at);
   p.gm = reinterpret_cast<float*>(base + gm_at);
 
-  launch_prefix(queue, p);
+  launch_layout(queue, p, reinterpret_cast<int*>(base + cnt_at));
   if (head_dim == 128) {
     launch<128>(queue, p, num_seqs, tile_bound, segment_tiles);
   } else {
