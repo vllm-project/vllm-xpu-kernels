@@ -24,12 +24,12 @@ using namespace kda_flash_xe2;
 
 // K1 and K2 run once per segment of global tiles: K2 resumes every sequence
 // from the state the previous segment left in `state`, and the workspace
-// holds one segment only. Segments are sized to stay in the device's
-// last-level cache (24 MiB on B70) from K1 to K2, which K2's recurrence is
-// very sensitive to, but cover at least 64 tiles to bound the number of
-// launches at many heads. The round-robin tile order lets every segment
-// advance all sequences of the batch.
-constexpr int64_t segment_budget_bytes = int64_t{16} << 20;
+// holds one segment only, about 13.5 KiB per (tile, head) at head_dim 128.
+// The round-robin tile order lets every segment advance all sequences of the
+// batch. Larger segments were faster on B70 all the way to a single pass
+// (fewer launches, more sequences in flight in K2), so the budget only bounds
+// the scratch memory: 512 MiB is a single pass up to ~25K tokens at 24 heads.
+constexpr int64_t segment_budget_bytes = int64_t{512} << 20;
 constexpr int64_t segment_min_tiles = 64;
 constexpr int64_t plane_alignment = 256;
 

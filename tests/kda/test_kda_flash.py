@@ -41,25 +41,26 @@ CASES = {
     "final_is_initial": dict(lens=(160, 1, 96), final_is_initial=True,
                              offsets=(128, 0, 64)),
     "odd_pitch": dict(lens=(130, 70), layout="odd", offsets=(128, 64)),
-    # Many sequences, two workspace segments (290 tiles of 4 heads each):
-    # the round-robin tile order splits every long sequence between them.
+    # Many sequences over two workspace segments (512 MiB, 404 tiles at 96
+    # heads): the round-robin tile order splits the long ones between them.
     "many_sequences": dict(lens=tuple((37 * i * i + 11 * i) % 311
-                                      for i in range(40)),
-                           offsets=tuple(64 * (i % 4) for i in range(40))),
+                                      for i in range(60)),
+                           offsets=tuple(64 * (i % 4) for i in range(60)),
+                           H=96),
     # Checkpoint rows that are not 16-byte aligned, in bf16.
     "unaligned_checkpoints": dict(lens=(160, 96), offsets=(128, 64),
                                   ckpt_dtype="bfloat16", ckpt_skew=1),
 }
 
-# Long enough to span many workspace segments (16 MiB, 290 tiles, at 4 heads
-# of 128), with checkpoints in later ones.
-SEGMENTED = dict(lens=(12000, 9000, 33), offsets=(11968, 8960, 0))
+# Long enough to span two workspace segments (512 MiB, 808 tiles at 48 heads
+# of 128), with checkpoints in the second one.
+SEGMENTED = dict(lens=(12000, 9000, 33), offsets=(11968, 8960, 0), H=48)
 
 
 def _build(case, seed):
     lens = case["lens"]
     D = case.get("D", 128)
-    H = 4
+    H = case.get("H", 4)
     T, N = sum(lens), len(lens)
     gen = torch.Generator(device="cpu").manual_seed(seed)
 

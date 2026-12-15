@@ -337,7 +337,7 @@ inline int* rows_payload(
 //   off[j] = sum_{j' < j} cnt[j'],  rank_j(n) = #{m < n : tiles_m > j}.
 // A segment of consecutive global tiles thus advances every sequence of the
 // batch by about the same number of tiles, so K2 runs all sequences in
-// parallel while the segment's workspace stays in the last-level cache.
+// parallel even when a long prefill takes several segments.
 // ---------------------------------------------------------------------------
 
 constexpr int layout_work_group_size = 1024;
