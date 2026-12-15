@@ -197,7 +197,7 @@ inline bool overlaps(const torch::Tensor& a, const torch::Tensor& b) {
 
 // Like `overlaps`, but token-major `[1, T, ...]` tensors whose rows share one
 // byte stride are compared row by row, so views interleaved in one buffer (q,
-// k and v sliced out of a packed projection) are told apart.
+// k, v and raw_beta sliced out of a packed projection) are told apart.
 inline bool rows_overlap(const torch::Tensor& a, const torch::Tensor& b) {
   if (a.numel() == 0 || b.numel() == 0) {
     return false;
@@ -276,7 +276,7 @@ inline void check_out_overlap(
     const torch::Tensor& raw_beta) {
   TORCH_CHECK(
       !rows_overlap(out, q) && !rows_overlap(out, k) &&
-          !rows_overlap(out, raw_g) && !overlaps(out, raw_beta) &&
+          !rows_overlap(out, raw_g) && !rows_overlap(out, raw_beta) &&
           (same_view(out, v) || !rows_overlap(out, v)),
       "out must not overlap q, k, raw_g or raw_beta, and may only alias v "
       "exactly");

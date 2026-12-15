@@ -753,3 +753,57 @@ def test_kda_out_may_be_packed_v(case):
     assert torch.equal(q, q0) and torch.equal(k, k0)
     if case == "recurrent":
         torch.testing.assert_close(state, ref_state, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("op", ["prefill", "recurrent"])
+@torch.inference_mode()
+def test_kda_out_may_be_v_with_beta_in_the_same_rows(op):
+    """With `[q | k | v | beta]` rows of one projection and `out=v`, `out`
+    and `raw_beta` interleave but never share an element, so the call is
+    accepted; a `raw_beta` inside the `v` columns is still rejected."""
+    H, D, dtype = 2, 64, torch.bfloat16
+    lens = (3, 1, 2)
+    T, N = sum(lens), len(lens)
+    _, _, _, raw_g, _, A_log, dt_bias = _make(T, H, D, dtype)
+    gen = torch.Generator(device="cpu").manual_seed(9)
+    rows = (torch.randn(T, 3 * H * D + H + 8, generator=gen) * 0.5).to(
+        DEVICE, dtype)
+    q, k, v = (rows[:, i * H * D:(i + 1) * H * D].view(1, T, H, D)
+               for i in range(3))
+    raw_beta = rows[:, 3 * H * D:3 * H * D + H].unsqueeze(0)
+    rows0 = rows.clone()
+    q0, k0, v0, beta0 = (t.clone() for t in (q, k, v, raw_beta))
+    cu = _cu(lens)
+    scale = D**-0.5
+    state = torch.randn(N + 1, H, D, D, device=DEVICE) * 0.1
+    indices = torch.arange(1, N + 1, dtype=torch.int32, device=DEVICE)
+    ref_state = state.clone()
+
+    def run(beta):
+        if op == "prefill":
+            torch.ops._xpu_C.kda_prefill(v, q, k, v, raw_g, beta, A_log,
+                                         dt_bias, scale, None, True, cu, None,
+                                         None)
+        else:
+            torch.ops._xpu_C.kda_recurrent(v, q, k, v, raw_g, beta, A_log,
+                                           dt_bias, scale, None, True, state,
+                                           cu, indices, None)
+
+    with pytest.raises(RuntimeError, match="out must not overlap"):
+        run(rows[:, 2 * H * D:2 * H * D + H].unsqueeze(0))
+    assert torch.equal(rows, rows0)
+
+    run(raw_beta)
+    if op == "prefill":
+        ref_out, _, _ = ref_prefill(q0, k0, v0, raw_g, beta0, A_log, dt_bias,
+                                    scale, None, True, cu, None, None)
+        ref_out = ref_out.unsqueeze(0)
+    else:
+        ref_out = torch.empty_like(v0)
+        ref_recurrent(ref_out, q0, k0, v0, raw_g, beta0, A_log, dt_bias,
+                      scale, None, True, ref_state, cu, indices, None)
+        torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(v.float(), ref_out.float(), atol=6e-2,
+                               rtol=6e-2)
+    assert torch.equal(q, q0) and torch.equal(k, k0)
+    assert torch.equal(raw_beta, beta0)
