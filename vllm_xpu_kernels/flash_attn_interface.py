@@ -123,6 +123,7 @@ def _spec_decode_packed_varlen_fwd(q,
                                     dtype=torch.int32,
                                     device=q.device)
     need_out_copy = out is not None and out.stride(-1) != 1
+    # .contiguous() copies out, so the copy back keeps its padded tail rows.
     out_arg = out.contiguous() if need_out_copy else out
 
     out_res, _ = torch.ops._vllm_fa2_C.varlen_fwd(
@@ -162,10 +163,11 @@ def _spec_decode_packed_varlen_fwd(q,
         0,  # num_sink_tokens
         split_seq_major,
     )
-    # The kernel leaves graph-padded tail rows (past cu_seqlens_q[-1])
-    # unwritten; zero them like the expanded variant.
-    is_padding = torch.arange(q.shape[0], device=q.device) >= cu_seqlens_q[-1]
-    out_res.masked_fill_(is_padding.view(-1, 1, 1), 0)
+    if out is None:
+        # Graph-padded tail rows are left unwritten; zero them in our output.
+        is_padding = (torch.arange(q.shape[0], device=q.device)
+                      >= cu_seqlens_q[-1])
+        out_res.masked_fill_(is_padding.view(-1, 1, 1), 0)
     if need_out_copy:
         out.copy_(out_res)
         return out

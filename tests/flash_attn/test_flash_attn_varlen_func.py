@@ -2543,6 +2543,14 @@ def test_spec_decode_uniform_qlen(
     torch.xpu.empty_cache()
 
 
+def _spec_decode_packed(window_size=(-1, -1)) -> bool:
+    """Whether flash_attn_varlen_func runs spec decode as one packed XE3
+    launch (max_seqlen_q == spec_q_len) instead of q_len 1 decode rows."""
+    import vllm_xpu_kernels.flash_attn_interface as fai
+    return (fai._SPEC_DECODE_PACKED and tuple(window_size) == (-1, -1)
+            and fai._spec_decode_packed_supported(torch.xpu.current_device()))
+
+
 @pytest.mark.parametrize("query_lens", [(8, 1, 3, 4), (0, 8, 0, 3), (8, 0)])
 @pytest.mark.parametrize("window_size,is_sink", [((-1, -1), False),
                                                ((256, 0), False),
@@ -2569,10 +2577,11 @@ def test_spec_decode_varlen_graph_replay(query_lens, window_size, dtype,
     sink = torch.randn(4, dtype=dtype, device=device) if is_sink else None
     native_fwd = torch.ops._vllm_fa2_C.varlen_fwd
     launches = []
+    q_rows = 8 if _spec_decode_packed(window_size) else 1
 
     def checked_fwd(*args):
         launches.append(args[10])
-        assert args[10] == 1
+        assert args[10] == args[32] == q_rows
         return native_fwd(*args)
 
     monkeypatch.setattr(torch.ops._vllm_fa2_C, "varlen_fwd", checked_fwd)
@@ -2600,7 +2609,7 @@ def test_spec_decode_varlen_graph_replay(query_lens, window_size, dtype,
     graph = torch.xpu.XPUGraph()
     with torch.xpu.graph(graph):
         captured_output = run()
-    assert launches and all(length == 1 for length in launches)
+    assert launches and all(length == q_rows for length in launches)
 
     layouts = (query_lens, tuple(reversed(query_lens)),
                tuple(length // 2 for length in query_lens))
@@ -2654,7 +2663,7 @@ def test_spec_decode_varlen_kernel_error(provide_out, error_message,
 
     def missing_decode(*args):
         launches.append(args[10])
-        assert args[10] == 1
+        assert args[10] == args[32]
         raise error
 
     monkeypatch.setattr(torch.ops._vllm_fa2_C, "varlen_fwd", missing_decode)
@@ -2686,7 +2695,12 @@ def test_spec_decode_varlen_kernel_error(provide_out, error_message,
                                    atol=2e-2, rtol=1.5e-2)
         assert torch.count_nonzero(output[sum(query_lens):]).item() == 0
 
-    assert launches == [1]
+    # XE3 tries the packed launch first and retries q_len 1 decode rows only
+    # when the packed variant is not compiled.
+    expected = [1]
+    if _spec_decode_packed():
+        expected = [8, 1] if "not compiled" in error_message else [8]
+    assert launches == expected
     for actual, original in zip(metadata, original_metadata):
         torch.testing.assert_close(actual, original)
 
@@ -3051,6 +3065,8 @@ def _dynamic_causal_reference(query, key, value, query_lens, kv_lens,
 @torch.inference_mode()
 def test_dynamic_causal_varlen(paged, window_size, head_size, dtype):
     """One launch must honor mixed, all-causal, and all-bidirectional masks."""
+    if _is_xe3p():
+        pytest.skip("dynamic_causal is not supported by the XE3P kernel")
     torch.set_default_device("xpu")
     torch.xpu.set_device("xpu:0")
     torch.manual_seed(2026)
@@ -3091,6 +3107,8 @@ def test_dynamic_causal_varlen(paged, window_size, head_size, dtype):
 @torch.inference_mode()
 def test_dynamic_causal_window_multi_tile(paged, head_size):
     """Causal sequences must stop at the diagonal under a symmetric window."""
+    if _is_xe3p():
+        pytest.skip("dynamic_causal is not supported by the XE3P kernel")
     torch.set_default_device("xpu")
     torch.manual_seed(2028)
     query_lens, kv_lens = [300, 129, 257], [300, 200, 400]
@@ -3203,6 +3221,8 @@ def test_dynamic_causal_missing_kernel_does_not_fallback(monkeypatch):
 
 @torch.inference_mode()
 def test_dynamic_causal_xpu_graph_replay():
+    if _is_xe3p():
+        pytest.skip("dynamic_causal is not supported by the XE3P kernel")
     torch.set_default_device("xpu")
     inputs = _dynamic_causal_inputs(torch.bfloat16, 64, False)
     query, key, value, query_lens, kv_lens, cu_q, cu_k, _, _ = inputs

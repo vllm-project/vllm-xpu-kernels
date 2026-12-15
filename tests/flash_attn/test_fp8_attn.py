@@ -3047,7 +3047,7 @@ def test_spec_decode_native_unpacked_micro_shapes(
             False,
             None,
             None,
-            q_len,
+            spec_q_len=q_len,
         )
         legacy_unpacked = out_packed.view(batch, num_kv_heads, q_len, hg,
                                           head_size).permute(
