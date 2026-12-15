@@ -163,7 +163,8 @@ def _tol(dtype):
 # name: (sequence lengths, checkpoint offsets). Offsets cover 0 ("none"), an
 # unaligned value, an offset equal to the sequence length (not stored) and
 # aligned ones strictly inside a sequence. Long bf16 batches take the chunked
-# pipeline, short ones the token-serial kernel.
+# pipeline (with the softplus gate; the -5 bound runs serially), short ones the
+# token-serial kernel.
 PREFILL_CASES = {
     "short": ((5, 0, 37, 1), (0, 0, 0, 0)),
     "long": ((256, 1, 0, 320, 128), (128, 0, 0, 192, 128)),
@@ -268,10 +269,12 @@ def test_kda_prefill_chunk_fallback_runs_in_a_graph():
     H, D, dtype = 2, 64, torch.bfloat16
     lens = (192, 160)
     T = sum(lens)
+    # `auto` keeps the chunked pipeline for the softplus gate (it skips it for
+    # bounded gates that can reach the clamp).
     q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, dtype,
-                                                     gate_shift=-2.5)
-    # Saturate the bounded gate of the second sequence only.
-    raw_g[:, lens[0]:] += 8.0
+                                                     gate_shift=-1.0)
+    # Saturate the gate of the second sequence only.
+    raw_g[:, lens[0]:] += 7.0
     cu = _cu(lens)
     initial = torch.randn(2, H, D, D, device=DEVICE) * 0.1
 
@@ -279,14 +282,14 @@ def test_kda_prefill_chunk_fallback_runs_in_a_graph():
         out = torch.empty(1, T, H, D, dtype=dtype, device=DEVICE)
         final = torch.empty(2, H, D, D, device=DEVICE)
         torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log,
-                                     dt_bias, D**-0.5, -5.0, True, cu, initial,
+                                     dt_bias, D**-0.5, None, True, cu, initial,
                                      final)
         return out, final
 
     out, final = run_with_xpu_graph(run,
                                     [q, k, v, raw_g, raw_beta, cu, initial])
     ref_out, ref_final, _ = ref_prefill(q, k, v, raw_g, raw_beta, A_log,
-                                        dt_bias, D**-0.5, -5.0, True, cu,
+                                        dt_bias, D**-0.5, None, True, cu,
                                         initial, None)
     torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
     torch.testing.assert_close(final, ref_final, atol=6e-2, rtol=6e-2)
@@ -305,9 +308,9 @@ def test_kda_prefill_mixed_recompute_in_place(with_initial):
     T, N = sum(lens), len(lens)
     q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, dtype,
                                                      layout="packed",
-                                                     gate_shift=-2.5,
+                                                     gate_shift=-1.0,
                                                      seed=11)
-    raw_g[:, lens[0]:lens[0] + lens[1]] += 8.0
+    raw_g[:, lens[0]:lens[0] + lens[1]] += 7.0
     cu = _cu(lens)
     offsets = torch.tensor([128, 64, 64], dtype=torch.int32, device=DEVICE)
     initial = torch.randn(N, H, D, D, device=DEVICE) * 0.1
@@ -315,11 +318,11 @@ def test_kda_prefill_mixed_recompute_in_place(with_initial):
     ckpt = torch.full_like(initial, 7.0)
     out = torch.empty(1, T, H, D, dtype=dtype, device=DEVICE)
     torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
-                                 D**-0.5, -5.0, True, cu,
+                                 D**-0.5, None, True, cu,
                                  state if with_initial else None, state, ckpt,
                                  offsets)
     ref_out, ref_final, ref_ckpt = ref_prefill(
-        q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5, -5.0, True, cu,
+        q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5, None, True, cu,
         initial if with_initial else None, offsets)
     torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
     torch.testing.assert_close(state, ref_final, atol=6e-2, rtol=6e-2)

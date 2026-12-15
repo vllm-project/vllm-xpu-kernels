@@ -47,7 +47,13 @@ CASES = {
                          (128, 64, 64)),
     "b2_d128_softplus_sat": ((200, 256), 128, "float32", None, (0.0, 6.0),
                              (128, 192)),
+    # Too shallow to reach the clamp within a chunk.
+    "b2_d128_lb_shallow": ((192, 256), 128, "float32", -0.9, (0.0, 0.0),
+                           (64, 128)),
 }
+# The chunked pipeline's chunk size and per-chunk log-decay floor.
+CHUNK_SIZE = 64
+G_FLOOR = -60.0
 
 
 def _build(case, seed):
@@ -143,6 +149,7 @@ def _run(t):
     # back to the other one.
     result["chunk_ran"] = any("ChunkKdaFwdO" in event.name
                               for event in prof.events())
+    result["lower_bound"] = t["lower_bound"]
     return result
 
 
@@ -184,6 +191,8 @@ def _unsupported_worker():
 
 def _collect(backend, tmp_path):
     out_path = str(tmp_path / f"{backend}.pt")
+    if os.path.exists(out_path):
+        return torch.load(out_path)
     env = dict(os.environ)
     env["VLLM_XPU_KDA_PREFILL_BACKEND"] = backend
     env.setdefault("PYTHONPATH", os.getcwd())
@@ -209,9 +218,9 @@ def _chunk_device_supported():
 # Elsewhere the forced chunked backend fails on purpose.
 @pytest.mark.skipif(not _chunk_device_supported(),
                     reason="the chunked KDA prefill only runs on BMG or PVC")
-def test_chunk_matches_the_serial_backend(tmp_path):
-    reference = _collect("serial", tmp_path)
-    actual = _collect("chunk", tmp_path)
+def test_chunk_matches_the_serial_backend(results_dir):
+    reference = _collect("serial", results_dir)
+    actual = _collect("chunk", results_dir)
     assert reference.keys() == actual.keys()
     for case in reference:
         assert actual[case]["chunk_ran"], case
@@ -232,6 +241,33 @@ def test_chunk_matches_the_serial_backend(tmp_path):
                 atol=6e-2,
                 rtol=6e-2,
                 msg=lambda m, c=case, n=name: f"{c}/{n} mismatch\n{m}")
+
+
+@pytest.fixture(scope="module")
+def results_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("kda_backends")
+
+
+@pytest.mark.skipif(not _chunk_device_supported(),
+                    reason="the chunked KDA prefill only runs on BMG or PVC")
+def test_auto_skips_chunk_for_steep_bounded_gates(results_dir):
+    """`auto` runs a bounded gate that can reach the decay clamp within one
+    chunk on the token-serial kernel (same results as `serial`), and keeps the
+    chunked pipeline for shallower bounds and the softplus gate (same results
+    as `chunk`)."""
+    auto = _collect("auto", results_dir)
+    serial = _collect("serial", results_dir)
+    chunk = _collect("chunk", results_dir)
+    assert auto.keys() == serial.keys()
+    for case, result in auto.items():
+        lb = result["lower_bound"]
+        steep = lb is not None and CHUNK_SIZE * -lb > -G_FLOOR
+        assert result["chunk_ran"] != steep, case
+        expected = serial[case] if steep else chunk[case]
+        for name in ("out", "final", "ckpt"):
+            assert torch.equal(result[name], expected[name]), f"{case}/{name}"
+    assert any(r["lower_bound"] == -0.9 and r["chunk_ran"]
+               for r in auto.values())
 
 
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")

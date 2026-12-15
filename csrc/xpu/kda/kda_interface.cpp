@@ -27,7 +27,8 @@
 // `sigmoid(raw_beta)` are applied in-kernel in fp32 (kda_gate.hpp).
 //
 // `kda_prefill` runs either the Xe2 chunked XMX pipeline (bf16, head_dim a
-// multiple of 64, long enough sequences) or the token-serial kernel. The
+// multiple of 64, long enough sequences, and no bounded gate steep enough to
+// reach its decay clamp within one chunk) or the token-serial kernel. The
 // chunked pipeline cannot represent a per-chunk log-decay below its clamp; the
 // affected sequences are flagged on the device and recomputed by the
 // token-serial kernel, which is always enqueued behind it with the flags as a
@@ -156,8 +157,9 @@ void kda_prefill(
       scale,
       use_qk_l2norm,
       layout.shape};
-  const bool use_chunk = layout.shape.tokens > 0 &&
-                         use_chunk_prefill(q, layout.shape, layout.num_seqs);
+  const bool use_chunk =
+      layout.shape.tokens > 0 &&
+      use_chunk_prefill(q, layout.shape, layout.num_seqs, acts.lower_bound);
 
   WorkState work = prepare_work_state(
       initial_state, final_state, layout.shape, layout.num_seqs, q.device());

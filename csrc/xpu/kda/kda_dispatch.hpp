@@ -77,7 +77,10 @@ inline bool chunk_device_supported(at::DeviceIndex index) {
 // backend override is invalid or forces `chunk` where it cannot run, so it
 // must be called before any output is written.
 inline bool use_chunk_prefill(
-    const torch::Tensor& q, const Shape& shape, int64_t num_seqs) {
+    const torch::Tensor& q,
+    const Shape& shape,
+    int64_t num_seqs,
+    float lower_bound) {
   const PrefillBackend backend = prefill_backend();
 #ifndef VLLM_XPU_ENABLE_XE2
   // Only `serial` and `auto` parse in this build, and both run serially.
@@ -85,6 +88,7 @@ inline bool use_chunk_prefill(
   (void)q;
   (void)shape;
   (void)num_seqs;
+  (void)lower_bound;
   return false;
 #else
   const bool chunk_supported = q.scalar_type() == at::kBFloat16 &&
@@ -99,6 +103,14 @@ inline bool use_chunk_prefill(
   }
   if (backend == PrefillBackend::Chunk) {
     return true;
+  }
+  // A bounded gate that can cross the pipeline's decay clamp within one
+  // chunk (chunk_size * -lower_bound > -g_floor, e.g. Kimi-K3's -5) gets
+  // sequences flagged and recomputed token by token, in practice all of
+  // them, so `auto` runs the token-serial kernel up front.
+  if (kda_gate::use_lower_bound(lower_bound) &&
+      chunk_kda_xe2_decay_range_reachable(lower_bound)) {
+    return false;
   }
   const int64_t avg_seqlen = shape.tokens / num_seqs;
   return avg_seqlen >= chunk_min_avg_seqlen &&
