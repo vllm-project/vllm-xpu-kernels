@@ -1,0 +1,539 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""``vllm_xpu_kernels.kda_interface``: availability probing, the inputs it
+rejects before launching anything, and the three entry points against the
+references in test_kda.py.
+
+The probing and rejection tests mock ``torch.ops._xpu_C`` and run without an
+XPU or a KDA-enabled build.
+"""
+
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_xpu_kernels import kda_interface as kda
+from vllm_xpu_kernels.kda_interface import KDAUnsupportedError
+
+
+@pytest.fixture(autouse=True)
+def _fresh_probe():
+    kda._op_unavailable_reason.cache_clear()
+    yield
+    kda._op_unavailable_reason.cache_clear()
+
+
+def _fake_op(name, calls, args=None):
+    args = kda._SCHEMAS[name] if args is None else args
+    schema = SimpleNamespace(
+        arguments=[
+            SimpleNamespace(
+                name=n,
+                type=t,
+                alias_info=SimpleNamespace(is_write=True) if w else None)
+            for n, t, w in args
+        ],
+        returns=[],
+    )
+
+    def op(*args):
+        calls.append(name)
+
+    op.default = SimpleNamespace(_schema=schema)
+    return op
+
+
+def _mock_ops(monkeypatch, **ops):
+    monkeypatch.setattr(kda, "_XPU_C_MISSING", None)
+    monkeypatch.setattr(torch.ops, "_xpu_C", SimpleNamespace(**ops))
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    """Both ops registered with the expected schemas; records launches."""
+    calls = []
+    _mock_ops(monkeypatch,
+              kda_prefill=_fake_op("kda_prefill", calls),
+              kda_recurrent=_fake_op("kda_recurrent", calls))
+    return calls
+
+
+# ---------------------------------------------------------------------------
+# Inputs (CPU unless a device is given)
+# ---------------------------------------------------------------------------
+
+H, D = 2, 32
+SENTINEL = 7.0
+
+
+def _prefill_args(T=3, K=D, V=D, dtype=torch.bfloat16, device="cpu"):
+    act = dict(dtype=dtype, device=device)
+    return dict(
+        q=torch.randn(1, T, H, K, **act),
+        k=torch.randn(1, T, H, K, **act),
+        v=torch.randn(1, T, H, V, **act),
+        raw_g=torch.randn(1, T, H, K, **act),
+        raw_beta=torch.randn(1, T, H, **act),
+        A_log=torch.rand(H, device=device),
+        g_bias=torch.randn(H * K, device=device),
+        initial_state=torch.zeros(1, H, V, K, device=device),
+        output_final_state=True,
+        cu_seqlens=torch.tensor([0, T], dtype=torch.int32, device=device),
+        out=torch.full((1, T, H, V), SENTINEL, **act),
+    )
+
+
+def _recurrent_args(T=3, K=D, V=D, dtype=torch.bfloat16, device="cpu"):
+    args = _prefill_args(T, K, V, dtype, device)
+    for name in ("initial_state", "output_final_state"):
+        del args[name]
+    args["dt_bias"] = args.pop("g_bias")
+    args.update(
+        lower_bound=None,
+        initial_state=torch.full((4, H, V, K), SENTINEL, device=device),
+        cu_seqlens=torch.arange(T + 1, dtype=torch.int32, device=device),
+        ssm_state_indices=torch.arange(T, dtype=torch.int32, device=device),
+    )
+    return args
+
+
+def _packed_args(B=3, K=D, V=D, dtype=torch.bfloat16, device="cpu"):
+    args = _recurrent_args(B, K, V, dtype, device)
+    q, k, v = (args.pop(n) for n in ("q", "k", "v"))
+    for name in ("cu_seqlens", "ssm_state_indices"):
+        del args[name]
+    args.update(
+        mixed_qkv=torch.cat([x.flatten(2)[0] for x in (q, k, v)], dim=-1),
+        state_indices=torch.arange(B, dtype=torch.int32, device=device),
+    )
+    return args
+
+
+ENTRIES = {
+    "chunk_kda_with_fused_gate": _prefill_args,
+    "fused_recurrent_kda": _recurrent_args,
+    "fused_recurrent_kda_packed_decode": _packed_args,
+}
+
+
+def _assert_untouched(args):
+    assert (args["out"] == SENTINEL).all()
+    if "ssm_state_indices" in args or "state_indices" in args:
+        assert (args["initial_state"] == SENTINEL).all()
+
+
+# ---------------------------------------------------------------------------
+# Import and availability
+# ---------------------------------------------------------------------------
+
+
+def test_import_is_standalone():
+    """Importable on its own, without vLLM or Triton."""
+    code = ("import sys\n"
+            "import vllm_xpu_kernels.kda_interface as m\n"
+            "assert callable(m.chunk_kda_with_fused_gate)\n"
+            "bad = sorted(n for n in sys.modules\n"
+            "             if n.split('.')[0] in ('vllm', 'triton'))\n"
+            "assert not bad, bad\n")
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def _import_interface(setup):
+    code = (f"{setup}\n"
+            "import vllm_xpu_kernels.kda_interface as m\n"
+            "print(m.prefill_unavailable_reason())\n")
+    return subprocess.run([sys.executable, "-c", code],
+                          capture_output=True,
+                          text=True)
+
+
+def test_import_without_extension():
+    """A build without _xpu_C imports and reports the ops unavailable."""
+    result = _import_interface(
+        "import sys; sys.modules['vllm_xpu_kernels._xpu_C'] = None")
+    assert result.returncode == 0, result.stderr
+    assert "_xpu_C is not built" in result.stdout
+
+
+def test_import_with_broken_extension():
+    """An extension that fails to load is not mistaken for a missing one."""
+    result = _import_interface(
+        "import sys\n"
+        "class Broken:\n"
+        "    def find_spec(self, name, path, target=None):\n"
+        "        if name == 'vllm_xpu_kernels._xpu_C':\n"
+        "            raise ImportError('undefined symbol: kda')\n"
+        "sys.meta_path.insert(0, Broken())")
+    assert result.returncode != 0
+    assert "undefined symbol: kda" in result.stderr
+
+
+def test_extension_registration():
+    """Importing the interface registers the ops it probes."""
+    if kda._XPU_C_MISSING is not None:
+        pytest.skip("built without _xpu_C")
+    registered = hasattr(torch.ops._xpu_C, "kda_prefill")
+    assert hasattr(torch.ops._xpu_C, "kda_recurrent") == registered
+    assert kda.is_prefill_available() == registered
+    assert kda.is_recurrent_available() == registered
+    if not registered:
+        assert "KDA_KERNELS_ENABLED" in kda.prefill_unavailable_reason()
+
+
+def _assert_all_rejected(match):
+    for name, make in ENTRIES.items():
+        args = make()
+        with pytest.raises(KDAUnsupportedError, match=match):
+            getattr(kda, name)(**args)
+        _assert_untouched(args)
+
+
+def test_missing_extension(monkeypatch):
+    monkeypatch.setattr(kda, "_XPU_C_MISSING",
+                        "No module named 'vllm_xpu_kernels._xpu_C'")
+    assert not kda.is_prefill_available()
+    assert not kda.is_recurrent_available()
+    _assert_all_rejected("_xpu_C is not built")
+
+
+def test_kda_disabled_build(monkeypatch):
+    """A KDA_KERNELS_ENABLED=OFF build registers neither op."""
+    _mock_ops(monkeypatch)
+    assert not kda.is_prefill_available()
+    assert not kda.is_recurrent_available()
+    _assert_all_rejected("KDA_KERNELS_ENABLED")
+
+
+def test_missing_prefill_op(monkeypatch):
+    calls = []
+    _mock_ops(monkeypatch, kda_recurrent=_fake_op("kda_recurrent", calls))
+    assert not kda.is_prefill_available()
+    assert kda.is_recurrent_available()
+    with pytest.raises(KDAUnsupportedError, match="kda_prefill"):
+        kda.chunk_kda_with_fused_gate(**_prefill_args())
+    assert not calls
+
+
+@pytest.mark.parametrize("change", ["old", "extra", "renamed", "not_written"])
+@pytest.mark.parametrize("name", ["kda_prefill", "kda_recurrent"])
+def test_incompatible_schema(monkeypatch, name, change):
+    """Any difference from the expected schema, not only a missing trailing
+    argument, makes the op unavailable."""
+    args = list(kda._SCHEMAS[name])
+    if change == "old":
+        args = args[:-1]
+    elif change == "extra":
+        args.append(("workspace", "Optional[Tensor]", True))
+    elif change == "renamed":
+        args[3] = ("value", *args[3][1:])
+    else:
+        args[0] = (args[0][0], args[0][1], False)
+    calls = []
+    _mock_ops(monkeypatch, **{name: _fake_op(name, calls, args)})
+    reason = kda._op_unavailable_reason(name)
+    assert reason is not None and "incompatible schema" in reason
+
+
+# ---------------------------------------------------------------------------
+# Rejections, all before any launch or write
+# ---------------------------------------------------------------------------
+
+
+def _strided_state(t):
+    """``t``'s shape with rows that are not dense (padded channels)."""
+    return torch.full((*t.shape[:-1], t.shape[-1] + 8),
+                      SENTINEL,
+                      dtype=t.dtype,
+                      device=t.device)[..., :t.shape[-1]]
+
+
+UNSUPPORTED = {
+    "extra_kwargs": ("chunk_kda_with_fused_gate", "unsupported arguments",
+                     lambda a: a.update(chunk_size=64)),
+    "no_cu_seqlens": ("chunk_kda_with_fused_gate", "cu_seqlens",
+                      lambda a: a.update(cu_seqlens=None)),
+    "fuse_gate_false":
+    ("fused_recurrent_kda", "fuse_gate", lambda a: a.update(fuse_gate=False)),
+    "head_dim": ("fused_recurrent_kda", "head dim 48",
+                 lambda a: a.update(_recurrent_args(K=48, V=48))),
+    "batch": ("chunk_kda_with_fused_gate", "batch 2",
+              lambda a: a.update({
+                  n: torch.cat([a[n]] * 2)
+                  for n in ("q", "k", "v", "raw_g", "raw_beta", "out")
+              })),
+    "mixed_dtype": ("fused_recurrent_kda", "mixed activation dtypes",
+                    lambda a: a.update(k=a["k"].half())),
+    "activation_dtype":
+    ("chunk_kda_with_fused_gate", "activation dtype", lambda a: a.update(
+        {n: a[n].double()
+         for n in ("q", "k", "v", "raw_g", "out")})),
+    "positive_lower_bound": ("fused_recurrent_kda", "lower_bound",
+                             lambda a: a.update(lower_bound=1.0)),
+    "out_dtype": ("chunk_kda_with_fused_gate", "out must have dtype",
+                  lambda a: a.update(out=a["out"].float())),
+    "recurrent_state_dtype":
+    ("fused_recurrent_kda", "initial_state dtype",
+     lambda a: a.update(initial_state=a["initial_state"].half())),
+    "recurrent_state_layout":
+    ("fused_recurrent_kda", "not dense",
+     lambda a: a.update(initial_state=_strided_state(a["initial_state"]))),
+    "recurrent_state_overlap":
+    ("fused_recurrent_kda", "not dense", lambda a: a.update(initial_state=a[
+        "initial_state"][:1].expand(4, -1, -1, -1))),
+    "checkpoint_layout":
+    ("chunk_kda_with_fused_gate", "checkpoint_state",
+     lambda a: a.update(checkpoint_state=_strided_state(a["initial_state"]),
+                        checkpoint_offsets=torch.zeros(1, dtype=torch.int32))),
+    "cpu": ("chunk_kda_with_fused_gate", "not XPU", lambda a: None),
+}
+
+
+def _non_square(name):
+    make = ENTRIES[name]
+    return (name, "non-square heads", lambda a: a.update(make(K=D, V=D // 2)))
+
+
+for _name in ENTRIES:
+    UNSUPPORTED[f"non_square_{_name}"] = _non_square(_name)
+
+
+@pytest.mark.parametrize("case", list(UNSUPPORTED))
+def test_unsupported_inputs(launches, case):
+    name, match, edit = UNSUPPORTED[case]
+    args = ENTRIES[name]()
+    edit(args)
+    with pytest.raises(KDAUnsupportedError, match=match):
+        getattr(kda, name)(**args)
+    _assert_untouched(args)
+    assert not launches
+
+
+INVALID = {
+    "k_shape": ("chunk_kda_with_fused_gate", ValueError,
+                lambda a: a.update(k=a["k"][:, :2])),
+    "beta_shape": ("fused_recurrent_kda", ValueError,
+                   lambda a: a.update(raw_beta=a["raw_beta"][..., :1])),
+    "A_log_size": ("chunk_kda_with_fused_gate", ValueError,
+                   lambda a: a.update(A_log=torch.zeros(H + 1))),
+    "out_shape": ("fused_recurrent_kda", ValueError,
+                  lambda a: a.update(out=a["out"][:, :1])),
+    "initial_rows":
+    ("chunk_kda_with_fused_gate", ValueError,
+     lambda a: a.update(initial_state=torch.zeros(2, H, D, D))),
+    "state_shape": ("fused_recurrent_kda", ValueError,
+                    lambda a: a.update(initial_state=torch.full(
+                        (4, H, D, 16), SENTINEL))),
+    "checkpoint_unpaired":
+    ("chunk_kda_with_fused_gate", ValueError,
+     lambda a: a.update(checkpoint_state=torch.zeros(1, H, D, D))),
+    "cu_seqlens_2d": ("fused_recurrent_kda", ValueError,
+                      lambda a: a.update(cu_seqlens=a["cu_seqlens"][None])),
+    "cu_seqlens_float":
+    ("chunk_kda_with_fused_gate", TypeError,
+     lambda a: a.update(cu_seqlens=a["cu_seqlens"].float())),
+    "accepted_with_1d_indices":
+    ("fused_recurrent_kda", ValueError,
+     lambda a: a.update(num_accepted_tokens=torch.ones(3, dtype=torch.int32))),
+    "indices_3d": ("fused_recurrent_kda", ValueError, lambda a: a.update(
+        ssm_state_indices=a["ssm_state_indices"][:, None, None])),
+    "device": ("fused_recurrent_kda", ValueError,
+               lambda a: a.update(A_log=a["A_log"].to("meta"))),
+    "not_a_tensor": ("chunk_kda_with_fused_gate", TypeError,
+                     lambda a: a.update(raw_beta=[0.0])),
+    "mixed_qkv_width": ("fused_recurrent_kda_packed_decode", ValueError,
+                        lambda a: a.update(mixed_qkv=a["mixed_qkv"][:, 1:])),
+    "packed_indices":
+    ("fused_recurrent_kda_packed_decode", ValueError,
+     lambda a: a.update(state_indices=a["state_indices"][:2])),
+}
+
+
+@pytest.mark.parametrize("case", list(INVALID))
+def test_invalid_inputs(launches, case):
+    name, error, edit = INVALID[case]
+    args = ENTRIES[name]()
+    edit(args)
+    with pytest.raises(error):
+        getattr(kda, name)(**args)
+    _assert_untouched(args)
+    assert not launches
+
+
+# ---------------------------------------------------------------------------
+# Numerics and in-place updates on the device
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def ref():
+    if not torch.xpu.is_available():
+        pytest.skip("requires XPU")
+    if not (kda.is_prefill_available() and kda.is_recurrent_available()):
+        pytest.skip(kda.prefill_unavailable_reason()
+                    or kda.recurrent_unavailable_reason())
+    from tests.kda import test_kda
+    return test_kda
+
+
+PREFILL_CASES = {
+    "short": ((5, 0, 37, 1), (0, 0, 0, 0)),
+    "long": ((256, 1, 0, 320, 128), (128, 0, 0, 192, 128)),
+}
+
+
+@pytest.mark.parametrize("case", list(PREFILL_CASES))
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+# Prefill states may use any float dtype, independent of the activations.
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("strided_state", [False, True])
+@torch.inference_mode()
+def test_chunk_kda_with_fused_gate(ref, case, lower_bound, state_dtype,
+                                   strided_state):
+    lens, offsets = PREFILL_CASES[case]
+    H, D, dtype = 4, 64, torch.bfloat16
+    T, N = sum(lens), len(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = ref._make(
+        T, H, D, dtype, layout="packed", gate_shift=-2.5 if lower_bound else 0)
+    cu = ref._cu(lens)
+    initial = (torch.randn(N, H, D, D, device="xpu") * 0.1).to(state_dtype)
+    if strided_state:
+        initial = _strided_state(initial).copy_(initial)
+    initial_before = initial.clone()
+    checkpoint_offsets = torch.tensor(offsets, device="xpu")
+    checkpoint_state = torch.full((N, H, D, D), SENTINEL, device="xpu")
+
+    out, final = kda.chunk_kda_with_fused_gate(
+        q, k, v, raw_g, raw_beta, A_log, dt_bias,
+        initial_state=initial,
+        output_final_state=True,
+        lower_bound=lower_bound,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
+    )  # yapf: disable
+
+    ref_out, ref_final, ref_ckpt = ref.ref_prefill(q, k, v, raw_g, raw_beta,
+                                                   A_log, dt_bias, D**-0.5,
+                                                   lower_bound, True, cu,
+                                                   initial, checkpoint_offsets)
+    tol = max(ref._tol(dtype), ref._tol(state_dtype))
+    assert out.shape == v.shape and out.dtype == dtype
+    assert final.dtype == torch.float32 and final.shape == (N, H, D, D)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=tol, rtol=tol)
+    torch.testing.assert_close(final, ref_final, atol=tol, rtol=tol)
+    for n in range(N):
+        if n in ref_ckpt:
+            torch.testing.assert_close(checkpoint_state[n],
+                                       ref_ckpt[n],
+                                       atol=tol,
+                                       rtol=tol)
+        else:
+            assert (checkpoint_state[n] == SENTINEL).all(), n
+    torch.testing.assert_close(initial, initial_before, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_chunk_kda_optional_arguments(ref):
+    """No states, no bias, no L2 norm, a custom scale and a caller `out`."""
+    H, D, dtype = 2, 128, torch.bfloat16
+    lens = (3, 9)
+    T = sum(lens)
+    q, k, v, raw_g, raw_beta, A_log, _ = ref._make(T, H, D, dtype)
+    q, k = q * 0.2, k * 0.2
+    cu = ref._cu(lens)
+    out = torch.empty_like(v)
+    result, final = kda.chunk_kda_with_fused_gate(q,
+                                                  k,
+                                                  v,
+                                                  raw_g,
+                                                  raw_beta,
+                                                  A_log,
+                                                  None,
+                                                  scale=0.3,
+                                                  cu_seqlens=cu,
+                                                  out=out)
+    assert result is out and final is None
+    ref_out, _, _ = ref.ref_prefill(q, k, v, raw_g, raw_beta, A_log, None, 0.3,
+                                    None, False, cu, None, None)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
+
+
+@pytest.mark.parametrize("mode", ["decode", "spec"])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@torch.inference_mode()
+def test_fused_recurrent_kda(ref, mode, state_dtype, lower_bound, index_dtype):
+    H, D, dtype = 4, 128, torch.bfloat16
+    if mode == "decode":
+        lens = (1, 1, 1, 1)
+        indices = torch.tensor([3, 0, 7, -1], device="xpu")
+        accepted = None
+    else:
+        lens = (3, 3, 3)
+        indices = torch.tensor([[1, 2, 3], [4, 0, 6], [8, 9, 10]],
+                               device="xpu")
+        accepted = torch.tensor([3, 1, 2], device="xpu")
+    T = sum(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = ref._make(
+        T, H, D, dtype, layout="packed", beta_dtype=torch.float32)
+    cu = ref._cu(lens)
+    state = (torch.randn(16, H, D, D, device="xpu") * 0.1).to(state_dtype)
+    ref_state = state.clone()
+    ref_out = torch.empty(1, T, H, D, dtype=dtype, device="xpu")
+    storage = state.data_ptr()
+
+    out, returned = kda.fused_recurrent_kda(
+        q, k, v, raw_g, raw_beta, A_log, dt_bias, lower_bound, state,
+        cu.to(index_dtype), indices.to(index_dtype),
+        None if accepted is None else accepted.to(index_dtype))
+
+    assert returned is state and state.data_ptr() == storage
+    ref.ref_recurrent(ref_out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
+                      D**-0.5, lower_bound, True, ref_state, cu, indices,
+                      accepted)
+    tol = max(ref._tol(dtype), ref._tol(state_dtype))
+    torch.testing.assert_close(out, ref_out, atol=tol, rtol=tol)
+    torch.testing.assert_close(state, ref_state, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+@pytest.mark.parametrize("scale", [None, 0.05])
+@torch.inference_mode()
+def test_fused_recurrent_kda_packed_decode(ref, lower_bound, scale):
+    H, D, B, dtype = 8, 128, 5, torch.bfloat16
+    gen = torch.Generator(device="cpu").manual_seed(3)
+    # Post-conv QKV is a row-strided view of a wider buffer.
+    mixed = (torch.randn(B, 4 * H * D, generator=gen) * 0.5).to("xpu", dtype)
+    mixed_qkv = mixed[:, :3 * H * D]
+    q, k, v = (mixed[:, i * H * D:(i + 1) * H * D].view(1, B, H, D)
+               for i in range(3))
+    _, _, _, raw_g, raw_beta, A_log, dt_bias = ref._make(B, H, D, dtype)
+    state = torch.randn(9, H, D, D, device="xpu") * 0.1
+    indices = torch.tensor([2, 4, 0, 6, 8], dtype=torch.int32, device="xpu")
+    ref_state = state.clone()
+    ref_out = torch.empty(1, B, H, D, dtype=dtype, device="xpu")
+    out = torch.empty_like(ref_out)
+
+    result, returned = kda.fused_recurrent_kda_packed_decode(mixed_qkv,
+                                                             raw_g,
+                                                             raw_beta,
+                                                             A_log,
+                                                             dt_bias,
+                                                             lower_bound,
+                                                             state,
+                                                             indices,
+                                                             scale=scale,
+                                                             out=out)
+
+    assert result is out and returned is state
+    cu = torch.arange(B + 1, dtype=torch.int32, device="xpu")
+    ref.ref_recurrent(ref_out, q, k, v, raw_g, raw_beta, A_log, dt_bias, scale
+                      or D**-0.5, lower_bound, True, ref_state, cu, indices,
+                      None)
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
