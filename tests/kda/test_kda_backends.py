@@ -198,7 +198,17 @@ def _collect(backend, tmp_path):
     return torch.load(out_path)
 
 
-@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
+def _chunk_device_supported():
+    if not torch.xpu.is_available():
+        return False
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    index = torch.xpu.current_device()
+    return torch.ops._xpu_C.is_bmg(index) or torch.ops._xpu_C.is_pvc(index)
+
+
+# Elsewhere the forced chunked backend fails on purpose.
+@pytest.mark.skipif(not _chunk_device_supported(),
+                    reason="the chunked KDA prefill only runs on BMG or PVC")
 def test_chunk_matches_the_serial_backend(tmp_path):
     reference = _collect("serial", tmp_path)
     actual = _collect("chunk", tmp_path)
