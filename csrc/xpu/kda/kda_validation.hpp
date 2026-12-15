@@ -195,6 +195,46 @@ inline bool overlaps(const torch::Tensor& a, const torch::Tensor& b) {
   return x.first < y.second && y.first < x.second;
 }
 
+// Like `overlaps`, but token-major `[1, T, ...]` tensors whose rows share one
+// byte stride are compared row by row, so views interleaved in one buffer (q,
+// k and v sliced out of a packed projection) are told apart.
+inline bool rows_overlap(const torch::Tensor& a, const torch::Tensor& b) {
+  if (a.numel() == 0 || b.numel() == 0) {
+    return false;
+  }
+  if (a.dim() < 2 || b.dim() < 2 || a.size(0) != 1 || b.size(0) != 1 ||
+      a.size(1) != b.size(1) || a.size(1) < 2) {
+    return overlaps(a, b);
+  }
+  const int64_t stride = a.stride(1) * a.element_size();
+  if (stride <= 0 || stride != b.stride(1) * b.element_size()) {
+    return overlaps(a, b);
+  }
+  const auto row_a = byte_span(a.select(1, 0));
+  const auto row_b = byte_span(b.select(1, 0));
+  const int64_t len_a = int64_t(row_a.second - row_a.first);
+  const int64_t len_b = int64_t(row_b.second - row_b.first);
+  if (len_a > stride || len_b > stride) {
+    return overlaps(a, b);
+  }
+  // Row t + m of b starts `shift + m * stride` bytes after row t of a; the
+  // two overlap iff that lies in (-len_b, len_a), for |m| < T.
+  const int64_t shift = int64_t(row_b.first) - int64_t(row_a.first);
+  const int64_t last = a.size(1) - 1;
+  auto floor_div = [](int64_t x, int64_t y) {
+    return x / y - ((x % y != 0) && ((x < 0) != (y < 0)));
+  };
+  for (int64_t m = floor_div(-shift - len_b, stride);
+       m <= floor_div(len_a - shift, stride);
+       ++m) {
+    const int64_t offset = shift + m * stride;
+    if (m >= -last && m <= last && offset > -len_b && offset < len_a) {
+      return true;
+    }
+  }
+  return false;
+}
+
 inline bool same_view(const torch::Tensor& a, const torch::Tensor& b) {
   return a.data_ptr() == b.data_ptr() && a.sizes() == b.sizes() &&
          a.strides() == b.strides();
@@ -235,8 +275,9 @@ inline void check_out_overlap(
     const torch::Tensor& raw_g,
     const torch::Tensor& raw_beta) {
   TORCH_CHECK(
-      !overlaps(out, q) && !overlaps(out, k) && !overlaps(out, raw_g) &&
-          !overlaps(out, raw_beta) && (same_view(out, v) || !overlaps(out, v)),
+      !rows_overlap(out, q) && !rows_overlap(out, k) &&
+          !rows_overlap(out, raw_g) && !overlaps(out, raw_beta) &&
+          (same_view(out, v) || !rows_overlap(out, v)),
       "out must not overlap q, k, raw_g or raw_beta, and may only alias v "
       "exactly");
 }

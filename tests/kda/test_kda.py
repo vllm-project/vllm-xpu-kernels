@@ -622,3 +622,50 @@ def test_kda_rejects_writes_over_other_arguments(bad):
         getattr(torch.ops._xpu_C, f"kda_{op}")(**args)
     for name, t in before.items():
         assert torch.equal(args[name], t), name
+
+
+@pytest.mark.parametrize("case", ["short", "long", "recurrent"])
+@torch.inference_mode()
+def test_kda_out_may_be_packed_v(case):
+    """`out` may be `v` itself when q/k/v are rows of one packed projection;
+    a view straddling v and k is still rejected."""
+    H, D, dtype = 2, 64, torch.bfloat16
+    lens = (3, 1, 2) if case == "recurrent" else PREFILL_CASES[case][0]
+    T = sum(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, dtype,
+                                                     layout="packed")
+    q0, k0, v0 = q.clone(), k.clone(), v.clone()
+    cu = _cu(lens)
+    scale = D**-0.5
+    if case == "recurrent":
+        N = len(lens)
+        state = (torch.randn(N + 1, H, D, D, device=DEVICE) * 0.1)
+        indices = torch.arange(1, N + 1, dtype=torch.int32, device=DEVICE)
+        ref_state = state.clone()
+        ref_out = torch.empty_like(v0)
+        ref_recurrent(ref_out, q0, k0, v0, raw_g, raw_beta, A_log, dt_bias,
+                      scale, None, True, ref_state, cu, indices, None)
+        run = lambda out: torch.ops._xpu_C.kda_recurrent(  # noqa: E731
+            out, q, k, v, raw_g, raw_beta, A_log, dt_bias, scale, None, True,
+            state, cu, indices, None)
+    else:
+        ref_out, _, _ = ref_prefill(q0, k0, v0, raw_g, raw_beta, A_log,
+                                    dt_bias, scale, None, True, cu, None,
+                                    None)
+        ref_out = ref_out.unsqueeze(0)
+        run = lambda out: torch.ops._xpu_C.kda_prefill(  # noqa: E731
+            out, q, k, v, raw_g, raw_beta, A_log, dt_bias, scale, None, True,
+            cu, None, None)
+
+    straddle = torch.as_strided(v, v.shape, v.stride(),
+                                v.storage_offset() - H * D // 2)
+    with pytest.raises(RuntimeError, match="out must not overlap"):
+        run(straddle)
+    assert torch.equal(v, v0) and torch.equal(k, k0)
+
+    run(v)
+    tol = _tol(dtype)
+    torch.testing.assert_close(v.float(), ref_out.float(), atol=tol, rtol=tol)
+    assert torch.equal(q, q0) and torch.equal(k, k0)
+    if case == "recurrent":
+        torch.testing.assert_close(state, ref_state, atol=tol, rtol=tol)
