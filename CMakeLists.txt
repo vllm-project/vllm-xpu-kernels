@@ -772,8 +772,12 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
       "csrc/xpu/utils.cpp"
       "csrc/xpu/vmm.cpp")
   if(VLLM_XPU_ENABLE_XE2)
-    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_mono/decode.cpp"
-         "csrc/xpu/qwen4_mono/ops.cpp")
+    # One device image per kernel variant: fusing them into one module changes the
+    # instruction schedule of the latency-critical kernels.
+    foreach(Q4_TU 1 2 3 4 5 99)
+      list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_mono/decode_tu${Q4_TU}.cpp")
+    endforeach()
+    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_mono/ops.cpp")
   endif()
   if(MOE_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_XPU_SRC

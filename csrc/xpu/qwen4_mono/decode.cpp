@@ -835,36 +835,81 @@ std::vector<int64_t> resources(sycl::queue& queue) {
 
 }  // namespace
 
+// Each decode_tuN.cpp builds one kernel variant into its own device image;
+// TU 99 holds the host dispatcher.
+void launch_qsa_m1(sycl::queue&, const Step&);
+void launch_gdn_m1(sycl::queue&, const Step&);
+void launch_qsa_mn(sycl::queue&, const Step&);
+void launch_gdn_mn(sycl::queue&, const Step&);
+void launch_long(sycl::queue&, const Step&);
+std::vector<int64_t> res_qsa_m1(sycl::queue&);
+std::vector<int64_t> res_gdn_m1(sycl::queue&);
+std::vector<int64_t> res_qsa_mn(sycl::queue&);
+std::vector<int64_t> res_gdn_mn(sycl::queue&);
+std::vector<int64_t> res_long_m1(sycl::queue&);
+std::vector<int64_t> res_long_mn(sycl::queue&);
+#if Q4_TU == 1
+void launch_qsa_m1(sycl::queue& q, const Step& s) { submit<true, true>(q, s); }
+std::vector<int64_t> res_qsa_m1(sycl::queue& q) {
+  return resources<Decode<true, true>>(q);
+}
+#elif Q4_TU == 2
+void launch_gdn_m1(sycl::queue& q, const Step& s) { submit<false, true>(q, s); }
+std::vector<int64_t> res_gdn_m1(sycl::queue& q) {
+  return resources<Decode<false, true>>(q);
+}
+#elif Q4_TU == 3
+void launch_qsa_mn(sycl::queue& q, const Step& s) { submit<true, false>(q, s); }
+std::vector<int64_t> res_qsa_mn(sycl::queue& q) {
+  return resources<Decode<true, false>>(q);
+}
+#elif Q4_TU == 4
+void launch_gdn_mn(sycl::queue& q, const Step& s) {
+  submit<false, false>(q, s);
+}
+std::vector<int64_t> res_gdn_mn(sycl::queue& q) {
+  return resources<Decode<false, false>>(q);
+}
+#elif Q4_TU == 5
+void launch_long(sycl::queue& q, const Step& s) {
+  if (s.rows == 1)
+    submit<true, true, true>(q, s);
+  else
+    submit<true, false, true>(q, s);
+}
+std::vector<int64_t> res_long_m1(sycl::queue& q) {
+  return resources<DecodeLongQsa<true>>(q);
+}
+std::vector<int64_t> res_long_mn(sycl::queue& q) {
+  return resources<DecodeLongQsa<false>>(q);
+}
+#elif Q4_TU == 99
 void launch(sycl::queue& queue, const Step& step, bool qsa_layer) {
-  if (qsa_layer && step.qsa.long_scores) {
-    if (step.rows == 1)
-      submit<true, true, true>(queue, step);
-    else
-      submit<true, false, true>(queue, step);
-  } else if (step.rows == 1) {
+  if (qsa_layer && step.qsa.long_scores)
+    launch_long(queue, step);
+  else if (step.rows == 1) {
     if (qsa_layer)
-      submit<true, true>(queue, step);
+      launch_qsa_m1(queue, step);
     else
-      submit<false, true>(queue, step);
-  } else if (qsa_layer) {
-    submit<true, false>(queue, step);
-  } else {
-    submit<false, false>(queue, step);
-  }
+      launch_gdn_m1(queue, step);
+  } else if (qsa_layer)
+    launch_qsa_mn(queue, step);
+  else
+    launch_gdn_mn(queue, step);
 }
 
 std::vector<int64_t>
 kernel_resources(sycl::queue& queue, bool qsa_layer, bool long_context) {
   std::vector<int64_t> whole, single;
   if (long_context) {
-    whole = resources<DecodeLongQsa<false>>(queue);
-    single = resources<DecodeLongQsa<true>>(queue);
+    whole = res_long_mn(queue);
+    single = res_long_m1(queue);
   } else if (qsa_layer) {
-    whole = resources<Decode<true, false>>(queue);
-    single = resources<Decode<true, true>>(queue);
+    whole = res_qsa_mn(queue);
+    single = res_qsa_m1(queue);
   } else {
-    whole = resources<Decode<false, false>>(queue);
-    single = resources<Decode<false, true>>(queue);
+    whole = res_gdn_mn(queue);
+    single = res_gdn_m1(queue);
   }
   if (whole.size() != 4 || single.size() != 4) return {};
   whole[0] = std::min(whole[0], single[0]);
@@ -872,5 +917,5 @@ kernel_resources(sycl::queue& queue, bool qsa_layer, bool long_context) {
     whole[i] = std::max(whole[i], single[i]);
   return whole;
 }
-
+#endif
 }  // namespace vllm::xpu::qwen4_mono
