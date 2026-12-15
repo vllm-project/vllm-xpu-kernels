@@ -163,7 +163,7 @@ def _tol(dtype):
 # name: (sequence lengths, checkpoint offsets). Offsets cover 0 ("none"), an
 # unaligned value, an offset equal to the sequence length (not stored) and
 # aligned ones strictly inside a sequence. Long bf16 batches take the chunked
-# pipeline (with the softplus gate; the -5 bound runs serially), short ones the
+# pipeline (the 16-token FlashKDA one for the -5 bound on BMG), short ones the
 # token-serial kernel.
 PREFILL_CASES = {
     "short": ((5, 0, 37, 1), (0, 0, 0, 0)),

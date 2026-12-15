@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The FlashKDA (16-token tile) ``kda_prefill`` pipeline for the bounded gate.
+
+On Xe2 (BMG) bf16 prefills with a gate lower bound in [-5, 0) and head_dim 64
+or 128 take this pipeline under both ``auto`` and the forced ``chunk``
+backend. It is checked against the PyTorch reference of test_kda.py and, since
+``VLLM_XPU_KDA_PREFILL_BACKEND`` is read once per process, against the
+token-serial backend in a second process (``python <this file> <out.pt>``).
+"""
+
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+DEVICE = "xpu"
+LOWER_BOUND = -5.0
+FLASH_KERNEL = "FlashKdaXe2K2"
+
+# name: dict(lens, D, state dtype or None, checkpoint offsets, ...). Offsets
+# cover none (0), unaligned or equal to the length (not stored) and aligned
+# ones strictly inside a sequence, including in a sequence's last tile.
+CASES = {
+    "mixed_d128": dict(lens=(1, 15, 16, 17, 64, 65, 2049, 0),
+                       offsets=(0, 0, 0, 64, 64, 64, 2048, 0)),
+    "bf16_state_d128": dict(lens=(300, 129, 0, 70), state="bfloat16",
+                            offsets=(256, 64, 0, 100)),
+    "d64": dict(lens=(100, 333, 16), D=64, offsets=(64, 320, 0)),
+    "no_l2norm_no_state": dict(lens=(200, 37), l2norm=False, scale=0.3,
+                               dt_bias=False, state=None, qk_scale=0.2),
+    # Every channel decays by exactly lower_bound per token, so a tile's
+    # cumulative decay reaches 16 * -5 nats (2^-115).
+    "saturated": dict(lens=(2049, 77), gate_shift=20.0, offsets=(1024, 64)),
+    "saturated_large_a": dict(lens=(512, ), gate_shift=4.0, a_log=3.0,
+                              value_scale=64.0, offsets=(256, )),
+    "out_is_v": dict(lens=(96, 160), out_is_v=True, offsets=(64, 128)),
+    "final_is_initial": dict(lens=(160, 1, 96), final_is_initial=True,
+                             offsets=(128, 0, 64)),
+    "odd_pitch": dict(lens=(130, 70), layout="odd", offsets=(128, 64)),
+}
+
+# Long enough to span several workspace segments (64 MiB at 4 heads of 128
+# is ~19k tokens), with a checkpoint in the second one.
+SEGMENTED = dict(lens=(12000, 9000, 33), offsets=(11968, 8960, 0))
+
+
+def _build(case, seed):
+    lens = case["lens"]
+    D = case.get("D", 128)
+    H = 4
+    T, N = sum(lens), len(lens)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    def rand(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=gen) * scale).to(DEVICE)
+
+    hidden = H * D
+    if case.get("layout", "packed") == "odd":
+        pitch = 3 * hidden + 3
+    else:
+        pitch = 3 * hidden + 24
+    packed = rand(T, pitch, scale=0.5)
+    packed[:, 2 * hidden:3 * hidden] *= case.get("value_scale", 1.0)
+    packed[:, :2 * hidden] *= case.get("qk_scale", 1.0)
+    packed = packed.to(torch.bfloat16)
+    q, k, v = (packed[:, i * hidden:(i + 1) * hidden].view(1, T, H, D)
+               for i in range(3))
+    raw_g = rand(1, T, H, D, scale=0.5) + case.get("gate_shift", -2.5)
+    state_dtype = case.get("state", "float32")
+    initial = final = None
+    if state_dtype is not None:
+        dtype = getattr(torch, state_dtype)
+        initial = rand(N, H, D, D, scale=0.1).to(dtype)
+        final = (initial if case.get("final_is_initial") else torch.full(
+            (N, H, D, D), 7.0, dtype=dtype, device=DEVICE))
+    offsets = case.get("offsets")
+    return dict(
+        out=(v if case.get("out_is_v") else torch.full(
+            (1, T, H, D), 5.0, dtype=torch.bfloat16, device=DEVICE)),
+        q=q,
+        k=k,
+        v=v,
+        raw_g=raw_g.to(torch.bfloat16),
+        raw_beta=rand(T, H + 3).to(torch.bfloat16)[:, 1:1 + H].unsqueeze(0),
+        A_log=rand(H, scale=0.1) + case.get("a_log", 0.0),
+        dt_bias=rand(H * D, scale=0.1) if case.get("dt_bias", True) else None,
+        scale=case.get("scale", D**-0.5),
+        l2norm=case.get("l2norm", True),
+        cu=torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()],
+                        dtype=torch.int32,
+                        device=DEVICE),
+        initial=initial,
+        final=final,
+        ckpt=(torch.full((N, H, D, D), 7.0, device=DEVICE)
+              if offsets is not None else None),
+        offsets=(torch.tensor(offsets, dtype=torch.int32, device=DEVICE)
+                 if offsets is not None else None),
+    )
+
+
+def _call(t, lower_bound=LOWER_BOUND):
+    torch.ops._xpu_C.kda_prefill(t["out"], t["q"], t["k"], t["v"], t["raw_g"],
+                                 t["raw_beta"], t["A_log"], t["dt_bias"],
+                                 t["scale"], lower_bound, t["l2norm"], t["cu"],
+                                 t["initial"], t["final"], t["ckpt"],
+                                 t["offsets"])
+
+
+def _kernels(fn):
+    from torch.profiler import ProfilerActivity, profile
+    with profile(activities=[ProfilerActivity.XPU]) as prof:
+        fn()
+        torch.xpu.synchronize()
+    return {event.name for event in prof.events()}
+
+
+def _run(t):
+    names = _kernels(lambda: _call(t))
+    result = {
+        name: t[name].float().cpu()
+        for name in ("out", "final", "ckpt") if t[name] is not None
+    }
+    result["flash_ran"] = any(FLASH_KERNEL in n for n in names)
+    return result
+
+
+def _worker(out_path):
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    cases = dict(CASES, segmented=SEGMENTED)
+    results = {
+        name: _run(_build(case, seed))
+        for seed, (name, case) in enumerate(sorted(cases.items()))
+    }
+    torch.save(results, out_path)
+
+
+def _collect(backend, tmp_path):
+    out_path = str(tmp_path / f"{backend}.pt")
+    env = dict(os.environ)
+    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = backend
+    env.setdefault("PYTHONPATH", os.getcwd())
+    done = subprocess.run([sys.executable,
+                           os.path.abspath(__file__), out_path],
+                          env=env,
+                          capture_output=True,
+                          text=True)
+    if done.returncode != 0 and "has no chunked KDA prefill" in done.stderr:
+        pytest.skip("this build has no chunked KDA prefill")
+    assert done.returncode == 0, done.stderr
+    return torch.load(out_path)
+
+
+def _flash_device():
+    if not torch.xpu.is_available():
+        return False
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    return torch.ops._xpu_C.is_bmg(torch.xpu.current_device())
+
+
+requires_flash = pytest.mark.skipif(
+    not _flash_device(), reason="the FlashKDA pipeline runs on BMG only")
+
+
+def _assert_case(name, actual, expected, tol=2e-2):
+    for key in ("out", "final", "ckpt"):
+        if key in expected:
+            assert torch.isfinite(actual[key]).all(), f"{name}/{key}"
+            torch.testing.assert_close(
+                actual[key],
+                expected[key],
+                atol=tol,
+                rtol=tol,
+                msg=lambda m, n=name, k=key: f"{n}/{k} mismatch\n{m}")
+
+
+@pytest.fixture(scope="module")
+def flash_results(tmp_path_factory):
+    return _collect("chunk", tmp_path_factory.mktemp("flash"))
+
+
+@requires_flash
+@pytest.mark.parametrize("name", sorted(CASES))
+@torch.inference_mode()
+def test_flash_matches_reference(name, flash_results):
+    from tests.kda.test_kda import ref_prefill
+    seed = sorted(dict(CASES, segmented=SEGMENTED)).index(name)
+    t = _build(CASES[name], seed)
+    actual = flash_results[name]
+    assert actual["flash_ran"], name
+    ref_out, ref_final, ref_ckpt = ref_prefill(
+        t["q"], t["k"], t["v"], t["raw_g"], t["raw_beta"], t["A_log"],
+        t["dt_bias"], t["scale"], LOWER_BOUND, t["l2norm"], t["cu"],
+        t["initial"], t["offsets"])
+    # The output rows of `v` itself were overwritten by the kernel; the
+    # reference ran on the original values rebuilt from the seed.
+    expected = {"out": ref_out.unsqueeze(0).cpu()}
+    if t["final"] is not None:
+        expected["final"] = ref_final.cpu()
+    if t["ckpt"] is not None:
+        ckpt = torch.full_like(t["ckpt"], 7.0)
+        for n, state in ref_ckpt.items():
+            ckpt[n] = state
+        expected["ckpt"] = ckpt.cpu()
+    scale = max(1.0, CASES[name].get("value_scale", 1.0))
+    actual = {k: v / scale for k, v in actual.items() if k != "flash_ran"}
+    expected = {k: v / scale for k, v in expected.items()}
+    _assert_case(name, actual, expected)
+
+
+@requires_flash
+def test_flash_matches_the_serial_backend(flash_results, tmp_path):
+    serial = _collect("serial", tmp_path)
+    assert serial.keys() == flash_results.keys()
+    for name, expected in serial.items():
+        assert flash_results[name]["flash_ran"], name
+        assert not expected["flash_ran"], name
+        scale = max(1.0, dict(CASES, segmented=SEGMENTED)[name].get(
+            "value_scale", 1.0))
+        _assert_case(name,
+                     {k: v / scale
+                      for k, v in flash_results[name].items()
+                      if k != "flash_ran"},
+                     {k: v / scale
+                      for k, v in expected.items() if k != "flash_ran"})
+
+
+def _auto_backend():
+    return os.environ.get("VLLM_XPU_KDA_PREFILL_BACKEND", "auto") == "auto"
+
+
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@pytest.mark.parametrize("lower_bound,flash", [(-5.0, True), (-1.0, True),
+                                               (-5.5, False), (None, False)])
+@torch.inference_mode()
+def test_auto_backend_selection(lower_bound, flash):
+    """Bounded gates the 16-token tiles can represent take FlashKDA; a
+    steeper bound or the softplus gate never does."""
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    from tests.kda.test_kda import ref_prefill
+    t = _build(dict(lens=(300, 200), offsets=(256, 64)), 0)
+    names = _kernels(lambda: _call(t, lower_bound))
+    assert any(FLASH_KERNEL in n for n in names) == flash
+    ref_out, ref_final, _ = ref_prefill(t["q"], t["k"], t["v"], t["raw_g"],
+                                        t["raw_beta"], t["A_log"],
+                                        t["dt_bias"], t["scale"], lower_bound,
+                                        True, t["cu"], t["initial"], None)
+    torch.testing.assert_close(t["out"][0].float(), ref_out, atol=6e-2,
+                               rtol=6e-2)
+    torch.testing.assert_close(t["final"].float(), ref_final, atol=6e-2,
+                               rtol=6e-2)
+
+
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@torch.inference_mode()
+def test_flash_runs_in_a_graph():
+    """No host synchronization: the replay of a captured call (captured on
+    zeroed inputs, including `cu_seqlens`) matches the reference."""
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    from tests.kda.test_kda import ref_prefill
+    from tests.utils import run_with_xpu_graph
+    t = _build(dict(lens=(130, 200, 0, 77)), 0)
+    T, H, D = t["q"].shape[1:]
+
+    def run(q, k, v, raw_g, raw_beta, cu, initial):
+        out = torch.empty(1, T, H, D, dtype=torch.bfloat16, device=DEVICE)
+        final = torch.empty_like(initial)
+        torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta,
+                                     t["A_log"], t["dt_bias"], t["scale"],
+                                     LOWER_BOUND, True, cu, initial, final)
+        return out, final
+
+    out, final = run_with_xpu_graph(
+        run, [t[n] for n in ("q", "k", "v", "raw_g", "raw_beta", "cu")] +
+        [t["initial"]])
+    ref_out, ref_final, _ = ref_prefill(t["q"], t["k"], t["v"], t["raw_g"],
+                                        t["raw_beta"], t["A_log"],
+                                        t["dt_bias"], t["scale"], LOWER_BOUND,
+                                        True, t["cu"], t["initial"], None)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(final, ref_final, atol=2e-2, rtol=2e-2)
+
+
+if __name__ == "__main__":
+    _worker(sys.argv[1])

@@ -12,6 +12,7 @@
 
 #ifdef VLLM_XPU_ENABLE_XE2
   #include "xe_2/chunk_kda_xe2.h"
+  #include "xe_2/flash_kda_xe2.h"
 #endif
 
 // Prefill backend selection: the `VLLM_XPU_KDA_PREFILL_BACKEND` override, the
@@ -71,6 +72,23 @@ inline bool chunk_device_supported(at::DeviceIndex index) {
   }
   return it->second;
 }
+
+// The 16-token FlashKDA pipeline (bounded gate only) needs no decay clamp, so
+// it serves every bounded-gate sequence the 64-token one would hand back. It
+// is validated on BMG only; other Xe2 devices keep the 64-token pipeline.
+constexpr int64_t flash_min_avg_seqlen = 64;
+
+inline bool use_flash_prefill(
+    const torch::Tensor& q, const Shape& shape, float lower_bound) {
+  static thread_local std::unordered_map<int, bool> bmg;
+  const int index = q.device().index();
+  auto it = bmg.find(index);
+  if (it == bmg.end()) {
+    it = bmg.emplace(index, vllm::xpu::is_bmg(index)).first;
+  }
+  return q.scalar_type() == at::kBFloat16 &&
+         flash_kda_xe2_supported(shape.dim, lower_bound) && it->second;
+}
 #endif
 
 // True when the prefill should run on the chunked pipeline. Throws when the
@@ -104,15 +122,19 @@ inline bool use_chunk_prefill(
   if (backend == PrefillBackend::Chunk) {
     return true;
   }
-  // A bounded gate that can cross the pipeline's decay clamp within one
-  // chunk (chunk_size * -lower_bound > -g_floor, e.g. Kimi-K3's -5) gets
-  // sequences flagged and recomputed token by token, in practice all of
-  // them, so `auto` runs the token-serial kernel up front.
+  const int64_t avg_seqlen = shape.tokens / num_seqs;
+  if (use_flash_prefill(q, shape, lower_bound)) {
+    return avg_seqlen >= flash_min_avg_seqlen;
+  }
+  // A bounded gate the 16-token pipeline does not take that can cross the
+  // 64-token pipeline's decay clamp within one chunk
+  // (chunk_size * -lower_bound > -g_floor) gets sequences flagged and
+  // recomputed token by token, in practice all of them, so `auto` runs the
+  // token-serial kernel up front.
   if (kda_gate::use_lower_bound(lower_bound) &&
       chunk_kda_xe2_decay_range_reachable(lower_bound)) {
     return false;
   }
-  const int64_t avg_seqlen = shape.tokens / num_seqs;
   return avg_seqlen >= chunk_min_avg_seqlen &&
          chunk_kda_xe2_workspace_bytes(
              num_seqs,

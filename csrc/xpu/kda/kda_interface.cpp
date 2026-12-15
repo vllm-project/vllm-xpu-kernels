@@ -32,7 +32,9 @@
 // chunked pipeline cannot represent a per-chunk log-decay below its clamp; the
 // affected sequences are flagged on the device and recomputed by the
 // token-serial kernel, which is always enqueued behind it with the flags as a
-// filter, so no call synchronizes with the host.
+// filter, so no call synchronizes with the host. On BMG, bounded gates in
+// [-5, 0) with head_dim 64 or 128 take the 16-token FlashKDA pipeline
+// (xe_2/flash_kda_xe2.h) instead, whose tiles never reach a clamp.
 // `VLLM_XPU_KDA_PREFILL_BACKEND=auto|chunk|serial` overrides the choice for
 // debugging and tests; forcing `chunk` where it cannot run is an error.
 //
@@ -48,7 +50,7 @@
 //   kda_validation.hpp  shapes, dtypes, devices and aliasing rules
 //   kda_dispatch.hpp    prefill backend override and selection
 //   kda_launch.hpp      token-serial kernel launch, `kda_recurrent` body
-//   kda_prefill.hpp     prefill work state, chunked pipeline and fallback
+//   kda_prefill.hpp     prefill work state, chunked pipelines and fallback
 //
 // Every check, including the backend choice, runs before the first write.
 

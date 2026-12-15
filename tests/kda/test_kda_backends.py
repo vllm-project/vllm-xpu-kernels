@@ -146,9 +146,12 @@ def _run(t):
         torch.xpu.synchronize()
     result = {name: t[name].float().cpu() for name in ("out", "final", "ckpt")}
     # Which backend actually ran, so a forced backend cannot silently fall
-    # back to the other one.
-    result["chunk_ran"] = any("ChunkKdaFwdO" in event.name
+    # back to the other one. Bounded gates in [-5, 0) take the 16-token
+    # FlashKDA pipeline (test_kda_flash.py) on BMG.
+    result["flash_ran"] = any("FlashKdaXe2K2" in event.name
                               for event in prof.events())
+    result["chunk_ran"] = result["flash_ran"] or any(
+        "ChunkKdaFwdO" in event.name for event in prof.events())
     result["lower_bound"] = t["lower_bound"]
     return result
 
@@ -254,14 +257,19 @@ def test_auto_skips_chunk_for_steep_bounded_gates(results_dir):
     """`auto` runs a bounded gate that can reach the decay clamp within one
     chunk on the token-serial kernel (same results as `serial`), and keeps the
     chunked pipeline for shallower bounds and the softplus gate (same results
-    as `chunk`)."""
+    as `chunk`). On BMG, bounded gates in [-5, 0) take the 16-token FlashKDA
+    pipeline instead, which has no clamp."""
     auto = _collect("auto", results_dir)
     serial = _collect("serial", results_dir)
     chunk = _collect("chunk", results_dir)
     assert auto.keys() == serial.keys()
+    bmg = torch.ops._xpu_C.is_bmg(torch.xpu.current_device())
     for case, result in auto.items():
         lb = result["lower_bound"]
-        steep = lb is not None and CHUNK_SIZE * -lb > -G_FLOOR
+        flash = bmg and lb is not None and lb >= -5.0
+        assert result["flash_ran"] == flash, case
+        steep = (not flash and lb is not None
+                 and CHUNK_SIZE * -lb > -G_FLOOR)
         assert result["chunk_ran"] != steep, case
         expected = serial[case] if steep else chunk[case]
         for name in ("out", "final", "ckpt"):

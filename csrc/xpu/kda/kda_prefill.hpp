@@ -6,10 +6,12 @@
 #include <cstdint>
 #include <optional>
 
+#include "kda_dispatch.hpp"
 #include "kda_launch.hpp"
 
 #ifdef VLLM_XPU_ENABLE_XE2
   #include "xe_2/chunk_kda_xe2.h"
+  #include "xe_2/flash_kda_xe2.h"
 #endif
 
 // Host-side execution of `kda_prefill` once its arguments are validated and
@@ -214,6 +216,54 @@ inline torch::Tensor launch_chunk_prefill(
 }
 #endif
 
+#ifdef VLLM_XPU_ENABLE_XE2
+// The FlashKDA kernels move whole token rows with 16-byte messages, so they
+// read and write row-strided views in place when every row is 16-byte
+// aligned; other layouts are copied.
+inline bool rows_aligned(const torch::Tensor& t) {
+  return reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0 &&
+         t.stride(1) % 8 == 0;
+}
+
+inline torch::Tensor row_aligned(const torch::Tensor& t) {
+  return rows_aligned(t) ? t : t.clone(at::MemoryFormat::Contiguous);
+}
+
+// Runs the 16-token FlashKDA pipeline, which needs no fallback.
+inline void launch_flash_prefill(
+    sycl::queue& queue,
+    torch::Tensor& out,
+    const Activations& a,
+    const torch::Tensor& cu,
+    torch::Tensor& work,
+    bool has_initial_state,
+    const kda::PrefillCheckpoints& checkpoints) {
+  torch::Tensor out_rows = row_aligned(out);
+  flash_kda_xe2(
+      queue,
+      out_rows,
+      row_aligned(a.q),
+      row_aligned(a.k),
+      row_aligned(a.v),
+      row_aligned(a.raw_g),
+      make_raw_beta(a.raw_beta),
+      a.a_log,
+      a.dt_bias.has_value()
+          ? reinterpret_cast<const float*>(a.dt_bias->data_ptr())
+          : nullptr,
+      a.lower_bound,
+      static_cast<float>(a.scale),
+      a.use_qk_l2norm,
+      cu,
+      work,
+      has_initial_state,
+      checkpoints);
+  if (!out_rows.is_same(out)) {
+    out.copy_(out_rows);
+  }
+}
+#endif
+
 // Runs the chosen backend over a non-empty batch, advancing `work` from the
 // initial to the final states and writing `out` and the checkpoints.
 inline void run_prefill(
@@ -228,6 +278,13 @@ inline void run_prefill(
     bool use_chunk) {
   const torch::Tensor cu =
       sanitize_cu_seqlens(queue, cu_seqlens, a.shape.tokens);
+#ifdef VLLM_XPU_ENABLE_XE2
+  if (use_chunk && use_flash_prefill(a.q, a.shape, a.lower_bound)) {
+    launch_flash_prefill(
+        queue, out, a, cu, work, has_initial_state, checkpoints);
+    return;
+  }
+#endif
   torch::Tensor out_dense = out;
   torch::Tensor fallback_flags;
 #ifdef VLLM_XPU_ENABLE_XE2
