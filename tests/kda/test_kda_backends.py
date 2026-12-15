@@ -157,14 +157,39 @@ def _worker(out_path):
     torch.save(results, out_path)
 
 
+def _unsupported_worker():
+    """Forces the chunked backend on fp16 activations it cannot run, with a
+    `final_state` the prefill would otherwise use as its working buffer."""
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    t = _build(CASES["b1_d128"], 0)
+    t = {
+        name: value.half() if name in ("q", "k", "v", "raw_g", "out") else value
+        for name, value in t.items()
+    }
+    before = {name: t[name].clone() for name in ("out", "final", "ckpt")}
+    try:
+        _run(t)
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+    else:
+        sys.exit("the forced chunked backend accepted fp16 activations")
+    for name, value in before.items():
+        assert torch.equal(t[name], value), f"{name} was written"
+
+
 def _collect(backend, tmp_path):
     out_path = str(tmp_path / f"{backend}.pt")
     env = dict(os.environ)
     env["VLLM_XPU_KDA_PREFILL_BACKEND"] = backend
     env.setdefault("PYTHONPATH", os.getcwd())
-    subprocess.run([sys.executable, os.path.abspath(__file__), out_path],
-                   check=True,
-                   env=env)
+    done = subprocess.run([sys.executable,
+                           os.path.abspath(__file__), out_path],
+                          env=env,
+                          capture_output=True,
+                          text=True)
+    if done.returncode != 0 and "has no chunked KDA prefill" in done.stderr:
+        pytest.skip("this build has no chunked KDA prefill")
+    assert done.returncode == 0, done.stderr
     return torch.load(out_path)
 
 
@@ -210,5 +235,22 @@ def test_unknown_backend_is_rejected(tmp_path):
     assert "auto, chunk or serial" in done.stderr
 
 
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
+def test_forced_chunk_rejects_before_writing():
+    env = dict(os.environ)
+    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = "chunk"
+    env.setdefault("PYTHONPATH", os.getcwd())
+    done = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--unsupported"],
+        env=env,
+        capture_output=True,
+        text=True)
+    assert done.returncode == 0, done.stderr
+    assert "VLLM_XPU_KDA_PREFILL_BACKEND=chunk" in done.stderr
+
+
 if __name__ == "__main__":
-    _worker(sys.argv[1])
+    if sys.argv[1] == "--unsupported":
+        _unsupported_worker()
+    else:
+        _worker(sys.argv[1])

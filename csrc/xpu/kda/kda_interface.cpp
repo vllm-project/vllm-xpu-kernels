@@ -48,6 +48,8 @@
 //   kda_dispatch.hpp    prefill backend override and selection
 //   kda_launch.hpp      token-serial kernel launch, `kda_recurrent` body
 //   kda_prefill.hpp     prefill work state, chunked pipeline and fallback
+//
+// Every check, including the backend choice, runs before the first write.
 
 void kda_recurrent(
     torch::Tensor& out,
@@ -142,8 +144,6 @@ void kda_prefill(
   if (layout.num_seqs == 0) {
     return;
   }
-  WorkState work = prepare_work_state(
-      initial_state, final_state, layout.shape, layout.num_seqs, q.device());
   const Activations acts{
       q,
       k,
@@ -158,6 +158,9 @@ void kda_prefill(
       layout.shape};
   const bool use_chunk = layout.shape.tokens > 0 &&
                          use_chunk_prefill(q, layout.shape, layout.num_seqs);
+
+  WorkState work = prepare_work_state(
+      initial_state, final_state, layout.shape, layout.num_seqs, q.device());
   if (layout.shape.tokens > 0) {
     run_prefill(
         vllm::xpu::vllmGetQueue(),
