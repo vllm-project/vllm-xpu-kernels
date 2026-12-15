@@ -463,6 +463,17 @@ class Layer : public torch::CustomClassHolder {
     if (score_stride_)
       q.long_scores = reinterpret_cast<float*>(
           scratch_.data_ptr<uint8_t>() + WorkspaceBytes);
+    if (p.rows == 1 && !skip_topk) {
+      // One WG-specialized launch (P groups 0..31, I groups 32..63), then K3,
+      // in order on the current queue. skip_topk keeps the single-kernel path.
+      auto& queue = vllmGetQueue(device_);
+      if (q.long_scores)
+        launch_qsa_spec_long(queue, p);
+      else
+        launch_qsa_spec(queue, p);
+      launch_qsa_co_back(queue, p);
+      return;
+    }
     launch(vllmGetQueue(device_), p, true);
   }
 

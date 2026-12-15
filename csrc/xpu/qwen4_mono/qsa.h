@@ -190,7 +190,14 @@ inline void compress_keys(Item item, float* slm, const Step& p) {
 
 template <bool LongContext>
 inline int visible(const Qsa& q, int row) {
+#ifdef Q4_SPEC_LONG_ON
+  // Spec runs short and long rows in one kernel: a long workspace is detected
+  // at run time.
+  const int limit =
+      (LongContext || q.long_scores) ? q.score_stride * Compress : ShortContext;
+#else
   const int limit = LongContext ? q.score_stride * Compress : ShortContext;
+#endif
   return row < q.active_rows ? sycl::clamp(int(q.logical[row] + 1), 0, limit)
                              : 0;
 }
@@ -199,6 +206,9 @@ template <bool LongContext>
 inline float* score_row(const Step& p, int row) {
   if constexpr (LongContext)
     return p.qsa.long_scores + row * p.qsa.score_stride;
+#ifdef Q4_SPEC_LONG_ON
+  if (p.qsa.long_scores) return p.qsa.long_scores + row * p.qsa.score_stride;
+#endif
   return p.work->scores[row];
 }
 
@@ -218,12 +228,19 @@ inline int compress_score_group(const Qsa& q, int keys) {
   return (last / (Subgroup * Subgroups)) % Groups;
 }
 
-template <bool LongContext>
-inline void score_keys(Item item, const Step& p) {
+template <bool LongContext, bool Spread = false>
+inline void score_keys(
+    Item item,
+    const Step& p,
+    int skip_base = -1,
+    const Bf16* iq = nullptr,
+    uint32_t* hist = nullptr,
+    int group = -1) {
   const auto sg = item.get_sub_group();
   const int lane = sg.get_local_linear_id();
-  const int sub =
-      item.get_group_linear_id() * Subgroups + sg.get_group_linear_id();
+  const int g = group >= 0 ? group : int(item.get_group_linear_id());
+  const int sub = Spread ? sg.get_group_linear_id() * Groups + g
+                         : g * Subgroups + sg.get_group_linear_id();
   auto& w = *p.work;
   const auto q = p.qsa;
   // Interleave rows so a short-context or padding row does not consume a
@@ -235,6 +252,7 @@ inline void score_keys(Item item, const Step& p) {
   auto* scores = score_row<LongContext>(p, row);
   for (int base = (sub / p.rows) * Subgroup; base < total;
        base += ((Groups * Subgroups - 1 - row) / p.rows + 1) * Subgroup) {
+    if (base == skip_base) continue;
     const int col = base + lane;
     const auto* key =
         col < total ? logical_row(q.compressed, q.compressed_pages, req, col)
@@ -253,7 +271,7 @@ inline void score_keys(Item item, const Step& p) {
       for (int j = 0; j < 2; ++j) {
         const int k = d + 2 * (lane % 8);
         const int h = 2 * j + (lane / 8);
-        const auto* x = w.index_query[row] + h * IndexDim;
+        const auto* x = (iq ? iq : w.index_query[row]) + h * IndexDim;
         a[j] = pair(x[k], x[k + 1]);
       }
       UInt8 b{};
@@ -281,6 +299,14 @@ inline void score_keys(Item item, const Step& p) {
       for (int h = 0; h < IndexHeads; ++h)
         score += sycl::fmax(acc[h], 0.f);
       scores[col] = score;
+      if (hist)
+        sycl::atomic_ref<
+            uint32_t,
+            sycl::memory_order::relaxed,
+            sycl::memory_scope::work_group,
+            sycl::access::address_space::local_space>(
+            hist[sycl::bit_cast<uint32_t>(score) >> 20])
+            .fetch_add(1u);
     }
   }
 }
@@ -573,7 +599,21 @@ inline void sparse_tiles(Item item, float* slm, const Step& p) {
 
 // Keep the 32-key softmax partitions. Once their weights are available,
 // different sub-groups operate on independent columns of V.
-inline void sparse_tiles_m1(Item item, float* slm, const Step& p) {
+inline void prefetch_l1_row(const Bf16* row, int bytes) {
+  if (!row) return;
+  const auto global = sycl::address_space_cast<
+      sycl::access::address_space::global_space,
+      sycl::access::decorated::yes>(row);
+  sx::prefetch(global, bytes, sx::properties{sx::prefetch_hint_L1});
+}
+
+template <typename SelectionPtr = const int32_t*>
+inline void sparse_tiles_m1(
+    Item item,
+    float* slm,
+    const Step& p,
+    SelectionPtr selection_override = nullptr,
+    int count_override = -1) {
   constexpr int PanelWorkers = 4;
   constexpr int Tiles = (SparseTiles + Groups - 1) / Groups;
   constexpr int ValueFloats = Tiles * PanelWorkers * ValueWords;
@@ -586,9 +626,17 @@ inline void sparse_tiles_m1(Item item, float* slm, const Step& p) {
   const int gid = item.get_group_linear_id();
   const auto& q = p.qsa;
   auto& w = *p.work;
-  const auto* selection = q.selection;
+  constexpr bool Local = !std::is_same_v<SelectionPtr, const int32_t*>;
+  const auto selection = [&] {
+    if constexpr (Local)
+      return selection_override;
+    else
+      return selection_override ? selection_override
+                                : static_cast<const int32_t*>(q.selection);
+  }();
   const int count =
-      q.active_rows > 0 && q.logical[0] >= 0
+      count_override >= 0 ? count_override
+      : q.active_rows > 0 && q.logical[0] >= 0
           ? sycl::clamp(selection[SelectionWidth - 1], 0, SelectionWidth - 1)
           : 0;
   const int req = count ? q.requests[0] : 0;
@@ -605,6 +653,9 @@ inline void sparse_tiles_m1(Item item, float* slm, const Step& p) {
   if (score_tile * SparseTileWidth < count) {
     const int tile = score_tile;
     const auto [k0, k1] = keys(tile * SparseTileWidth);
+    // V shares the selected row: start its fetch with K's.
+    prefetch_l1_row(k0 ? k0 + HeadDim : nullptr, HeadDim * sizeof(Bf16));
+    prefetch_l1_row(k1 ? k1 + HeadDim : nullptr, HeadDim * sizeof(Bf16));
     Float8 d0{}, d1{};
     for (int k = 0; k < HeadDim; k += 16) {
       UInt4 a;
@@ -735,6 +786,492 @@ inline void sparse_merge(Item item, float* slm, const Step& p) {
     w.mixer[row][head * HeadDim + col] = Bf16(attn * sigmoid(gate));
     item.barrier(sycl::access::fence_space::local_space);
   }
+}
+
+}  // namespace vllm::xpu::qwen4_mono
+#include "qsa_m1.h"
+#include "sparse_wg_m1.h"
+#ifdef Q4_SPEC_LONG_ON
+  #include "select_dist.h"
+#endif
+namespace vllm::xpu::qwen4_mono {
+
+// ---------------------------------------------------------------------------
+// co-run split: P (hc0 + projection + prepare) || I (indexer + top-k) -> K3.
+// ---------------------------------------------------------------------------
+// P part after hc0: projection, grid sync, publish, prepare tasks.
+inline bool qsa_co_front(Grid& grid, float* slm, const UInt8* front_prefix) {
+  const auto& p = grid.step;
+  const auto item = grid.item;
+  const int sub = item.get_sub_group().get_group_linear_id();
+  const int gid = item.get_group_linear_id();
+  auto& w = *p.work;
+  const auto input = [&](int row) { return w.mixed[row]; };
+  const auto output = [&](int row, int n, float x) {
+    w.projection[row][n] = Bf16(x);
+  };
+  // Pass 1: the 640 index columns (I's only input), 40 tiles over all groups.
+  {
+    constexpr int IndexCols = QkvIndex - MainQkv;
+    static_assert(IndexCols == 40 * Subgroup);
+    // 64-column aligned chunks: a [K, N] weight row segment is one full cache
+    // line. all 32 groups: 32/16-column chunks (pair with a wide Split)
+    const int first = gid < 8 ? 32 * gid : 256 + Subgroup * (gid - 8);
+    const int cols = gid < 8 ? 32 : Subgroup;
+    project_rows<1, Hidden, 16, true, false, true, 2>(
+        item,
+        slm,
+        p.weights.projection,
+        MainQkv + first,
+        cols,
+        1,
+        input,
+        output);
+  }
+  publish_hc_m1(item, p.control->co_proj_done);
+  // Pass 2: the main q/gate/k/v columns.
+  {
+    constexpr int MainCols = MainQkv / Groups;
+    static_assert(MainCols % Subgroup == 0);
+    // 128 columns (8 tiles x Split 4 = all 32 sub-groups, one pass), then one
+    // 16-column tile of the k/v tail per group with Split 32 (one round).
+    constexpr int ACols = (MainQkv - 2 * HeadDim) / Groups;
+    static_assert(ACols == 8 * Subgroup);
+    project_rows<1, Hidden, 4, true, false, true, 2>(
+        item, slm, p.weights.projection, gid * ACols, ACols, 1, input, output);
+    project_rows<1, Hidden, 32, true, false, true, 2>(
+        item,
+        slm,
+        p.weights.projection,
+        ACols * Groups + gid * Subgroup,
+        Subgroup,
+        1,
+        input,
+        output);
+  }
+  publish_hc_m1(item, p.control->co_main_done);
+  return true;
+}
+
+// I: wait for the projection, then index query, scores, compress, top-k.
+// normalize_rotate<IndexDim, 1> split in two: everything that does not depend
+// on the projection (norm weight, MRoPE values) is loaded while I waits for P;
+// apply() then only needs the 8 input values per lane. Element i = lane + 16k
+// and its rope partner i +- 32 (k ^ 2) live in the same lane, so the math is
+// the original one, in the same order.
+template <int Dim = IndexDim>
+struct NrPreT {
+  float wt[Dim / Subgroup];
+  float c[4], s[4];
+};
+using NrPre = NrPreT<IndexDim>;
+template <int Dim>
+inline void nr_load(
+    sycl::sub_group sg,
+    const Bf16* weight,
+    const Weights& w,
+    RopePosition pos,
+    NrPreT<Dim>& pre) {
+  static_assert(Dim / Subgroup >= 8);
+  const int lane = sg.get_local_linear_id();
+#pragma unroll
+  for (int k = 0; k < Dim / Subgroup; ++k)
+    pre.wt[k] = float(weight[lane + k * Subgroup]);
+  // Offsets first, then one uniform branch on the table dtype so the 8 loads
+  // issue together.
+  int64_t off[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int d = (lane + k * Subgroup) % 32;
+    const int64_t p = d % 3 == 1 && d < 33   ? pos.height
+                      : d % 3 == 2 && d < 30 ? pos.width
+                                             : pos.time;
+    off[k] = sycl::clamp(p, int64_t(0), int64_t(w.rope_length - 1)) * 64 + d;
+  }
+  if (w.rope_fp32) {
+    const auto* t = static_cast<const float*>(w.rope);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      pre.c[k] = t[off[k]];
+      pre.s[k] = t[off[k] + 32];
+    }
+  } else {
+    const auto* t = static_cast<const Bf16*>(w.rope);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      pre.c[k] = float(t[off[k]]);
+      pre.s[k] = float(t[off[k] + 32]);
+    }
+  }
+}
+template <int Dim>
+inline void nr_apply(
+    sycl::sub_group sg,
+    const float (&x)[Dim / Subgroup],
+    const NrPreT<Dim>& pre,
+    Bf16* output,
+    float epsilon) {
+  constexpr int N = Dim / Subgroup;
+  const int lane = sg.get_local_linear_id();
+  float sum = 0;
+#pragma unroll
+  for (int k = 0; k < N; ++k)
+    sum += x[k] * x[k];
+  const float norm = sycl::rsqrt(
+      sycl::reduce_over_group(sg, sum, sycl::plus<float>()) / Dim + epsilon);
+  float raw[N];
+#pragma unroll
+  for (int k = 0; k < N; ++k)
+    raw[k] = x[k] * norm * (1.f + pre.wt[k]);
+#pragma unroll
+  for (int k = 0; k < N; ++k) {
+    float result = raw[k];
+    if (k < 4) {
+      const float a = float(Bf16(raw[k])), b = float(Bf16(raw[k ^ 2]));
+      result =
+          k < 2 ? a * pre.c[k] - b * pre.s[k] : a * pre.c[k] + b * pre.s[k];
+    }
+    output[lane + k * Subgroup] = Bf16(result);
+  }
+}
+
+inline bool qsa_co_index(
+    Grid& grid,
+    float* slm,
+    uint32_t epoch,
+    uint32_t* proj_done,
+    int gid,
+    uint32_t* ghist_base = nullptr,
+    uint32_t* dist_scratch = nullptr,
+    uint32_t dist_tag = 0) {
+  const auto& p = grid.step;
+  const auto item = grid.item;
+  auto& w = *p.work;
+  const auto sg = item.get_sub_group();
+  const int sub = sg.get_group_linear_id();
+  const int lid = item.get_local_linear_id();
+  const auto& q = p.qsa;
+  const uint32_t parity = (epoch / Groups) & 1u;
+  uint32_t* ghist = ghist_base + parity * 4096;
+  if (gid < 8)
+    ghist_base[(parity ^ 1u) * 4096 + gid * Threads + lid] =
+        0;  // next launch's buffer
+  auto* lhist = reinterpret_cast<uint32_t*>(slm + M1HistOffset);
+  for (int i = lid; i < 4096; i += Threads)
+    lhist[i] = 0;
+  const int keys = visible<false>(q, 0) / Compress;
+  const bool score = keys > BlocksSelected;
+  const bool write_key =
+      slot_row(q.compressed, q.compressed_slots[0]) != nullptr;
+  const int tiles = score ? (keys + ScoreTileKeys - 1) / ScoreTileKeys : 0;
+  int owner = -1;
+  bool early_key = false;
+  if (write_key && score) {
+    if (compress_score_group(q, keys) >= 0)
+      owner = ((keys - 1) / ScoreTileKeys) % Groups;
+    else
+      early_key = true;
+  }
+  // Preloads that do not depend on the projection.
+  NrPre pre{};
+  float partial[8] = {};
+  Bf16* key_dst = nullptr;
+  bool pre_iq = false, pre_key = false;
+  if (score && sub < IndexHeads) {
+    nr_load(sg, p.weights.projection_norm[2], p.weights, position(q, 0), pre);
+    pre_iq = true;
+  }
+  if (owner == gid && sub == Subgroups - 1) {
+    const int end = q.logical[0], request = q.requests[0];
+    key_dst = slot_row(q.compressed, q.compressed_slots[0]);
+    if (end >= Compress - 1 && key_dst && request >= 0 &&
+        request < q.raw_pages.requests) {
+      const int page = q.raw_pages.ids[request * q.raw_pages.stride];
+      const int first = end - (Compress - 1);
+      const Bf16* first_key = cache_row(q.raw, page, first % q.raw.page_size);
+      if (first_key && page != 0) {
+        const int lane = sg.get_local_linear_id();
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          float t = 0;
+#pragma unroll
+          for (int j = 0; j < Compress - 1; ++j)
+            t += float(cache_row(
+                q.raw,
+                page,
+                (first + j) % q.raw.page_size)[lane + k * Subgroup]);
+          partial[k] = t;
+        }
+        RopePosition pos{first, first, first};
+        if (q.raw_has_rope) {
+          const auto* xyz =
+              reinterpret_cast<const int64_t*>(first_key + IndexDim);
+          pos = {xyz[0], xyz[1], xyz[2]};
+        }
+        nr_load(sg, p.weights.projection_norm[3], p.weights, pos, pre);
+        pre_key = true;
+      }
+    }
+  }
+  {
+    // Idle until proj publishes: pull this sub-group's score tile (16 keys)
+    // into L2 so the score loads do not queue behind P's weight stream.
+    const int lane = sg.get_local_linear_id();
+    const int total = visible<false>(q, 0) / Compress;
+    const int req = q.requests[0];
+    for (int base = (sub * Groups + gid) * Subgroup; base < total;
+         base += Groups * Subgroups * Subgroup) {
+      const auto* row =
+          logical_row(q.compressed, q.compressed_pages, req, base + lane);
+      if (row && base + lane < total)
+#pragma unroll
+        for (int l = 0; l < int(IndexDim * sizeof(Bf16)) / 64; ++l)
+          sx::prefetch(
+              reinterpret_cast<const char*>(row) + l * 64,
+              64,
+              sx::properties{sx::prefetch_hint_L2});
+    }
+  }
+  {
+    bool ready = false;
+    if (item.get_group().leader()) {
+      WaitClock clock{sx::clock<sx::clock_scope::sub_group>()};
+      uint32_t polls = 0;
+      while (true) {
+        if (int32_t(poll_uncached(proj_done) - epoch) >= 0) {
+          sycl::atomic_fence(
+              sycl::memory_order::acquire, sycl::memory_scope::device);
+          ready = true;
+          break;
+        }
+        if ((++polls & 255u) == 0 &&
+            (failed(p) ||
+             clock.expired(sx::clock<sx::clock_scope::sub_group>()))) {
+          record_failure(p, 0x170);
+          break;
+        }
+      }
+    }
+    item.barrier(sycl::access::fence_space::global_and_local);
+    if (!sycl::group_broadcast(item.get_group(), ready)) return false;
+  }
+  auto* iq = reinterpret_cast<Bf16*>(slm + M1IndexQueryOffset);
+  static_assert(Groups * (Subgroups - 1) * ScoreTileKeys >= IndexColumns);
+  const bool early_owner = owner >= 0;
+  if (early_owner && owner == gid && sub == Subgroups - 1) {
+    if (pre_key) {
+      const Bf16* current = w.projection[0] + MainQkv + IndexHeads * IndexDim;
+      const int lane = sg.get_local_linear_id();
+      float x[8];
+#pragma unroll
+      for (int k = 0; k < 8; ++k)
+        x[k] = float(Bf16(
+            (partial[k] + float(current[lane + k * Subgroup])) / Compress));
+      nr_apply(sg, x, pre, key_dst, p.epsilon);
+    }
+  }
+  if (early_owner)
+    owner = -1;  // key is written before the barrier below: score all tiles
+                 // normally
+  if (score) {
+    if (pre_iq) {
+      const Bf16* in = w.projection[0] + MainQkv + sub * IndexDim;
+      const int lane = sg.get_local_linear_id();
+      float x[8];
+#pragma unroll
+      for (int k = 0; k < 8; ++k)
+        x[k] = float(in[lane + k * Subgroup]);
+      nr_apply(sg, x, pre, iq + sub * IndexDim, p.epsilon);
+    }
+    item.barrier(sycl::access::fence_space::global_and_local);
+    if (gid == 0) w.index_query[0][lid] = iq[lid];
+  }
+  if (early_key) {
+    if (gid == 0 && sub == 0)
+      compress_key_m1(sg, reinterpret_cast<Bf16*>(slm + M1SelectionOffset), p);
+    if (!grid.sync()) return false;
+  }
+  int deferred = -1;
+  score_keys<false, true>(
+      item, p, owner >= 0 ? (tiles - 1) * ScoreTileKeys : -1, iq, lhist, gid);
+  if (owner >= 0 && sub * Groups + gid == tiles - 1) deferred = tiles - 1;
+  if (owner == gid) {
+    if (sub == Subgroups - 1)
+      compress_key_m1(sg, reinterpret_cast<Bf16*>(slm + M1SelectionOffset), p);
+    item.barrier(sycl::access::fence_space::global_and_local);
+    if (deferred >= 0)
+      score_tile_m1(sg, p, iq, keys, deferred * ScoreTileKeys, lhist);
+  } else if (write_key && !score && gid == 0 && sub == Subgroups - 1) {
+    compress_key_m1(sg, reinterpret_cast<Bf16*>(slm + M1SelectionOffset), p);
+  }
+  if (score) {
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int i = lid; i < 4096; i += Threads) {
+      const uint32_t c = lhist[i];
+      if (c) Arrival(ghist[i]).fetch_add(c);
+    }
+  }
+  if (!grid.sync()) return false;
+#ifdef Q4_SPEC_LONG_ON
+  if (q.long_scores) {
+    // Each I WG owns a slice; pass 0 = ghist; tagged per-WG rows instead of
+    // grid syncs.
+    const uint32_t tag = dist_tag;
+    if (!select_keys_distributed(
+            grid,
+            slm,
+            score_row<false>(p, 0),
+            visible<false>(q, 0),
+            ghist,
+            dist_scratch,
+            tag,
+            q.selection))
+      return false;
+    item.barrier(sycl::access::fence_space::global_and_local);
+    return true;
+  }
+#endif
+  auto* sel = reinterpret_cast<int32_t*>(slm + M1SelectionOffset);
+  select_keys_m1(item, slm, p, sel, ghist);
+  if (gid == 0)
+    for (int i = lid; i < SelectionWidth; i += Threads)
+      q.selection[i] = sel[i];
+  return true;
+}
+
+// Spec I role, after the selection: run the QSA prepare (q heads, kv row, raw
+// index key) once P's main projection is published. Norm weights, MRoPE values
+// and destinations are loaded while P is still streaming; after the wait only
+// the projection values are read.
+struct CoPrep {
+  NrPreT<HeadDim> pre{};
+  Bf16* dst = nullptr;
+  RopePosition pos{};
+  bool mine = false;
+};
+// Preloads for the I-side prepare; independent of P's output, so they can be
+// issued while I idles through hc0.
+inline CoPrep qsa_co_prepare_load(Item item, const Step& p, int gid) {
+  CoPrep c;
+  const auto sg = item.get_sub_group();
+  const int sub = sg.get_group_linear_id();
+  const auto q = p.qsa;
+  auto& w = *p.work;
+  const int task = gid;
+  c.mine = sub == 0 && task < Heads + 2 && q.logical[0] >= 0;
+  if (c.mine) {
+    c.pos = position(q, 0);
+    if (task < Heads) {
+      c.dst = w.query[0] + task * HeadDim;
+      nr_load(sg, p.weights.projection_norm[0], p.weights, c.pos, c.pre);
+    } else if (task == Heads) {
+      c.dst = slot_row(q.kv, q.kv_slots[0]);
+      nr_load(sg, p.weights.projection_norm[1], p.weights, c.pos, c.pre);
+    } else {
+      c.dst = slot_row(q.raw, q.raw_slots[0]);
+    }
+  }
+  return c;
+}
+
+inline bool qsa_co_prepare(
+    Item item,
+    const Step& p,
+    uint32_t epoch,
+    uint32_t* main_done,
+    int gid,
+    const CoPrep& c) {
+  const auto sg = item.get_sub_group();
+  const int lane = sg.get_local_linear_id();
+  const auto q = p.qsa;
+  auto& w = *p.work;
+  const int task = gid;
+  const bool mine = c.mine;
+  Bf16* dst = c.dst;
+  const RopePosition pos = c.pos;
+  const auto& pre = c.pre;
+  // Groups without a prepare task: pull K3's first weights into L2 across the
+  // boundary.
+  if (gid >= Heads + 2) {
+    const int worker =
+        (gid - (Heads + 2)) * Threads + int(item.get_local_linear_id());
+    const int workers = (Groups - Heads - 2) * Threads;
+    prefetch_l2(
+        p.weights.out.data,
+        size_t(Hidden) * p.weights.out.k_stride * 3 / 4,
+        worker,
+        workers);
+    return true;  // no prepare task: exit without waiting (no fence on the
+                  // prefetches)
+  }
+  bool ready = false;
+  if (item.get_group().leader()) {
+    WaitClock clock{sx::clock<sx::clock_scope::sub_group>()};
+    uint32_t polls = 0;
+    while (true) {
+      if (int32_t(poll_uncached(main_done) - epoch) >= 0) {
+        sycl::atomic_fence(
+            sycl::memory_order::acquire, sycl::memory_scope::device);
+        ready = true;
+        break;
+      }
+      if ((++polls & 255u) == 0 &&
+          (failed(p) ||
+           clock.expired(sx::clock<sx::clock_scope::sub_group>()))) {
+        record_failure(p, 0x171);
+        break;
+      }
+    }
+  }
+  item.barrier(sycl::access::fence_space::global_and_local);
+  if (!sycl::group_broadcast(item.get_group(), ready)) return false;
+  if (!mine || !dst) return true;
+  const Bf16* src = w.projection[0];
+  if (task <= Heads) {
+    const Bf16* in =
+        task < Heads ? src + 2 * task * HeadDim : src + 2 * Heads * HeadDim;
+    float x[HeadDim / Subgroup];
+#pragma unroll
+    for (int k = 0; k < HeadDim / Subgroup; ++k)
+      x[k] = float(in[lane + k * Subgroup]);
+    if (task == Heads)
+      for (int i = lane; i < HeadDim; i += Subgroup)
+        dst[HeadDim + i] = src[(2 * Heads + 1) * HeadDim + i];
+    nr_apply(sg, x, pre, dst, p.epsilon);
+  } else {
+    for (int i = lane; i < IndexDim; i += Subgroup)
+      dst[i] = src[MainQkv + IndexHeads * IndexDim + i];
+    if (q.raw_has_rope && lane == 0) {
+      auto* cached_pos = reinterpret_cast<int64_t*>(dst + IndexDim);
+      cached_pos[0] = pos.time;
+      cached_pos[1] = pos.height;
+      cached_pos[2] = pos.width;
+    }
+  }
+  return true;
+}
+
+// K3 head: sparse tiles from the global selection, merge, then the out preload.
+inline bool qsa_co_tiles(Grid& grid, float* slm, UInt8* out_prefix) {
+  const auto& p = grid.step;
+  const auto item = grid.item;
+  const int lid = item.get_local_linear_id();
+  auto* sel = reinterpret_cast<int32_t*>(slm + M1SelectionOffset);
+  for (int i = lid; i < SelectionWidth; i += Threads)
+    sel[i] = p.qsa.selection[i];
+  sparse_stage_wg_m1(
+      item, grid.extra, p);  // page table + Q -> SLM, same load round
+  item.barrier(sycl::access::fence_space::local_space);
+  const int count = sycl::clamp(sel[SelectionWidth - 1], 0, SelectionWidth - 1);
+  const auto sel_local = sycl::address_space_cast<
+      sycl::access::address_space::local_space,
+      sycl::access::decorated::no>(static_cast<const int32_t*>(sel));
+  sparse_tiles_wg_m1(item, slm, grid.extra, p, sel_local, count);
+  if (!grid.sync()) return false;
+  sparse_merge_wg_m1(item, slm, grid.extra, p, count);
+  return grid.sync([&] {
+    preload_dense_m1<Hidden, OutSplit>(item, p.weights.out, out_prefix);
+  });
 }
 
 template <bool SingleRow, bool LongContext = false>

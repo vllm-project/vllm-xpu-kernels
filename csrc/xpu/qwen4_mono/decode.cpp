@@ -1,4 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
+// TU 10 = the Spec kernel again, built for long-context rows (runtime
+// long_scores checks, long select). Kept in its own image so the short-context
+// Spec binary is unchanged.
+#if defined(Q4_TU) && Q4_TU == 10
+  #undef Q4_TU
+  #define Q4_TU 9
+  #define Q4_SPEC_LONG_ON
+  #define Spec SpecLong
+  #define launch_qsa_spec launch_qsa_spec_long
+#endif
 #include <algorithm>
 #include <type_traits>
 
@@ -684,21 +694,24 @@ combine_experts(const Workspace& w, const Bf16* slm, int row, int col) {
   return Bf16(float(Bf16(sum)) + float(Bf16(shared)));
 }
 
-template <bool QsaLayer, bool SingleRow>
+template <bool QsaLayer, bool SingleRow, int Part = 0>
 class Decode;
 
 template <bool SingleRow>
 class DecodeLongQsa;
 
-template <bool QsaLayer, bool SingleRow, bool LongContext = false>
+// Part 0 = whole layer; 4 = K3 of the M=1 QSA fast path (sparse tiles .. layer
+// end), launched after the Spec kernel on the same queue.
+template <bool QsaLayer, bool SingleRow, bool LongContext = false, int Part = 0>
 void submit(sycl::queue& queue, Step step) {
   using Kernel = std::conditional_t<
       LongContext,
       DecodeLongQsa<SingleRow>,
-      Decode<QsaLayer, SingleRow>>;
+      Decode<QsaLayer, SingleRow, Part>>;
   queue.submit([&](sycl::handler& h) {
     sycl::local_accessor<float> local(SlmFloats, h);
     sycl::local_accessor<uint32_t> mailbox_tags(Rows, h);
+    sycl::local_accessor<float> extra_slm(ExtraSlmFloats, h);
     h.parallel_for<Kernel>(
         sycl::nd_range<1>(Groups * Threads, Threads),
         sx::properties{ix::grf_size<256>},
@@ -714,6 +727,9 @@ void submit(sycl::queue& queue, Step step) {
           auto& w = *p.work;
           auto* tags =
               mailbox_tags.get_multi_ptr<sycl::access::decorated::no>().get();
+          grid.tags = tags;
+          grid.extra =
+              extra_slm.get_multi_ptr<sycl::access::decorated::no>().get();
           const int lid = item.get_local_linear_id();
           // Every group snapshots the current row tags before the first grid
           // hand-off. The final collective can then retire without a grid join.
@@ -728,30 +744,49 @@ void submit(sycl::queue& queue, Step step) {
           HcM1NormInputs local_hc;
           if constexpr (SingleRow) preload_hc_m1(item, p, local_hc);
           UInt8 front_prefix[OutPrefetch];
-          if (!hc<SingleRow>(
-                  grid,
-                  slm,
-                  0,
-                  p.input,
-                  p.previous,
-                  p.injection,
-                  p.injection_stride,
-                  &w.combined[0][0],
-                  [&] {
-                    if constexpr (SingleRow && !QsaLayer)
-                      preload_dense_m1<GdnProjection, 2>(
-                          item, p.weights.projection, front_prefix);
-                  },
-                  tags,
-                  &local_hc))
-            return;
           UInt8 out_prefix[OutPrefetch];
-          if constexpr (QsaLayer) {
-            if (!qsa<SingleRow, LongContext>(
-                    grid, slm, front_prefix, out_prefix))
-              return;
+          if constexpr (Part == 4) {
+            // Rebuild the values hc0 carries into hc1 in registers
+            // (bit-identical).
+            if constexpr (SingleRow) {
+              const int gid = item.get_group_linear_id();
+              if (gid < Branches) {
+#pragma unroll
+                for (int i = 0; i < Hidden / Threads; ++i)
+                  local_hc.combined[i] = preload_bf16(
+                      &w.combined[0][gid * Hidden + lid + i * Threads]);
+                local_hc.injection_factor[1] =
+                    2.f * sigmoid(
+                              float(preload_bf16(&w.lowrank[0][Rank + gid])) /
+                              Branches);
+              }
+            }
+            if (!qsa_co_tiles(grid, slm, out_prefix)) return;
           } else {
-            if (!gdn<SingleRow>(grid, slm, front_prefix, out_prefix)) return;
+            if (!hc<SingleRow>(
+                    grid,
+                    slm,
+                    0,
+                    p.input,
+                    p.previous,
+                    p.injection,
+                    p.injection_stride,
+                    &w.combined[0][0],
+                    [&] {
+                      if constexpr (SingleRow && !QsaLayer)
+                        preload_dense_m1<GdnProjection, 2>(
+                            item, p.weights.projection, front_prefix);
+                    },
+                    tags,
+                    &local_hc))
+              return;
+            if constexpr (QsaLayer) {
+              if (!qsa<SingleRow, LongContext>(
+                      grid, slm, front_prefix, out_prefix))
+                return;
+            } else {
+              if (!gdn<SingleRow>(grid, slm, front_prefix, out_prefix)) return;
+            }
           }
           if constexpr (SingleRow) {
             if constexpr (QsaLayer) {
@@ -809,10 +844,112 @@ void submit(sycl::queue& queue, Step step) {
               },
               p.output,
               1);
+          if constexpr (Part == 4) {
+            // K3 ends the fast-path call; Spec read co_launches before it ran
+            // (same queue).
+            if (item.get_group_linear_id() == 0 &&
+                item.get_local_linear_id() == 0) {
+              p.control->co_launches++;
+              // Same condition as select_keys_distributed taking the
+              // distributed branch.
+              if (p.qsa.long_scores &&
+                  visible<false>(p.qsa, 0) / Compress > BlocksSelected)
+                p.control->co_dist_launches++;
+            }
+          }
           grid.finish();
         });
   });
 }
+
+#if Q4_TU == 9
+class Spec;
+
+// WG-specialized front: groups 0..31 run P (hc0 + projection + prepare),
+// groups 32..63 run I (indexer + top-k). One launch, roles split at entry.
+inline void submit_spec(sycl::queue& queue, Step step) {
+  queue.submit([&](sycl::handler& h) {
+    sycl::local_accessor<float> local(SlmFloats, h);
+    sycl::local_accessor<uint32_t> mailbox_tags(Rows, h);
+    h.parallel_for<Spec>(
+        sycl::nd_range<1>(2 * Groups * Threads, Threads),
+        sx::properties{ix::grf_size<128>},
+        [=](Item item) [[sycl::reqd_sub_group_size(Subgroup)]] {
+          auto p = step;
+          p.rows = 1;
+          if (load_uncached(reinterpret_cast<uint32_t*>(p.health))) return;
+          auto* slm = local.get_multi_ptr<sycl::access::decorated::no>().get();
+          const int lid = item.get_local_linear_id();
+          if (item.get_group_linear_id() >= Groups) {
+            // ---- I role ----
+            const uint32_t epoch =
+                (load_uncached(&p.control->co_launches) + 1) * Groups;
+            uint32_t* proj_done = &p.control->co_proj_done;
+            uint32_t* main_done = &p.control->co_main_done;
+            uint32_t* hist_base = &p.control->score_hist[0][0];
+  #ifdef Q4_SPEC_LONG_ON
+            uint32_t* dist_scratch = &p.control->dist_scratch[0];
+  #else
+            uint32_t* dist_scratch = nullptr;
+  #endif
+            const uint32_t dist_tag =
+                (load_uncached(&p.control->co_dist_launches) & 0x7fffu) + 1u;
+            p.control = reinterpret_cast<Control*>(
+                reinterpret_cast<char*>(p.control) +
+                offsetof(Control, co_arrivals) - offsetof(Control, arrivals));
+            Grid grid{item, p};
+            const CoPrep prep = qsa_co_prepare_load(
+                item, p, int(item.get_group_linear_id()) - Groups);
+            if (!qsa_co_index(
+                    grid,
+                    slm,
+                    epoch,
+                    proj_done,
+                    int(item.get_group_linear_id()) - Groups,
+                    hist_base,
+                    dist_scratch,
+                    dist_tag))
+              return;
+            qsa_co_prepare(
+                item,
+                p,
+                epoch,
+                main_done,
+                int(item.get_group_linear_id()) - Groups,
+                prep);
+            return;
+          }
+          // ---- P role ----
+          Grid grid{item, p};
+          auto& w = *p.work;
+          auto* tags =
+              mailbox_tags.get_multi_ptr<sycl::access::decorated::no>().get();
+          grid.tags = tags;
+          if (lid < 1)
+            tags[0] = (load_uncached(p.control->launches) + 1) & 0xffffu;
+          if (lid == 0)
+            tags[1] = load_uncached(&p.control->moe_route_epoch) + 1;
+          HcM1NormInputs local_hc;
+          preload_hc_m1(item, p, local_hc);
+          UInt8 front_prefix[OutPrefetch];
+          if (!hc<true>(
+                  grid,
+                  slm,
+                  0,
+                  p.input,
+                  p.previous,
+                  p.injection,
+                  p.injection_stride,
+                  &w.combined[0][0],
+                  [] {},
+                  tags,
+                  &local_hc))
+            return;
+          qsa_co_front(grid, slm, front_prefix);
+        });
+  });
+}
+#endif
 
 template <typename Kernel>
 std::vector<int64_t> resources(sycl::queue& queue) {
@@ -852,6 +989,12 @@ std::vector<int64_t> res_long_mn(sycl::queue&);
 void launch_qsa_m1(sycl::queue& q, const Step& s) { submit<true, true>(q, s); }
 std::vector<int64_t> res_qsa_m1(sycl::queue& q) {
   return resources<Decode<true, true>>(q);
+}
+#elif Q4_TU == 9
+void launch_qsa_spec(sycl::queue& q, const Step& s) { submit_spec(q, s); }
+#elif Q4_TU == 6
+void launch_qsa_co_back(sycl::queue& q, const Step& s) {
+  submit<true, true, false, 4>(q, s);
 }
 #elif Q4_TU == 2
 void launch_gdn_m1(sycl::queue& q, const Step& s) { submit<false, true>(q, s); }

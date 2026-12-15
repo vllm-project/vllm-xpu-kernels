@@ -32,22 +32,33 @@ using Mailbox = sycl::atomic_ref<
 
 inline float sigmoid(float x) { return 1.f / (1.f + sycl::exp(-x)); }
 
+#ifdef __SYCL_DEVICE_ONLY__
+extern "C" SYCL_EXTERNAL uint32_t __builtin_IB_lsc_load_global_uint(
+    __attribute__((opencl_global)) const uint32_t*, int, int);
+#endif
+
+// L1-uncached load through the explicit LSC builtin (cache control 2). The
+// annotated_ptr read hint can be dropped once the pointer passes through the
+// generic address space in a large kernel (stale L1, stuck counter).
 inline uint32_t load_uncached(const uint32_t* ptr) {
-  sx::annotated_ptr<
-      const uint32_t,
-      decltype(sx::properties{ix::read_hint<
-          ix::cache_control<ix::cache_mode::uncached, sx::cache_level::L1>>})>
-      p(ptr);
-  return *p;
+#ifdef __SYCL_DEVICE_ONLY__
+  const auto g =
+      sx::static_address_cast<sycl::access::address_space::global_space>(ptr);
+  return __builtin_IB_lsc_load_global_uint(g.get_decorated(), 0, 2);
+#else
+  return *ptr;
+#endif
 }
 
 inline uint32_t poll_uncached(const uint32_t* ptr) {
-  sx::annotated_ptr<
-      const volatile uint32_t,
-      decltype(sx::properties{ix::read_hint<
-          ix::cache_control<ix::cache_mode::uncached, sx::cache_level::L1>>})>
-      p(ptr);
-  return *p;
+#ifdef __SYCL_DEVICE_ONLY__
+  const auto g =
+      sx::static_address_cast<sycl::access::address_space::global_space>(ptr);
+  asm volatile("" ::: "memory");
+  return __builtin_IB_lsc_load_global_uint(g.get_decorated(), 0, 2);
+#else
+  return *ptr;
+#endif
 }
 
 inline bool failed(const Step& step) {
@@ -67,6 +78,8 @@ struct Grid {
   Item item;
   const Step& step;
   int phase = 0;
+  const uint32_t* tags = nullptr;
+  float* extra = nullptr;  // QSA one-row scratch (ExtraSlmFloats)
 
   template <typename BeforeWait>
   bool sync(BeforeWait before_wait) {
@@ -154,6 +167,21 @@ inline bool await_hc_m1(
   }
   item.barrier(sycl::access::fence_space::global_and_local);
   return sycl::group_broadcast(group, ready);
+}
+
+// Fire-and-forget L2 prefetch of a contiguous byte range, spread over `workers`
+// work-items.
+inline void
+prefetch_l2(const void* base, size_t bytes, int worker, int workers) {
+  constexpr int Line = 64;
+  const auto* b = static_cast<const uint8_t*>(base);
+  for (size_t off = size_t(worker) * Line; off < bytes;
+       off += size_t(workers) * Line) {
+    const auto global = sycl::address_space_cast<
+        sycl::access::address_space::global_space,
+        sycl::access::decorated::yes>(b + off);
+    sx::prefetch(global, Line, sx::properties{sx::prefetch_hint_L2});
+  }
 }
 
 inline uint32_t pair(Bf16 lo, Bf16 hi) {
@@ -423,6 +451,7 @@ template <
     bool Fp8,
     bool Preloaded = false,
     bool HalfInput = false,
+    int PrefetchDepth = 4,
     typename Input,
     typename Output,
     typename PackInput = std::nullptr_t>
@@ -436,7 +465,8 @@ inline void project_rows(
     Input input,
     Output output,
     const UInt8* first_tiles = nullptr,
-    PackInput pack_input = nullptr) {
+    PackInput pack_input = nullptr,
+    const float* split_scale = nullptr) {
   if (col_count <= 0) return;
   static_assert(!HalfInput || (Fp8 && Repeat == 1 && K == Hidden));
   constexpr bool CacheInput = Fp8;
@@ -515,7 +545,8 @@ inline void project_rows(
       if (base + tile * Subgroup < col_count) {
         const int stop = (split + 1) * (K / Split);
         constexpr int Blocks = K / Split / Depth;
-        constexpr int Prefetch = Blocks < 4 ? Blocks : 4;
+        constexpr int Prefetch =
+            Blocks < PrefetchDepth ? Blocks : PrefetchDepth;
         static_assert(Blocks % Prefetch == 0);
         for (int first = split * (K / Split); first < stop;
              first += Prefetch * Depth) {
@@ -523,7 +554,9 @@ inline void project_rows(
 #pragma unroll
           for (int t = 0; t < Prefetch; ++t) {
             if constexpr (Preloaded) {
-              if (base == 0 && first == split * (K / Split)) {
+              // callers preload 4 tiles; deeper prefetch loads the rest
+              // normally
+              if (t < 4 && base == 0 && first == split * (K / Split)) {
                 tiles[t] = first_tiles[t];
                 continue;
               }
@@ -554,9 +587,10 @@ inline void project_rows(
           for (int j = 0; j < sycl::min(Repeat, rows - start); ++j)
             output(start + j, out, finish(acc[j]));
       } else {
+        const float sc = split_scale ? split_scale[split] : 1.f;
 #pragma unroll
         for (int j = 0; j < Repeat; ++j)
-          slm[(sub * Repeat + j) * Subgroup + lane] = acc[j];
+          slm[(sub * Repeat + j) * Subgroup + lane] = acc[j] * sc;
         item.barrier(sycl::access::fence_space::local_space);
         if (split == 0 && active) {
           for (int j = 0; j < sycl::min(Repeat, rows - start); ++j) {
@@ -701,7 +735,10 @@ inline void project_out_m1(
     const UInt8* prefix,
     PackInput pack_input = nullptr) {
   auto& w = *p.work;
-  project_rows<1, Hidden, OutSplit, true, true>(
+#ifndef Q4_OUT_DEPTH
+  #define Q4_OUT_DEPTH 4
+#endif
+  project_rows<1, Hidden, OutSplit, true, true, false, Q4_OUT_DEPTH>(
       item,
       slm,
       p.weights.out,
@@ -721,9 +758,14 @@ struct HcM1NormInputs {
 };
 
 inline Bf16 preload_bf16(const Bf16* value) {
+#ifdef Q4_PRELOAD_PLAIN  // plain loads: the volatile form serializes the round
+                         // trips
+  return *value;
+#else
   using Bits = uint16_t __attribute__((may_alias));
   const uint16_t bits = *reinterpret_cast<const volatile Bits*>(value);
   return sycl::bit_cast<Bf16>(bits);
+#endif
 }
 
 inline void preload_hc_m1(Item item, const Step& p, HcM1NormInputs& input) {
@@ -774,20 +816,29 @@ hc(Grid& grid,
             : 1.f;
     Bf16 x[Hidden / Threads];
     float squares = 0;
+    // All loads first: the combined[] stores may alias input/feedback
+    // (generic pointers), which otherwise pins each iteration's loads behind
+    // the previous store.
+    Bf16 src[Hidden / Threads], fb[Hidden / Threads];
 #pragma unroll
     for (int i = 0; i < Hidden / Threads; ++i) {
       const int j = lid + i * Threads;
       const int index = row * Streams + branch * Hidden + j;
-      const Bf16 source =
+      src[i] =
           SingleRow && stage == 1 ? local_inputs->combined[i] : input[index];
-      x[i] =
-          feedback
-              ? Bf16(float(source) + float(feedback[row * Hidden + j]) * factor)
-              : source;
+      fb[i] = feedback ? feedback[row * Hidden + j] : Bf16(0.f);
+    }
+#pragma unroll
+    for (int i = 0; i < Hidden / Threads; ++i) {
+      x[i] = feedback ? Bf16(float(src[i]) + float(fb[i]) * factor) : src[i];
+      squares += float(x[i]) * float(x[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < Hidden / Threads; ++i) {
+      const int index = row * Streams + branch * Hidden + lid + i * Threads;
       combined[index] = x[i];
       if constexpr (SingleRow)
         if (stage == 0) local_inputs->combined[i] = x[i];
-      squares += float(x[i]) * float(x[i]);
     }
     const float inv = sycl::rsqrt(
         sycl::reduce_over_group(

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "qsa_config.h"
+
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
@@ -28,6 +30,7 @@ constexpr int Subgroup = 16;
 constexpr int Subgroups = Threads / Subgroup;
 constexpr int SlmReductionFloats = Subgroups * Subgroup * 8;
 constexpr int SlmFloats = SlmReductionFloats + Hidden * 4;
+constexpr int ExtraSlmFloats = 4096;
 constexpr int HeadDim = 256;
 constexpr int Heads = 8;
 constexpr int IndexDim = 128;
@@ -158,6 +161,26 @@ struct Control {
   alignas(64) uint32_t arrivals;
   uint32_t moe_route_epoch;
   uint32_t hc_norm_arrived[2];
+  // one-row QSA: histogram of score bits [31:20], built by the Spec I score
+  // phase and read by its top-k. Double-buffered by call parity; each call
+  // clears the other buffer.
+  alignas(64) uint32_t score_hist[2][4096];
+  // Spec (P and I roles) -> K3: P publishes projection completion, I has its
+  // own grid counter
+  alignas(64) uint32_t co_proj_done;
+  alignas(64) uint32_t co_main_done;
+  alignas(64) uint32_t co_arrivals;
+  // Completed M=1 fast-path calls (Spec + K3). The fast-path counters above
+  // advance only in those calls, so their targets cannot use launches[0], which
+  // every row count advances.
+  alignas(64) uint32_t co_launches;
+  // Completed fast-path calls that ran the distributed long select. Its tags
+  // must change between consecutive calls that publish them, so they come from
+  // this count.
+  uint32_t co_dist_launches;
+  alignas(64) uint32_t
+      dist_scratch[145408];  // Spec-long distributed select (tagged rows; zero
+                             // once at allocation)
 };
 
 constexpr size_t MailboxBytes = 2 * Rows * (Hidden / 2) * sizeof(uint64_t);
@@ -179,6 +202,9 @@ struct Step {
 };
 
 void launch(sycl::queue& queue, const Step& step, bool qsa);
+void launch_qsa_co_back(sycl::queue&, const Step&);
+void launch_qsa_spec(sycl::queue&, const Step&);
+void launch_qsa_spec_long(sycl::queue&, const Step&);
 std::vector<int64_t>
 kernel_resources(sycl::queue& queue, bool qsa, bool long_context = false);
 
