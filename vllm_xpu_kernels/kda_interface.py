@@ -50,6 +50,8 @@ _FLOAT_DTYPES = frozenset((torch.float16, torch.bfloat16, torch.float32))
 _F32 = torch.float32
 _I32 = torch.int32
 _I64 = torch.int64
+_I32_MIN = -(2**31)
+_I32_MAX = 2**31 - 1
 
 # (name, type, written) of every argument of the schemas these wrappers call.
 _ACTIVATION_ARGS = (
@@ -255,7 +257,9 @@ def _int32(name: str, t: torch.Tensor) -> torch.Tensor:
     if dtype != _I32:
         if dtype != _I64:
             raise TypeError(f"{name} must be int32 or int64, got {dtype}")
-        t = t.to(_I32)
+        # Saturate on the device instead of wrapping, so an out-of-range
+        # index stays out of range and the ops treat it as padding.
+        t = t.clamp(_I32_MIN, _I32_MAX).to(_I32)
     return t if t.is_contiguous() else t.contiguous()
 
 

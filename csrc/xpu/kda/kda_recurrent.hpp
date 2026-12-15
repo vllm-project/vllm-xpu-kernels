@@ -168,7 +168,7 @@ struct recurrent_kda_kernel {
     if constexpr (Mode != state_mode_prefill) {
       int column = 0;
       if (Mode == state_mode_spec && args.num_accepted_tokens != nullptr) {
-        column = sycl::max(args.num_accepted_tokens[seq] - 1, 0);
+        column = sycl::max(args.num_accepted_tokens[seq], 1) - 1;
       }
       const int slot =
           column < args.state_indices_cols

@@ -581,3 +581,98 @@ def test_fused_recurrent_kda_packed_decode(ref, lower_bound, scale):
                       None)
     torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
     torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
+
+
+# int64 values that wrap to valid int32 slots, columns or bounds.
+WRAPS_TO_1 = 2**32 + 1
+WRAPS_TO_3 = -(2**32) + 3
+
+
+def _recurrent_inputs(ref, T, num_slots, seed=0):
+    H, D = 2, 64
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = ref._make(T,
+                                                         H,
+                                                         D,
+                                                         torch.bfloat16,
+                                                         seed=seed)
+    state = torch.randn(num_slots, H, D, D, device="xpu") * 0.1
+    out = torch.full((1, T, H, D), SENTINEL, dtype=torch.bfloat16,
+                     device="xpu")
+    return (q, k, v, raw_g, raw_beta, A_log, dt_bias), state, out
+
+
+@pytest.mark.parametrize("case", ["decode", "spec", "accepted", "cu_seqlens"])
+@torch.inference_mode()
+def test_int64_metadata_saturates(ref, case):
+    """int64 metadata past the int32 range is saturated, not wrapped: an
+    out-of-range slot stays padding (no other slot changes), an out-of-range
+    accepted count reads a missing column and an out-of-range bound clamps to
+    the activations."""
+    i64 = dict(dtype=torch.int64, device="xpu")
+    if case == "decode":
+        cu = torch.arange(4, **i64)
+        indices = torch.tensor([WRAPS_TO_1, WRAPS_TO_3, 5], **i64)
+        accepted = None
+        # What the ops see: the first two sequences are padding.
+        ref_args = (cu, torch.tensor([0, 0, 5], **i64), None)
+    elif case == "spec":
+        cu = torch.tensor([0, 2, 4], **i64)
+        indices = torch.tensor([[WRAPS_TO_1, 2**32 + 2], [3, 4]], **i64)
+        accepted = torch.ones(2, **i64)
+        ref_args = (cu, torch.tensor([[0, 0], [3, 4]], **i64), accepted)
+    elif case == "accepted":
+        cu = torch.tensor([0, 2, 4], **i64)
+        indices = torch.tensor([[1, 2], [3, 4]], **i64)
+        # Wraps to 2 (column 1); saturated it names a column past the row.
+        accepted = torch.tensor([2**32 + 2, 1], **i64)
+        ref_args = (cu, torch.tensor([[0, 0], [3, 4]], **i64),
+                    torch.tensor([1, 1], **i64))
+    else:
+        # Wraps to [0, 1, 3]; saturated the first sequence takes every token.
+        cu = torch.tensor([0, WRAPS_TO_1, 3], **i64)
+        indices = torch.tensor([2, 4], **i64)
+        accepted = None
+        ref_args = (torch.tensor([0, 3, 3], **i64), indices, None)
+    T = 4 if case in ("spec", "accepted") else 3
+    acts, state, out = _recurrent_inputs(ref, T, 8)
+    ref_state, ref_out = state.clone(), out.clone()
+    kda.fused_recurrent_kda(*acts, -5.0, state, cu, indices, accepted, out=out)
+    ref.ref_recurrent(ref_out, *acts[:7], 64**-0.5, -5.0, True, ref_state,
+                      *ref_args)
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
+
+
+@torch.inference_mode()
+def test_int64_packed_state_indices_saturate(ref):
+    H, D, B = 2, 64, 3
+    _, _, _, raw_g, raw_beta, A_log, dt_bias = ref._make(B, H, D,
+                                                         torch.bfloat16)
+    mixed_qkv = torch.randn(B, 3 * H * D, device="xpu").to(torch.bfloat16)
+    state = torch.randn(8, H, D, D, device="xpu") * 0.1
+    before = state.clone()
+    indices = torch.tensor([WRAPS_TO_1, WRAPS_TO_3, -(2**40)],
+                           dtype=torch.int64,
+                           device="xpu")
+    out, _ = kda.fused_recurrent_kda_packed_decode(mixed_qkv, raw_g, raw_beta,
+                                                   A_log, dt_bias, -5.0, state,
+                                                   indices)
+    assert torch.equal(state, before)
+    assert (out == 0).all()
+
+
+@pytest.mark.parametrize("offset", [2**32 + 64, -(2**32) + 64])
+@torch.inference_mode()
+def test_int64_checkpoint_offsets_saturate(ref, offset):
+    """An offset that would wrap onto a chunk boundary stores nothing."""
+    H, D, T = 2, 64, 128
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = ref._make(T, H, D,
+                                                         torch.bfloat16)
+    ckpt = torch.full((1, H, D, D), SENTINEL, device="xpu")
+    kda.chunk_kda_with_fused_gate(
+        q, k, v, raw_g, raw_beta, A_log, dt_bias,
+        cu_seqlens=torch.tensor([0, T], dtype=torch.int64, device="xpu"),
+        checkpoint_state=ckpt,
+        checkpoint_offsets=torch.tensor([offset], dtype=torch.int64,
+                                        device="xpu"))  # yapf: disable
+    assert (ckpt == SENTINEL).all()
