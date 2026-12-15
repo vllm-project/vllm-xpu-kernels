@@ -578,6 +578,11 @@ void fused_rms_norm_gated(
     TORCH_CHECK(
         weight->device() == input.device(),
         "fused_rms_norm_gated: weight must be on the same device as input");
+    // Every row reads the whole weight, so a weight sharing `out`'s storage
+    // could be overwritten by another row first; read it from a copy.
+    if (weight->numel() > 0 && weight->storage().is_alias_of(out.storage())) {
+      weight = weight->clone();
+    }
   }
 
   VLLM_DISPATCH_FLOATING_TYPES(

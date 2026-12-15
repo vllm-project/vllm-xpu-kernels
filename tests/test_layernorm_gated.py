@@ -290,3 +290,22 @@ def test_rms_norm_gated_overlapping_out_is_copied_first():
                                       "sigmoid")
     torch.ops._C.fused_rms_norm_gated(out, x, gate, None, 1e-5, "sigmoid")
     torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.parametrize("out_is", ["input", "separate"])
+@torch.inference_mode()
+def test_rms_norm_gated_weight_aliasing_out(out_is):
+    """A `weight` inside `out`'s storage is read from a copy, so rows that
+    write `out` first cannot change the weight other rows still read."""
+    torch.manual_seed(0)
+    # Enough rows that work-groups still start after row 0 is written.
+    rows, hidden = 1 << 16, 128
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="xpu")
+    gate = torch.randn_like(x)
+    out = x if out_is == "input" else torch.randn_like(x)
+    weight = out[0]
+    expected = torch.empty_like(x)
+    torch.ops._C.fused_rms_norm_gated(expected, x.clone(), gate,
+                                      weight.clone(), 1e-5, "sigmoid")
+    torch.ops._C.fused_rms_norm_gated(out, x, gate, weight, 1e-5, "sigmoid")
+    torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
