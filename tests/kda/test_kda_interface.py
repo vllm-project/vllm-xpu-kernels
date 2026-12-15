@@ -311,36 +311,17 @@ def test_unsupported_inputs(launches, case):
     assert not launches
 
 
+# Malformed arguments the cheap Python guards catch.
 INVALID = {
-    "k_shape": ("chunk_kda_with_fused_gate", ValueError,
-                lambda a: a.update(k=a["k"][:, :2])),
-    "beta_shape": ("fused_recurrent_kda", ValueError,
-                   lambda a: a.update(raw_beta=a["raw_beta"][..., :1])),
-    "A_log_size": ("chunk_kda_with_fused_gate", ValueError,
-                   lambda a: a.update(A_log=torch.zeros(H + 1))),
-    "out_shape": ("fused_recurrent_kda", ValueError,
-                  lambda a: a.update(out=a["out"][:, :1])),
-    "initial_rows":
-    ("chunk_kda_with_fused_gate", ValueError,
-     lambda a: a.update(initial_state=torch.zeros(2, H, D, D))),
+    "q_3d":
+    ("fused_recurrent_kda", ValueError, lambda a: a.update(q=a["q"][0])),
+    "out_3d": ("chunk_kda_with_fused_gate", ValueError,
+               lambda a: a.update(out=a["out"][0])),
+    "state_3d": ("fused_recurrent_kda", ValueError,
+                 lambda a: a.update(initial_state=a["initial_state"][0])),
     "state_shape": ("fused_recurrent_kda", ValueError,
                     lambda a: a.update(initial_state=torch.full(
                         (4, H, D, 16), SENTINEL))),
-    "checkpoint_unpaired":
-    ("chunk_kda_with_fused_gate", ValueError,
-     lambda a: a.update(checkpoint_state=torch.zeros(1, H, D, D))),
-    "cu_seqlens_2d": ("fused_recurrent_kda", ValueError,
-                      lambda a: a.update(cu_seqlens=a["cu_seqlens"][None])),
-    "cu_seqlens_float":
-    ("chunk_kda_with_fused_gate", TypeError,
-     lambda a: a.update(cu_seqlens=a["cu_seqlens"].float())),
-    "accepted_with_1d_indices":
-    ("fused_recurrent_kda", ValueError,
-     lambda a: a.update(num_accepted_tokens=torch.ones(3, dtype=torch.int32))),
-    "indices_3d": ("fused_recurrent_kda", ValueError, lambda a: a.update(
-        ssm_state_indices=a["ssm_state_indices"][:, None, None])),
-    "device": ("fused_recurrent_kda", ValueError,
-               lambda a: a.update(A_log=a["A_log"].to("meta"))),
     "not_a_tensor": ("chunk_kda_with_fused_gate", TypeError,
                      lambda a: a.update(raw_beta=[0.0])),
     "mixed_qkv_width": ("fused_recurrent_kda_packed_decode", ValueError,
@@ -360,6 +341,69 @@ def test_invalid_inputs(launches, case):
         getattr(kda, name)(**args)
     _assert_untouched(args)
     assert not launches
+
+
+def test_packed_cu_seqlens_cache(monkeypatch):
+    """The packed decode reuses one ``arange`` per size, but never keeps one
+    made while a graph is captured (it is only filled on replay)."""
+    monkeypatch.setattr(kda, "_ARANGES", {})
+    first = kda._arange_int32(5, torch.device("cpu"))
+    assert kda._arange_int32(5, torch.device("cpu")) is first
+    assert first.tolist() == list(range(5))
+    monkeypatch.setattr(kda, "_is_capturing", lambda: True)
+    assert kda._arange_int32(7, torch.device("cpu")) is not \
+        kda._arange_int32(7, torch.device("cpu"))
+    assert list(kda._ARANGES) == [(torch.device("cpu"), 5)]
+
+
+# Malformed arguments only the ops reject: they validate everything before
+# writing, so nothing changes.
+REJECTED_BY_OP = {
+    "k_shape":
+    ("chunk_kda_with_fused_gate", lambda a: a.update(k=a["k"][:, :2])),
+    "beta_shape": ("fused_recurrent_kda",
+                   lambda a: a.update(raw_beta=a["raw_beta"][..., :1])),
+    "A_log_size": ("chunk_kda_with_fused_gate",
+                   lambda a: a.update(A_log=a["A_log"].new_zeros(H + 1))),
+    "out_shape":
+    ("fused_recurrent_kda", lambda a: a.update(out=a["out"][:, :1])),
+    "initial_rows":
+    ("chunk_kda_with_fused_gate",
+     lambda a: a.update(initial_state=a["initial_state"].new_zeros(2, H, D, D))
+     ),
+    "checkpoint_unpaired": ("chunk_kda_with_fused_gate", lambda a: a.update(
+        checkpoint_state=a["initial_state"].new_zeros(1, H, D, D))),
+    "cu_seqlens_2d": ("fused_recurrent_kda",
+                      lambda a: a.update(cu_seqlens=a["cu_seqlens"][None])),
+    "accepted_with_1d_indices":
+    ("fused_recurrent_kda",
+     lambda a: a.update(num_accepted_tokens=a["cu_seqlens"].new_ones(3))),
+    "indices_3d": ("fused_recurrent_kda", lambda a: a.update(
+        ssm_state_indices=a["ssm_state_indices"][:, None, None])),
+    "A_log_device": ("fused_recurrent_kda",
+                     lambda a: a.update(A_log=a["A_log"].cpu())),
+    "packed_beta_shape": ("fused_recurrent_kda_packed_decode",
+                          lambda a: a.update(raw_beta=a["raw_beta"][..., :1])),
+}
+
+
+@pytest.mark.parametrize("case", list(REJECTED_BY_OP))
+def test_ops_reject_invalid_inputs(ref, case):
+    name, edit = REJECTED_BY_OP[case]
+    args = ENTRIES[name](device="xpu")
+    edit(args)
+    with pytest.raises(RuntimeError) as e:
+        getattr(kda, name)(**args)
+    assert not isinstance(e.value, KDAUnsupportedError)
+    _assert_untouched(args)
+
+
+def test_index_dtype_is_checked(ref):
+    args = _prefill_args(device="xpu")
+    args["cu_seqlens"] = args["cu_seqlens"].float()
+    with pytest.raises(TypeError, match="cu_seqlens"):
+        kda.chunk_kda_with_fused_gate(**args)
+    _assert_untouched(args)
 
 
 # ---------------------------------------------------------------------------
