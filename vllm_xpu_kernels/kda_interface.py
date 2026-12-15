@@ -8,10 +8,13 @@ and ``kda_recurrent``.
 
 Inputs those functions accept but the SYCL ops do not cover raise
 ``KDAUnsupportedError`` before anything is allocated, written or launched, so a
-caller can hand the unchanged arguments to another implementation. Malformed
-arguments raise ``ValueError`` or ``TypeError``. These checks are a capability
-filter only: the ops themselves validate shapes, devices, strides and aliasing
-before writing. Nothing here synchronizes with the host.
+caller can hand the unchanged arguments to another implementation. These
+checks only classify inputs, plus a few cheap guards that raise ``ValueError``
+or ``TypeError``; the ops validate shapes, devices, strides and aliasing
+themselves before writing anything and raise ``RuntimeError`` otherwise.
+Everything here runs per call on the host, so it only reads tensor metadata
+and skips conversions that would be no-ops. Nothing synchronizes with the
+host.
 """
 
 import functools
@@ -42,8 +45,11 @@ __all__ = [
 ]
 
 HEAD_DIMS = (32, 64, 128, 256)
-_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_INDEX_DTYPES = (torch.int32, torch.int64)
+_HEAD_DIM_SET = frozenset(HEAD_DIMS)
+_FLOAT_DTYPES = frozenset((torch.float16, torch.bfloat16, torch.float32))
+_F32 = torch.float32
+_I32 = torch.int32
+_I64 = torch.int64
 
 # (name, type, written) of every argument of the schemas these wrappers call.
 _ACTIVATION_ARGS = (
@@ -130,172 +136,150 @@ def is_recurrent_available() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Capability checks. They only read metadata and raise before any work.
+# Capability checks: metadata reads only, raising before any work.
 # ---------------------------------------------------------------------------
 
 
-def _require_available(op: str, reason: Optional[str]) -> None:
-    if reason is not None:
-        raise KDAUnsupportedError(op, reason)
-
-
-def _check_tensor(name: str, t, device: torch.device) -> None:
-    if not isinstance(t, torch.Tensor):
-        raise TypeError(f"{name} must be a tensor, got {type(t).__name__}")
-    if t.device != device:
-        raise ValueError(f"{name} is on {t.device}, expected {device}")
-
-
-def _check_index(name: str, t, device: torch.device) -> None:
-    _check_tensor(name, t, device)
-    if t.dtype not in _INDEX_DTYPES:
-        raise TypeError(f"{name} must be int32 or int64, got {t.dtype}")
-
-
-def _check_cu_seqlens(op: str, cu_seqlens, device: torch.device) -> int:
-    if cu_seqlens is None:
-        raise KDAUnsupportedError(op, "needs varlen cu_seqlens")
-    _check_index("cu_seqlens", cu_seqlens, device)
-    if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 1:
-        raise ValueError("cu_seqlens must be a [num_seqs + 1] tensor, got "
-                         f"shape {tuple(cu_seqlens.shape)}")
-    return cu_seqlens.shape[0] - 1
-
-
-def _has_dense_heads(x: torch.Tensor) -> bool:
-    return x.stride(-1) == 1 and x.stride(-2) == x.shape[-1]
-
-
-def _check_activations(
-    op: str,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    raw_g: torch.Tensor,
-    raw_beta: torch.Tensor,
-    A_log: torch.Tensor,
-    dt_bias: Optional[torch.Tensor],
-    lower_bound: Optional[float],
-    out: Optional[torch.Tensor],
-) -> None:
-    """``[1, T, H, D]`` square heads, one activation dtype and a softplus or
-    negative-bounded gate."""
-    if not isinstance(q, torch.Tensor):
-        raise TypeError(f"q must be a tensor, got {type(q).__name__}")
-    device = q.device
-    tensors = {"k": k, "v": v, "raw_g": raw_g, "raw_beta": raw_beta}
-    tensors.update(A_log=A_log, dt_bias=dt_bias, out=out)
-    for name, t in tensors.items():
-        if t is not None or name not in ("dt_bias", "out"):
-            _check_tensor(name, t, device)
-    if q.ndim != 4:
-        raise ValueError(f"q must be [B, T, H, K], got {tuple(q.shape)}")
-    B, T, H, K = q.shape
-    if k.shape != q.shape or raw_g.shape != q.shape:
-        raise ValueError(
-            f"k {tuple(k.shape)} and raw_g {tuple(raw_g.shape)} must match "
-            f"q {tuple(q.shape)}")
-    if v.ndim != 4 or v.shape[:3] != q.shape[:3]:
-        raise ValueError(f"v must be [B, T, H, V], got {tuple(v.shape)}")
-    if raw_beta.shape != (B, T, H):
-        raise ValueError(f"raw_beta must be {(B, T, H)}, got "
-                         f"{tuple(raw_beta.shape)}")
-    if A_log.numel() != H:
-        raise ValueError(f"A_log needs {H} values, got {A_log.numel()}")
-    if dt_bias is not None and dt_bias.numel() != H * K:
-        raise ValueError(f"dt_bias needs {H * K} values, got "
-                         f"{dt_bias.numel()}")
-    if out is not None and out.shape != v.shape:
-        raise ValueError(f"out must be {tuple(v.shape)}, got "
-                         f"{tuple(out.shape)}")
-
+def _check_qkv(op: str, q: torch.Tensor, k: torch.Tensor,
+               v: torch.Tensor) -> tuple[int, int, int]:
+    """``[1, T, H, D]`` square heads of one dtype; returns ``(T, H, D)``."""
+    shape = q.shape
+    if len(shape) != 4:
+        raise ValueError(f"q must be [B, T, H, K], got {tuple(shape)}")
+    B, T, H, K = shape
     V = v.shape[-1]
     if B != 1:
         raise KDAUnsupportedError(op, f"batch {B} != 1 (use cu_seqlens)")
     if K != V:
         raise KDAUnsupportedError(op, f"non-square heads K={K}, V={V}")
-    if K not in HEAD_DIMS:
-        raise KDAUnsupportedError(op, f"head dim {K} not in {HEAD_DIMS}")
-    if q.dtype not in _FLOAT_DTYPES:
-        raise KDAUnsupportedError(op, f"activation dtype {q.dtype}")
-    if not k.dtype == v.dtype == raw_g.dtype == q.dtype:
+    dtype = q.dtype
+    if k.dtype != dtype or v.dtype != dtype:
         raise KDAUnsupportedError(
-            op, f"mixed activation dtypes q={q.dtype}, k={k.dtype}, "
-            f"v={v.dtype}, raw_g={raw_g.dtype}")
+            op, f"mixed activation dtypes q={dtype}, k={k.dtype}, "
+            f"v={v.dtype}")
+    return T, H, K
+
+
+def _check_gate_and_out(op: str, T: int, H: int, K: int, dtype: torch.dtype,
+                        raw_g: torch.Tensor, raw_beta: torch.Tensor,
+                        lower_bound: Optional[float],
+                        out: Optional[torch.Tensor]) -> None:
+    """Head size, dtypes, a softplus or negative-bounded gate and an ``out``
+    the kernels can write directly."""
+    if K not in _HEAD_DIM_SET:
+        raise KDAUnsupportedError(op, f"head dim {K} not in {HEAD_DIMS}")
+    if dtype not in _FLOAT_DTYPES:
+        raise KDAUnsupportedError(op, f"activation dtype {dtype}")
+    if raw_g.dtype != dtype:
+        raise KDAUnsupportedError(
+            op, f"mixed activation dtypes q={dtype}, raw_g={raw_g.dtype}")
     if raw_beta.dtype not in _FLOAT_DTYPES:
         raise KDAUnsupportedError(op, f"raw_beta dtype {raw_beta.dtype}")
     if lower_bound is not None and not lower_bound < 0:
         raise KDAUnsupportedError(
             op, f"lower_bound={lower_bound} (must be negative or None)")
-    if out is not None and not (out.dtype == q.dtype and _has_dense_heads(out)
-                                and (T <= 1 or out.stride(1) >= H * K)):
+    if out is not None:
+        s = out.stride()
+        if len(s) != 4:
+            raise ValueError(f"out must be [1, T, H, V], got "
+                             f"{tuple(out.shape)}")
+        if (out.dtype != dtype or s[3] != 1 or s[2] != K
+                or (T > 1 and s[1] < H * K)):
+            raise KDAUnsupportedError(
+                op, f"out must have dtype {dtype}, dense heads and "
+                f"non-overlapping tokens; got {out.dtype} strides {s}")
+
+
+def _check_state(op: str, name: str, t: torch.Tensor, H: int, K: int,
+                 writable: bool) -> bool:
+    """Classifies a ``[rows, H, V, K]`` state by layout; returns whether its
+    rows are dense. Only read-only states may be densified. The caller
+    checks the dtype."""
+    s = t.stride()
+    if len(s) != 4:
+        raise ValueError(f"{name} must be [rows, H, V, K], got "
+                         f"{tuple(t.shape)}")
+    dense = s[3] == 1 and s[2] == K and s[1] == K * K
+    if writable and not (dense and (s[0] >= H * K * K or t.shape[0] <= 1)):
+        if t.shape[1:] != (H, K, K):
+            raise ValueError(f"{name} must be [rows, {H}, {K}, {K}], got "
+                             f"{tuple(t.shape)}")
         raise KDAUnsupportedError(
-            op, f"out must have dtype {q.dtype}, dense heads and "
-            f"non-overlapping tokens; got {out.dtype} strides {out.stride()}")
+            op, f"{name} strides {s} are not dense, non-overlapping rows")
+    return dense
+
+
+def _check_recurrent_state(op: str, state: torch.Tensor, H: int, K: int,
+                           dtype: torch.dtype) -> None:
+    if state.dtype != _F32 and state.dtype != dtype:
+        raise KDAUnsupportedError(
+            op, f"initial_state dtype {state.dtype} (supported: float32 or "
+            f"the activation dtype {dtype})")
+    _check_state(op, "initial_state", state, H, K, writable=True)
 
 
 def _check_xpu(op: str, q: torch.Tensor) -> None:
     # Last check, so the others report their reason on any device.
-    if q.device.type != "xpu":
+    if not q.is_xpu:
         raise KDAUnsupportedError(op, f"tensors are on {q.device}, not XPU")
 
 
-def _check_state(op: str, name: str, t, q: torch.Tensor, *,
-                 dtypes: tuple[torch.dtype, ...], writable: bool) -> bool:
-    """Validates a ``[rows, H, V, K]`` state; returns whether its rows are
-    dense. Only read-only states may be densified."""
-    _check_tensor(name, t, q.device)
-    _, _, H, K = q.shape
-    if t.ndim != 4 or t.shape[1:] != (H, K, K):
-        raise ValueError(f"{name} must be [rows, {H}, {K}, {K}], got "
-                         f"{tuple(t.shape)}")
-    if t.dtype not in dtypes:
-        raise KDAUnsupportedError(
-            op, f"{name} dtype {t.dtype} (supported: {dtypes})")
-    dense = t.stride()[1:] == (K * K, K, 1)
-    if writable and not (dense and
-                         (t.shape[0] <= 1 or t.stride(0) >= H * K * K)):
-        raise KDAUnsupportedError(
-            op, f"{name} strides {t.stride()} are not dense, non-overlapping "
-            "rows")
-    return dense
+def _not_a_tensor(op: str, e: AttributeError) -> TypeError:
+    return TypeError(f"{op} expects tensor arguments: {e}")
 
 
 # ---------------------------------------------------------------------------
-# Argument normalization, only after every check has passed.
+# Argument normalization, only after every check has passed. Each helper
+# returns its input when it already has the layout and dtype the ops need.
 # ---------------------------------------------------------------------------
 
 
-def _dense_heads(x: torch.Tensor) -> torch.Tensor:
+def _dense_heads(x: torch.Tensor, D: int) -> torch.Tensor:
     """Keep token-strided views; densify anything else."""
-    return x if _has_dense_heads(x) else x.contiguous()
+    s = x.stride()
+    return x if s[-1] == 1 and s[-2] == D else x.contiguous()
 
 
-def _gate_args(
-    raw_g: torch.Tensor,
-    raw_beta: torch.Tensor,
-    A_log: torch.Tensor,
-    dt_bias: Optional[torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    return (
-        _dense_heads(raw_g),
-        raw_beta if raw_beta.stride(-1) == 1 else raw_beta.contiguous(),
-        A_log.to(torch.float32).contiguous(),
-        None if dt_bias is None else dt_bias.to(torch.float32).contiguous(),
-    )
+def _dense_beta(raw_beta: torch.Tensor) -> torch.Tensor:
+    return raw_beta if raw_beta.stride(-1) == 1 else raw_beta.contiguous()
 
 
-def _int32(t: torch.Tensor) -> torch.Tensor:
-    return t.to(torch.int32).contiguous()
+def _f32(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype != _F32:
+        t = t.to(_F32)
+    return t if t.is_contiguous() else t.contiguous()
 
 
-def _packed_qkv_views(
-        mixed_qkv: torch.Tensor, H: int, K: int,
-        V: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Row-strided ``[1, B, H, D]`` Q/K/V views into packed post-conv QKV."""
-    q, k, v = (x.unflatten(-1, (H, -1)).unsqueeze(0)
-               for x in mixed_qkv.split([H * K, H * K, H * V], dim=-1))
-    return q, k, v
+def _int32(name: str, t: torch.Tensor) -> torch.Tensor:
+    dtype = t.dtype
+    if dtype != _I32:
+        if dtype != _I64:
+            raise TypeError(f"{name} must be int32 or int64, got {dtype}")
+        t = t.to(_I32)
+    return t if t.is_contiguous() else t.contiguous()
+
+
+def _empty_out(v: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(v, memory_format=torch.contiguous_format)
+
+
+# `torch.arange(n)` per device for the packed decode's `cu_seqlens`. Entries
+# are only read by the ops and live as long as the process, so a graph that
+# captured one never sees it freed; none is created while a graph is being
+# captured, since its contents would only exist once the graph replays.
+_ARANGES: dict[tuple[torch.device, int], torch.Tensor] = {}
+_is_capturing = getattr(torch.xpu, "is_current_stream_capturing",
+                        lambda: False)
+
+
+def _arange_int32(n: int, device: torch.device) -> torch.Tensor:
+    key = (device, n)
+    t = _ARANGES.get(key)
+    if t is None:
+        t = torch.arange(n, dtype=_I32, device=device)
+        if not _is_capturing():
+            _ARANGES[key] = t
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -332,79 +316,70 @@ def chunk_kda_with_fused_gate(
     if kwargs:
         raise KDAUnsupportedError(op,
                                   f"unsupported arguments {sorted(kwargs)}")
-    _require_available(op, prefill_unavailable_reason())
-    _check_activations(op, q, k, v, raw_g, raw_beta, A_log, g_bias,
-                       lower_bound, out)
-    num_seqs = _check_cu_seqlens(op, cu_seqlens, q.device)
-    initial_dense = True
-    if initial_state is not None:
-        initial_dense = _check_state(op,
-                                     "initial_state",
-                                     initial_state,
-                                     q,
-                                     dtypes=_FLOAT_DTYPES,
-                                     writable=False)
-        if initial_state.shape[0] != num_seqs:
-            raise ValueError(f"initial_state needs {num_seqs} rows, got "
-                             f"{initial_state.shape[0]}")
-    if (checkpoint_state is None) != (checkpoint_offsets is None):
-        raise ValueError(
-            "checkpoint_state and checkpoint_offsets must be given together")
-    if checkpoint_state is not None:
-        _check_state(op,
-                     "checkpoint_state",
-                     checkpoint_state,
-                     q,
-                     dtypes=_FLOAT_DTYPES,
-                     writable=True)
-        _check_index("checkpoint_offsets", checkpoint_offsets, q.device)
-        if (checkpoint_state.shape[0] < num_seqs
-                or checkpoint_offsets.ndim != 1
-                or checkpoint_offsets.numel() < num_seqs):
-            raise ValueError(
-                f"checkpoint_state and checkpoint_offsets need {num_seqs} "
-                f"rows, got {tuple(checkpoint_state.shape)} and "
-                f"{tuple(checkpoint_offsets.shape)}")
-    _check_xpu(op, q)
+    reason = _op_unavailable_reason("kda_prefill")
+    if reason is not None:
+        raise KDAUnsupportedError(op, reason)
+    try:
+        T, H, K = _check_qkv(op, q, k, v)
+        dtype = q.dtype
+        _check_gate_and_out(op, T, H, K, dtype, raw_g, raw_beta, lower_bound,
+                            out)
+        if cu_seqlens is None:
+            raise KDAUnsupportedError(op, "needs varlen cu_seqlens")
+        initial_dense = True
+        if initial_state is not None:
+            if initial_state.dtype not in _FLOAT_DTYPES:
+                raise KDAUnsupportedError(
+                    op, f"initial_state dtype {initial_state.dtype}")
+            initial_dense = _check_state(op,
+                                         "initial_state",
+                                         initial_state,
+                                         H,
+                                         K,
+                                         writable=False)
+        if checkpoint_state is not None:
+            if checkpoint_state.dtype not in _FLOAT_DTYPES:
+                raise KDAUnsupportedError(
+                    op, f"checkpoint_state dtype {checkpoint_state.dtype}")
+            _check_state(op,
+                         "checkpoint_state",
+                         checkpoint_state,
+                         H,
+                         K,
+                         writable=True)
+        _check_xpu(op, q)
+    except AttributeError as e:
+        raise _not_a_tensor(op, e) from e
 
-    _, _, H, K = q.shape
-    if scale is None:
-        scale = K**-0.5
+    cu_seqlens = _int32("cu_seqlens", cu_seqlens)
+    if checkpoint_offsets is not None:
+        checkpoint_offsets = _int32("checkpoint_offsets", checkpoint_offsets)
     if out is None:
-        out = torch.empty(v.shape, dtype=v.dtype, device=v.device)
+        out = _empty_out(v)
     if not initial_dense:
         initial_state = initial_state.contiguous()
-    final_state = (q.new_empty(num_seqs, H, K, K, dtype=torch.float32)
-                   if output_final_state else None)
-    raw_g, raw_beta, A_log, g_bias = _gate_args(raw_g, raw_beta, A_log, g_bias)
+    final_state = (q.new_empty(
+        (cu_seqlens.shape[0] - 1, H, K,
+         K), dtype=_F32) if output_final_state else None)
     torch.ops._xpu_C.kda_prefill(
         out,
-        _dense_heads(q),
-        _dense_heads(k),
-        _dense_heads(v),
-        raw_g,
-        raw_beta,
-        A_log,
-        g_bias,
-        scale,
+        _dense_heads(q, K),
+        _dense_heads(k, K),
+        _dense_heads(v, K),
+        _dense_heads(raw_g, K),
+        _dense_beta(raw_beta),
+        _f32(A_log),
+        None if g_bias is None else _f32(g_bias),
+        K**-0.5 if scale is None else scale,
         lower_bound,
         use_qk_l2norm_in_kernel,
-        _int32(cu_seqlens),
+        cu_seqlens,
         initial_state,
         final_state,
         checkpoint_state,
-        None if checkpoint_offsets is None else _int32(checkpoint_offsets),
+        checkpoint_offsets,
     )
     return out, final_state
-
-
-def _check_recurrent_state(op: str, state, q: torch.Tensor) -> None:
-    _check_state(op,
-                 "initial_state",
-                 state,
-                 q,
-                 dtypes=(torch.float32, q.dtype),
-                 writable=True)
 
 
 def _launch_recurrent(
@@ -422,25 +397,24 @@ def _launch_recurrent(
     cu_seqlens: torch.Tensor,
     state_indices: torch.Tensor,
     num_accepted_tokens: Optional[torch.Tensor],
+    K: int,
 ) -> None:
-    raw_g, raw_beta, A_log, dt_bias = _gate_args(raw_g, raw_beta, A_log,
-                                                 dt_bias)
     torch.ops._xpu_C.kda_recurrent(
         out,
-        _dense_heads(q),
-        _dense_heads(k),
-        _dense_heads(v),
-        raw_g,
-        raw_beta,
-        A_log,
-        dt_bias,
+        _dense_heads(q, K),
+        _dense_heads(k, K),
+        _dense_heads(v, K),
+        _dense_heads(raw_g, K),
+        _dense_beta(raw_beta),
+        _f32(A_log),
+        None if dt_bias is None else _f32(dt_bias),
         scale,
         lower_bound,
         True,
         state,
-        _int32(cu_seqlens),
-        _int32(state_indices),
-        None if num_accepted_tokens is None else _int32(num_accepted_tokens),
+        cu_seqlens,
+        state_indices,
+        num_accepted_tokens,
     )
 
 
@@ -471,34 +445,31 @@ def fused_recurrent_kda(
         raise KDAUnsupportedError(
             op, "fuse_gate=False (the op always fuses "
             "the gate)")
-    _require_available(op, recurrent_unavailable_reason())
-    _check_activations(op, q, k, v, raw_g, raw_beta, A_log, dt_bias,
-                       lower_bound, out)
-    num_seqs = _check_cu_seqlens(op, cu_seqlens, q.device)
-    _check_recurrent_state(op, initial_state, q)
-    _check_index("ssm_state_indices", ssm_state_indices, q.device)
-    if (ssm_state_indices.ndim not in (1, 2)
-            or ssm_state_indices.shape[0] < num_seqs):
-        raise ValueError(
-            f"ssm_state_indices must be [>= {num_seqs}] or "
-            f"[>= {num_seqs}, spec], got {tuple(ssm_state_indices.shape)}")
-    if num_accepted_tokens is not None:
-        _check_index("num_accepted_tokens", num_accepted_tokens, q.device)
-        if ssm_state_indices.ndim != 2:
-            raise ValueError(
-                "num_accepted_tokens requires 2D ssm_state_indices")
-        if (num_accepted_tokens.ndim != 1
-                or num_accepted_tokens.numel() < num_seqs):
-            raise ValueError(
-                f"num_accepted_tokens needs {num_seqs} values, got "
-                f"{tuple(num_accepted_tokens.shape)}")
-    _check_xpu(op, q)
+    reason = _op_unavailable_reason("kda_recurrent")
+    if reason is not None:
+        raise KDAUnsupportedError(op, reason)
+    try:
+        T, H, K = _check_qkv(op, q, k, v)
+        dtype = q.dtype
+        _check_gate_and_out(op, T, H, K, dtype, raw_g, raw_beta, lower_bound,
+                            out)
+        if cu_seqlens is None:
+            raise KDAUnsupportedError(op, "needs varlen cu_seqlens")
+        _check_recurrent_state(op, initial_state, H, K, dtype)
+        _check_xpu(op, q)
+    except AttributeError as e:
+        raise _not_a_tensor(op, e) from e
 
+    cu_seqlens = _int32("cu_seqlens", cu_seqlens)
+    ssm_state_indices = _int32("ssm_state_indices", ssm_state_indices)
+    if num_accepted_tokens is not None:
+        num_accepted_tokens = _int32("num_accepted_tokens",
+                                     num_accepted_tokens)
     if out is None:
-        out = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-    _launch_recurrent(out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
-                      q.shape[-1]**-0.5, lower_bound, initial_state,
-                      cu_seqlens, ssm_state_indices, num_accepted_tokens)
+        out = _empty_out(v)
+    _launch_recurrent(out, q, k, v, raw_g, raw_beta, A_log, dt_bias, K**-0.5,
+                      lower_bound, initial_state, cu_seqlens,
+                      ssm_state_indices, num_accepted_tokens, K)
     return out, initial_state
 
 
@@ -520,38 +491,44 @@ def fused_recurrent_kda_packed_decode(
     Returns ``(out [1, B, H, V], initial_state)``.
     """
     op = "fused_recurrent_kda_packed_decode"
-    _require_available(op, recurrent_unavailable_reason())
-    for name, t in (("mixed_qkv", mixed_qkv), ("initial_state",
-                                               initial_state)):
-        if not isinstance(t, torch.Tensor):
-            raise TypeError(f"{name} must be a tensor, got {type(t).__name__}")
-    if initial_state.ndim != 4:
-        raise ValueError("initial_state must be [slots, H, V, K], got "
-                         f"{tuple(initial_state.shape)}")
-    _, H, V, K = initial_state.shape
-    if (mixed_qkv.ndim != 2 or mixed_qkv.stride(-1) != 1
-            or mixed_qkv.shape[1] != 2 * H * K + H * V):
-        raise ValueError(
-            f"mixed_qkv must be [B, {2 * H * K + H * V}] and dense in its "
-            f"last dim, got shape {tuple(mixed_qkv.shape)} strides "
-            f"{mixed_qkv.stride()}")
-    num_tokens = mixed_qkv.shape[0]
-    q, k, v = _packed_qkv_views(mixed_qkv, H, K, V)
-    _check_activations(op, q, k, v, raw_g, raw_beta, A_log, dt_bias,
-                       lower_bound, out)
-    _check_recurrent_state(op, initial_state, q)
-    _check_index("state_indices", state_indices, q.device)
-    if state_indices.ndim != 1 or state_indices.shape[0] != num_tokens:
-        raise ValueError(f"state_indices must be [{num_tokens}], got "
-                         f"{tuple(state_indices.shape)}")
-    _check_xpu(op, q)
+    reason = _op_unavailable_reason("kda_recurrent")
+    if reason is not None:
+        raise KDAUnsupportedError(op, reason)
+    try:
+        state_shape = initial_state.shape
+        if len(state_shape) != 4:
+            raise ValueError("initial_state must be [slots, H, V, K], got "
+                             f"{tuple(state_shape)}")
+        _, H, V, K = state_shape
+        shape = mixed_qkv.shape
+        if (len(shape) != 2 or shape[1] != 2 * H * K + H * V
+                or mixed_qkv.stride(-1) != 1):
+            raise ValueError(
+                f"mixed_qkv must be [B, {2 * H * K + H * V}] and dense in "
+                f"its last dim, got shape {tuple(shape)} strides "
+                f"{mixed_qkv.stride()}")
+        B = shape[0]
+        if state_indices.ndim != 1 or state_indices.shape[0] != B:
+            raise ValueError(f"state_indices must be [{B}], got "
+                             f"{tuple(state_indices.shape)}")
+        if K != V:
+            raise KDAUnsupportedError(op, f"non-square heads K={K}, V={V}")
+        dtype = mixed_qkv.dtype
+        _check_gate_and_out(op, B, H, K, dtype, raw_g, raw_beta, lower_bound,
+                            out)
+        _check_recurrent_state(op, initial_state, H, K, dtype)
+        _check_xpu(op, mixed_qkv)
+    except AttributeError as e:
+        raise _not_a_tensor(op, e) from e
 
+    state_indices = _int32("state_indices", state_indices)
+    # Token-strided views of the packed rows.
+    q, k, v = mixed_qkv.view(1, B, 3, H, K).unbind(2)
     if out is None:
-        out = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-    cu_seqlens = torch.arange(num_tokens + 1,
-                              dtype=torch.int32,
-                              device=mixed_qkv.device)
+        out = _empty_out(v)
     _launch_recurrent(out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
-                      K**-0.5 if scale is None else scale, lower_bound,
-                      initial_state, cu_seqlens, state_indices, None)
+                      K**-0.5 if scale is None else scale,
+                      lower_bound, initial_state,
+                      _arange_int32(B + 1,
+                                    mixed_qkv.device), state_indices, None, K)
     return out, initial_state
