@@ -33,7 +33,8 @@ namespace kda {
 // Triton `fused_recurrent_kda`.
 //
 // Metadata is validated on the device rather than trusted: sequence bounds are
-// clamped to `[0, num_tokens]`, and a slot past the pool or a spec column past
+// clamped to `[0, num_tokens]` and made non-decreasing (so sequences never
+// share tokens), and a slot past the pool or a spec column past
 // `state_indices_cols` is treated like a padding slot (reads) or skipped
 // (writes), so malformed metadata cannot touch memory outside the tensors.
 static constexpr int state_mode_pool = 0;
@@ -150,7 +151,23 @@ struct recurrent_kda_kernel {
     if (args.fallback_flags != nullptr && args.fallback_flags[seq] == 0) {
       return;
     }
-    const int seq_start = sycl::clamp(args.cu_seqlens[seq], 0, args.num_tokens);
+    int seq_start;
+    if constexpr (Mode == state_mode_prefill) {
+      // `kda_prefill` passes bounds that are already sanitized.
+      seq_start = sycl::clamp(args.cu_seqlens[seq], 0, args.num_tokens);
+    } else {
+      // The bounds `sanitize_cu_seqlens` would produce: the running maximum
+      // of the clamped boundaries, scanned by the work-group itself so decode
+      // needs no extra launch.
+      int prefix = 0;
+      for (int i = static_cast<int>(item.get_local_linear_id()); i <= seq;
+           i += work_group_size) {
+        prefix = sycl::max(
+            prefix, sycl::clamp(args.cu_seqlens[i], 0, args.num_tokens));
+      }
+      seq_start = sycl::reduce_over_group(
+          item.get_group(), prefix, sycl::maximum<int>());
+    }
     const int seq_end =
         sycl::clamp(args.cu_seqlens[seq + 1], seq_start, args.num_tokens);
     if (seq_end <= seq_start) {

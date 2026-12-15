@@ -466,6 +466,8 @@ def test_kda_recurrent_ignores_out_of_range_metadata():
     (0, 200, 400),
     (0, 300, 180),
     (-5, 128, 384),
+    (0, 3, 1, 4),
+    (200, 200, 0, 384),
     tuple(((i * 37) % 431) - 20 for i in range(601)),
 ])
 @torch.inference_mode()
@@ -490,6 +492,52 @@ def test_kda_prefill_sanitizes_sequence_bounds(cu):
                                atol=6e-2,
                                rtol=6e-2)
     torch.testing.assert_close(final, ref_final, atol=6e-2, rtol=6e-2)
+
+
+# T = 6 except for the long case, which spans several scan blocks of the
+# work-group.
+RECURRENT_BAD_BOUNDS = {
+    "decreasing": (0, 3, 1, 4),
+    "repeated": (2, 2, 0, 4),
+    "out_of_range": (-3, 5, 2, 9),
+    "long": tuple(((i * 37) % 431) - 20 for i in range(601)),
+}
+
+
+@pytest.mark.parametrize("case,spec",
+                         [(case, False) for case in RECURRENT_BAD_BOUNDS] +
+                         [(case, True) for case in RECURRENT_BAD_BOUNDS
+                          if case != "long"])
+@torch.inference_mode()
+def test_kda_recurrent_sanitizes_sequence_bounds(case, spec):
+    """Recurrent bounds follow the prefill rule (clamped to the activations,
+    then a running maximum), so malformed `cu_seqlens` never let two
+    sequences write the same tokens or state."""
+    H, D = 2, 64
+    T = 384 if case == "long" else 6
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, torch.bfloat16)
+    cu = torch.tensor(RECURRENT_BAD_BOUNDS[case], dtype=torch.int32,
+                      device=DEVICE)
+    N = cu.numel() - 1
+    clean = cu.clamp(0, T).cummax(0).values
+    if spec:
+        cols = T
+        indices = torch.arange(1, N * cols + 1, dtype=torch.int32,
+                               device=DEVICE).view(N, cols)
+        accepted = torch.ones(N, dtype=torch.int32, device=DEVICE)
+    else:
+        indices = torch.arange(1, N + 1, dtype=torch.int32, device=DEVICE)
+        accepted = None
+    state = torch.randn(indices.numel() + 1, H, D, D, device=DEVICE) * 0.1
+    out = torch.full((1, T, H, D), 7.0, dtype=torch.bfloat16, device=DEVICE)
+    ref_state, ref_out = state.clone(), out.clone()
+    torch.ops._xpu_C.kda_recurrent(out, q, k, v, raw_g, raw_beta, A_log,
+                                   dt_bias, D**-0.5, -5.0, True, state, cu,
+                                   indices, accepted)
+    ref_recurrent(ref_out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5,
+                  -5.0, True, ref_state, clean, indices, accepted)
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
 
 
 @pytest.mark.parametrize("bad", [
