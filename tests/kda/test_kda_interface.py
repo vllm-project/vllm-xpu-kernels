@@ -287,6 +287,10 @@ UNSUPPORTED = {
     ("chunk_kda_with_fused_gate", "checkpoint_state",
      lambda a: a.update(checkpoint_state=_strided_state(a["initial_state"]),
                         checkpoint_offsets=torch.zeros(1, dtype=torch.int32))),
+    # The Triton function ignores a checkpoint_state without offsets.
+    "checkpoint_without_offsets":
+    ("chunk_kda_with_fused_gate", "without checkpoint_offsets",
+     lambda a: a.update(checkpoint_state=torch.full((1, H, D, D), SENTINEL))),
     "cpu": ("chunk_kda_with_fused_gate", "not XPU", lambda a: None),
 }
 
@@ -329,6 +333,9 @@ INVALID = {
     "packed_indices":
     ("fused_recurrent_kda_packed_decode", ValueError,
      lambda a: a.update(state_indices=a["state_indices"][:2])),
+    "offsets_without_checkpoint":
+    ("chunk_kda_with_fused_gate", ValueError, lambda a: a.update(
+        checkpoint_offsets=torch.zeros(1, dtype=torch.int32))),
 }
 
 
@@ -377,8 +384,6 @@ REJECTED_BY_OP = {
     ("chunk_kda_with_fused_gate",
      lambda a: a.update(initial_state=a["initial_state"].new_zeros(2, H, D, D))
      ),
-    "checkpoint_unpaired": ("chunk_kda_with_fused_gate", lambda a: a.update(
-        checkpoint_state=a["initial_state"].new_zeros(1, H, D, D))),
     "cu_seqlens_2d": ("fused_recurrent_kda",
                       lambda a: a.update(cu_seqlens=a["cu_seqlens"][None])),
     "accepted_with_1d_indices":

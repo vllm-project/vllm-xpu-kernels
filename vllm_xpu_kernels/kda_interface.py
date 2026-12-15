@@ -320,7 +320,10 @@ def chunk_kda_with_fused_gate(
 
     Returns ``(out, final_state)``; ``final_state`` is a new float32
     ``[num_seqs, H, V, K]`` tensor when ``output_final_state``, else None.
-    ``checkpoint_state`` rows are written at ``checkpoint_offsets``.
+    ``checkpoint_state`` rows are written at ``checkpoint_offsets``. The
+    Triton function ignores a ``checkpoint_state`` given without offsets, so
+    that raises ``KDAUnsupportedError``; offsets without a
+    ``checkpoint_state`` are invalid there as well and raise ``ValueError``.
     """
     op = "chunk_kda_with_fused_gate"
     if kwargs:
@@ -336,6 +339,11 @@ def chunk_kda_with_fused_gate(
                             out)
         if cu_seqlens is None:
             raise KDAUnsupportedError(op, "needs varlen cu_seqlens")
+        if checkpoint_state is None and checkpoint_offsets is not None:
+            raise ValueError("checkpoint_offsets needs checkpoint_state")
+        if checkpoint_state is not None and checkpoint_offsets is None:
+            raise KDAUnsupportedError(
+                op, "checkpoint_state without checkpoint_offsets")
         initial_dense = True
         if initial_state is not None:
             if initial_state.dtype not in _FLOAT_DTYPES:
