@@ -73,10 +73,13 @@ inline bool chunk_device_supported(at::DeviceIndex index) {
   return it->second;
 }
 
-// The 16-token FlashKDA pipeline (bounded gate only) needs no decay clamp, so
-// it serves every bounded-gate sequence the 64-token one would hand back. It
-// is validated on BMG only; other Xe2 devices keep the 64-token pipeline.
-constexpr int64_t flash_min_avg_seqlen = 64;
+// The 16-token FlashKDA pipeline (bounded gate in [-5, 0) only) needs no decay
+// clamp, so it serves every bounded-gate sequence the 64-token one would hand
+// back, and its fixed cost is small: on B70 it overtakes the token-serial
+// kernel from about 4 tokens per sequence. It is validated on BMG only; other
+// Xe2 devices keep the 64-token pipeline. Steeper bounds keep the existing
+// selection (their 16-token tiles could overflow 2^-G).
+constexpr int64_t flash_min_avg_seqlen = 8;
 
 inline bool use_flash_prefill(
     const torch::Tensor& q, const Shape& shape, float lower_bound) {
