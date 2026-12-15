@@ -267,17 +267,23 @@ def _empty_out(v: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(v, memory_format=torch.contiguous_format)
 
 
-# `torch.arange(n)` per device for the packed decode's `cu_seqlens`. Entries
-# are only read by the ops and live as long as the process, so a graph that
-# captured one never sees it freed; none is created while a graph is being
-# captured, since its contents would only exist once the graph replays.
-_ARANGES: dict[tuple[torch.device, int], torch.Tensor] = {}
+# `torch.arange(n)` for the packed decode's `cu_seqlens`, per stream and size.
+# An entry is filled on its stream ahead of every call on that stream that
+# reads it; other streams get their own entry, since they would not wait for
+# that fill. Entries are only read by the ops and live as long as the process,
+# so graphs may capture them: `torch.xpu.graph` synchronizes the device before
+# capturing, which completes every existing entry, and none is created while a
+# graph is being captured (it would only be filled on replay).
+_ARANGES: dict[tuple[object, int], torch.Tensor] = {}
 _is_capturing = getattr(torch.xpu, "is_current_stream_capturing",
                         lambda: False)
+# (stream id, device index, device type) of the current stream, far cheaper
+# than `torch.xpu.current_stream()`.
+_current_stream = getattr(torch._C, "_xpu_getCurrentStream", None)
 
 
 def _arange_int32(n: int, device: torch.device) -> torch.Tensor:
-    key = (device, n)
+    key = (_current_stream(device.index), n)
     t = _ARANGES.get(key)
     if t is None:
         t = torch.arange(n, dtype=_I32, device=device)

@@ -344,16 +344,22 @@ def test_invalid_inputs(launches, case):
 
 
 def test_packed_cu_seqlens_cache(monkeypatch):
-    """The packed decode reuses one ``arange`` per size, but never keeps one
-    made while a graph is captured (it is only filled on replay)."""
+    """The packed decode reuses one ``arange`` per stream and size, but never
+    keeps one made while a graph is captured (it is only filled on
+    replay)."""
+    stream = ["a"]
     monkeypatch.setattr(kda, "_ARANGES", {})
-    first = kda._arange_int32(5, torch.device("cpu"))
-    assert kda._arange_int32(5, torch.device("cpu")) is first
+    monkeypatch.setattr(kda, "_current_stream", lambda index: stream[0])
+    cpu = torch.device("cpu")
+    first = kda._arange_int32(5, cpu)
+    assert kda._arange_int32(5, cpu) is first
     assert first.tolist() == list(range(5))
+    stream[0] = "b"
+    other = kda._arange_int32(5, cpu)
+    assert other is not first and other.tolist() == list(range(5))
     monkeypatch.setattr(kda, "_is_capturing", lambda: True)
-    assert kda._arange_int32(7, torch.device("cpu")) is not \
-        kda._arange_int32(7, torch.device("cpu"))
-    assert list(kda._ARANGES) == [(torch.device("cpu"), 5)]
+    assert kda._arange_int32(7, cpu) is not kda._arange_int32(7, cpu)
+    assert sorted(kda._ARANGES) == [("a", 5), ("b", 5)]
 
 
 # Malformed arguments only the ops reject: they validate everything before
@@ -676,3 +682,78 @@ def test_int64_checkpoint_offsets_saturate(ref, offset):
         checkpoint_offsets=torch.tensor([offset], dtype=torch.int64,
                                         device="xpu"))  # yapf: disable
     assert (ckpt == SENTINEL).all()
+
+
+def _packed_decode_case(ref, B, seed=0):
+    H, D = 2, 64
+    _, _, _, raw_g, raw_beta, A_log, dt_bias = ref._make(B,
+                                                         H,
+                                                         D,
+                                                         torch.bfloat16,
+                                                         seed=seed)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    mixed_qkv = (torch.randn(B, 3 * H * D, generator=gen) * 0.5).to(
+        "xpu", torch.bfloat16)
+    indices = torch.arange(1, B + 1, dtype=torch.int32, device="xpu")
+    state = torch.randn(B + 1, H, D, D, device="xpu") * 0.1
+    args = (mixed_qkv, raw_g, raw_beta, A_log, dt_bias, -5.0, state, indices)
+    ref_state = state.clone()
+    ref_out = torch.empty(1, B, H, D, dtype=torch.bfloat16, device="xpu")
+    q, k, v = (mixed_qkv[:, i * H * D:(i + 1) * H * D].view(1, B, H, D)
+               for i in range(3))
+    ref.ref_recurrent(ref_out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
+                      D**-0.5, -5.0, True, ref_state,
+                      torch.arange(B + 1), indices, None)
+    return args, ref_out, ref_state
+
+
+@torch.inference_mode()
+def test_packed_decode_on_two_streams(ref, monkeypatch):
+    """A packed decode on stream B right after one of the same batch size on
+    a busy stream A must not read sequence bounds A has not filled yet."""
+    monkeypatch.setattr(kda, "_ARANGES", {})
+    B = 37
+    args_a, _, _ = _packed_decode_case(ref, B, seed=1)
+    args_b, ref_out, ref_state = _packed_decode_case(ref, B, seed=2)
+    busy = torch.randn(4096, 4096, device="xpu", dtype=torch.bfloat16)
+    product = torch.empty_like(busy)
+    stream_a, stream_b = torch.xpu.Stream(), torch.xpu.Stream()
+    torch.xpu.synchronize()
+    with torch.xpu.stream(stream_a):
+        # Delays stream A's fill of the bounds.
+        for _ in range(40):
+            torch.mm(busy, busy, out=product)
+        kda.fused_recurrent_kda_packed_decode(*args_a)
+    with torch.xpu.stream(stream_b):
+        out, _ = kda.fused_recurrent_kda_packed_decode(*args_b)
+    torch.xpu.synchronize()
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(args_b[6], ref_state, atol=6e-2, rtol=6e-2)
+    # Devices that run the two streams one after the other hide the race, so
+    # also check that each stream got its own bounds.
+    assert len(kda._ARANGES) == 2
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@torch.inference_mode()
+def test_packed_decode_in_a_graph(ref, monkeypatch, cached):
+    """Captured with bounds made during the capture or cached before it."""
+    from tests.utils import run_with_xpu_graph
+    monkeypatch.setattr(kda, "_ARANGES", {})
+    B = 5
+    args, ref_out, ref_state = _packed_decode_case(ref, B, seed=3)
+    if not cached:
+        # Keep the warmup from caching the bounds before the capture.
+        monkeypatch.setattr(kda, "_is_capturing", lambda: True)
+
+    def run(mixed_qkv, raw_g, raw_beta, indices):
+        return kda.fused_recurrent_kda_packed_decode(mixed_qkv, raw_g,
+                                                     raw_beta, *args[3:6],
+                                                     state, indices)[0]
+
+    state = args[6]
+    out = run_with_xpu_graph(run, [args[0], args[1], args[2], args[7]],
+                             restore=[state])
+    assert bool(kda._ARANGES) == cached
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
