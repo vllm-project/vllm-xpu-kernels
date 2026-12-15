@@ -29,6 +29,7 @@ CASES = {
     "bf16_state_d128": dict(lens=(300, 129, 0, 70), state="bfloat16",
                             offsets=(256, 64, 0, 100)),
     "d64": dict(lens=(100, 333, 16), D=64, offsets=(64, 320, 0)),
+    "d64_no_checkpoints": dict(lens=(77, 200), D=64),
     "no_l2norm_no_state": dict(lens=(200, 37), l2norm=False, scale=0.3,
                                dt_bias=False, state=None, qk_scale=0.2),
     # Every channel decays by exactly lower_bound per token, so a tile's
@@ -40,6 +41,9 @@ CASES = {
     "final_is_initial": dict(lens=(160, 1, 96), final_is_initial=True,
                              offsets=(128, 0, 64)),
     "odd_pitch": dict(lens=(130, 70), layout="odd", offsets=(128, 64)),
+    # Checkpoint rows that are not 16-byte aligned, in bf16.
+    "unaligned_checkpoints": dict(lens=(160, 96), offsets=(128, 64),
+                                  ckpt_dtype="bfloat16", ckpt_skew=1),
 }
 
 # Long enough to span several workspace segments (64 MiB at 4 heads of 128
@@ -77,6 +81,14 @@ def _build(case, seed):
         final = (initial if case.get("final_is_initial") else torch.full(
             (N, H, D, D), 7.0, dtype=dtype, device=DEVICE))
     offsets = case.get("offsets")
+    ckpt = None
+    if offsets is not None:
+        skew = case.get("ckpt_skew", 0)
+        ckpt = torch.full((N * H * D * D + skew, ),
+                          7.0,
+                          dtype=getattr(torch,
+                                        case.get("ckpt_dtype", "float32")),
+                          device=DEVICE)[skew:].view(N, H, D, D)
     return dict(
         out=(v if case.get("out_is_v") else torch.full(
             (1, T, H, D), 5.0, dtype=torch.bfloat16, device=DEVICE)),
@@ -94,8 +106,7 @@ def _build(case, seed):
                         device=DEVICE),
         initial=initial,
         final=final,
-        ckpt=(torch.full((N, H, D, D), 7.0, device=DEVICE)
-              if offsets is not None else None),
+        ckpt=ckpt,
         offsets=(torch.tensor(offsets, dtype=torch.int32, device=DEVICE)
                  if offsets is not None else None),
     )
@@ -200,7 +211,7 @@ def test_flash_matches_reference(name, flash_results):
     if t["final"] is not None:
         expected["final"] = ref_final.cpu()
     if t["ckpt"] is not None:
-        ckpt = torch.full_like(t["ckpt"], 7.0)
+        ckpt = torch.full(t["ckpt"].shape, 7.0, device=DEVICE)
         for n, state in ref_ckpt.items():
             ckpt[n] = state
         expected["ckpt"] = ckpt.cpu()

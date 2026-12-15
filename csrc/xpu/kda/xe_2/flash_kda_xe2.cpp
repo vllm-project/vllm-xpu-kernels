@@ -13,7 +13,7 @@
 namespace kda_flash_xe2 {
 template <int D>
 class FlashKdaXe2K1Kernel;
-template <int D, int Parts>
+template <int D, bool Ckpt>
 class FlashKdaXe2K2Kernel;
 class FlashKdaXe2PrefixKernel;
 }  // namespace kda_flash_xe2
@@ -22,11 +22,15 @@ namespace {
 
 using namespace kda_flash_xe2;
 
-// Long prefills run K1 and K2 once per segment of global tiles, so the
-// workspace holds one segment only: K2 resumes every sequence from the state
-// the previous segment left in `state`. A segment's workspace stays below
-// this budget (one tile of all heads at least).
-constexpr int64_t segment_budget_bytes = int64_t{64} << 20;
+// K1 and K2 run once per segment of global tiles: K2 resumes every sequence
+// from the state the previous segment left in `state`, and the workspace
+// holds one segment only. Segments are sized to stay in the device's
+// last-level cache (24 MiB on B70) from K1 to K2, which K2's latency-bound
+// recurrence needs far more than the parallelism across the sequences of a
+// larger segment, but cover at least 1024 tokens to bound the number of
+// launches at many heads.
+constexpr int64_t segment_budget_bytes = int64_t{16} << 20;
+constexpr int64_t segment_min_tiles = 64;
 constexpr int64_t plane_alignment = 256;
 
 int64_t align_up(int64_t value) {
@@ -38,27 +42,20 @@ int64_t tile_head_bytes(int64_t head_dim) {
   return 3 * chunk * head_dim * 2 + chunk * im_width * 2 + head_dim * 4;
 }
 
-// Work-groups per (sequence, head) in K2. A head's sub-groups are
-// independent, so with few heads they are spread over more Xe-cores.
-int k2_parts(int64_t num_seqs, int64_t num_heads) {
-  const int64_t items = num_seqs * num_heads;
-  return items >= 64 ? 1 : items >= 32 ? 2 : 4;
-}
-
-template <int D, int Parts>
+template <int D, bool Ckpt>
 void launch_k2(sycl::queue& queue, const Params& p, int64_t num_seqs) {
   namespace syclex = sycl::ext::oneapi::experimental;
   namespace intelex = sycl::ext::intel::experimental;
-  using Shape = K2Shape<D, Parts>;
+  using Shape = K2Shape<D, k2_atoms<D, Ckpt>>;
   syclex::properties props{
       syclex::sub_group_size<sub_group_size>, intelex::grf_size<256>};
-  const int64_t groups = num_seqs * p.num_heads * Parts;
+  const int64_t groups = num_seqs * p.num_heads;
   queue.submit([&](sycl::handler& cgh) {
-    cgh.parallel_for<FlashKdaXe2K2Kernel<D, Parts>>(
+    cgh.parallel_for<FlashKdaXe2K2Kernel<D, Ckpt>>(
         sycl::nd_range<1>(
             groups * Shape::work_group_size, Shape::work_group_size),
         props,
-        [=](sycl::nd_item<1> item) { k2_kernel<D, Parts>(p, item); });
+        [=](sycl::nd_item<1> item) { k2_kernel<D, Ckpt>(p, item); });
   });
 }
 
@@ -84,7 +81,6 @@ void launch(
   namespace intelex = sycl::ext::intel::experimental;
   syclex::properties k1_props{
       syclex::sub_group_size<sub_group_size>, intelex::grf_size<256>};
-  const int parts = k2_parts(num_seqs, p.num_heads);
   for (int64_t begin = 0; begin < tile_bound; begin += segment_tiles) {
     p.tile_begin = static_cast<int>(begin);
     p.tile_end = static_cast<int>(std::min(begin + segment_tiles, tile_bound));
@@ -101,12 +97,10 @@ void launch(
                 p, kh.get_multi_ptr<sycl::access::decorated::no>().get(), item);
           });
     });
-    if (parts == 1) {
-      launch_k2<D, 1>(queue, p, num_seqs);
-    } else if (parts == 2) {
-      launch_k2<D, 2>(queue, p, num_seqs);
+    if (p.checkpoints.offsets != nullptr) {
+      launch_k2<D, true>(queue, p, num_seqs);
     } else {
-      launch_k2<D, 4>(queue, p, num_seqs);
+      launch_k2<D, false>(queue, p, num_seqs);
     }
   }
 }
@@ -157,7 +151,7 @@ void flash_kda_xe2(
   const int64_t tile_bound = (num_tokens + (chunk - 1) * num_seqs) / chunk;
   const int64_t per_tile = num_heads * tile_head_bytes(head_dim);
   const int64_t segment_tiles = std::min(
-      tile_bound, std::max<int64_t>(1, segment_budget_bytes / per_tile));
+      tile_bound, std::max(segment_min_tiles, segment_budget_bytes / per_tile));
 
   const int64_t pairs = segment_tiles * num_heads;
   int64_t offset = 0;
@@ -197,6 +191,7 @@ void flash_kda_xe2(
   p.prefix = reinterpret_cast<int*>(base + prefix_at);
   p.num_seqs = static_cast<int>(num_seqs);
   p.num_heads = static_cast<int>(num_heads);
+  p.num_tokens = static_cast<int>(num_tokens);
   p.state = reinterpret_cast<float*>(state.data_ptr());
   p.state_stride = state.stride(0);
   p.has_initial_state = has_initial_state;
