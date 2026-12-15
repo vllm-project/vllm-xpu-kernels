@@ -292,6 +292,41 @@ def test_kda_prefill_chunk_fallback_runs_in_a_graph():
     torch.testing.assert_close(final, ref_final, atol=6e-2, rtol=6e-2)
 
 
+@pytest.mark.parametrize("with_initial", [True, False])
+@torch.inference_mode()
+def test_kda_prefill_mixed_recompute_in_place(with_initial):
+    """Only the middle sequence saturates the chunked pipeline's decay clamp,
+    with ``final_state`` updated in place (the same tensor as
+    ``initial_state``) and checkpoints in every sequence. The recomputed
+    sequence has to start from its initial state, and the others must not be
+    advanced a second time."""
+    H, D, dtype = 2, 64, torch.bfloat16
+    lens = (256, 192, 130)
+    T, N = sum(lens), len(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, dtype,
+                                                     layout="packed",
+                                                     gate_shift=-2.5,
+                                                     seed=11)
+    raw_g[:, lens[0]:lens[0] + lens[1]] += 8.0
+    cu = _cu(lens)
+    offsets = torch.tensor([128, 64, 64], dtype=torch.int32, device=DEVICE)
+    initial = torch.randn(N, H, D, D, device=DEVICE) * 0.1
+    state = initial.clone() if with_initial else torch.full_like(initial, 7.0)
+    ckpt = torch.full_like(initial, 7.0)
+    out = torch.empty(1, T, H, D, dtype=dtype, device=DEVICE)
+    torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
+                                 D**-0.5, -5.0, True, cu,
+                                 state if with_initial else None, state, ckpt,
+                                 offsets)
+    ref_out, ref_final, ref_ckpt = ref_prefill(
+        q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5, -5.0, True, cu,
+        initial if with_initial else None, offsets)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(state, ref_final, atol=6e-2, rtol=6e-2)
+    for n in range(N):
+        torch.testing.assert_close(ckpt[n], ref_ckpt[n], atol=6e-2, rtol=6e-2)
+
+
 # ---------------------------------------------------------------------------
 # kda_recurrent
 # ---------------------------------------------------------------------------
