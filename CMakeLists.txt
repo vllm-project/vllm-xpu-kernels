@@ -203,6 +203,10 @@ endif()
 # Update cmake's `CMAKE_PREFIX_PATH` with torch location.
 #
 append_cmake_prefix_path("torch" "torch.utils.cmake_prefix_path")
+if(XPU_SYCL_COMPILER STREQUAL "dpclang")
+  # FindPkgConfig searches this prefix for sycl-dpcpp-*.pc.
+  list(PREPEND CMAKE_PREFIX_PATH "${CMPLR_ROOT}")
+endif()
 
 #
 # Import torch cmake configuration.
@@ -270,7 +274,12 @@ set(CMAKE_INSTALL_RPATH "$ORIGIN")
 if(VLLM_GPU_LANG STREQUAL "SYCL")
   # Kernels use the SYCL maximum_registers property and the
   # -fsycl-targets=intel_gpu_<arch> AOT targets, both need DPC++ >= 2026.2.
-  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "2026.2")
+  # Torch's FindSYCLToolkit maps dpclang 7.2.0 to oneAPI 20260200.
+  if(XPU_SYCL_COMPILER STREQUAL "dpclang")
+    if(NOT SYCL_COMPILER_VERSION OR SYCL_COMPILER_VERSION LESS 20260200)
+      message(FATAL_ERROR "dpclang >= 7.2 is required.")
+    endif()
+  elseif(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "2026.2")
     message(
       FATAL_ERROR
         "DPC++ >= 2026.2 is required (found ${CMAKE_CXX_COMPILER_VERSION}).")
@@ -431,7 +440,13 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
       OFF
       CACHE BOOL "DISABLE CUDA")
 
+  # SYCL-TLA checks for Clang >= 19, not the DPC++ release number.
+  block(PROPAGATE cutlass-sycl_SOURCE_DIR)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "DPClang")
+    set(CMAKE_CXX_COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION_INTERNAL}")
+  endif()
   FetchContent_MakeAvailable(cutlass-sycl)
+  endblock()
   set(CUTLASS_INCLUDE_DIR
       ${cutlass-sycl_SOURCE_DIR}/include
       CACHE PATH "CUTLASS Header Library")

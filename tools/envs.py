@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     VLLM_TARGET_DEVICE: str = "xpu"
     MAX_JOBS: Optional[str] = None
     VLLM_COMPILER_CACHE: str = "auto"
+    XPU_SYCL_COMPILER: str = "icx"
     VLLM_USE_PRECOMPILED: bool = False
     VLLM_TEST_USE_PRECOMPILED_NIGHTLY_WHEEL: bool = False
     VERBOSE: bool = False
@@ -104,6 +105,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Compiler cache: auto prefers sccache, then ccache; none disables both.
     "VLLM_COMPILER_CACHE":
     lambda: os.getenv("VLLM_COMPILER_CACHE", "auto"),
+
+    # SYCL compiler family: "icx" (oneAPI, default) or "dpclang" (open-source
+    # DPC++ / intel/llvm). Matches PyTorch's XPU_SYCL_COMPILER.
+    "XPU_SYCL_COMPILER":
+    lambda: os.getenv("XPU_SYCL_COMPILER", "icx").strip().lower(),
 
     # If set, vllm-xpu-kernels will use precompiled binaries (*.so)
     "VLLM_USE_PRECOMPILED":
