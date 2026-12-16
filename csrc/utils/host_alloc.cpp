@@ -34,6 +34,18 @@ torch::Tensor xpu_host_alloc(int64_t n_bytes) {
   // As pin_memory=True does; Tensor.is_pinned() is false before this.
   at::globalContext().lazyInitDevice(at::kXPU);
   const auto device = c10::xpu::current_device();
+  // Check the limit here: some drivers do not, and abort the process on very
+  // large sizes instead of returning nullptr.
+  const auto max_bytes =
+      c10::xpu::get_raw_device(device)
+          .get_info<sycl::info::device::max_mem_alloc_size>();
+  TORCH_CHECK(
+      static_cast<uint64_t>(n_bytes) <= max_bytes,
+      "Cannot allocate ",
+      n_bytes,
+      " bytes of USM host memory: the device limits a single allocation to ",
+      max_bytes,
+      " bytes (max_mem_alloc_size).");
   void* ptr = sycl::aligned_alloc_host(
       kHostPageSize,
       static_cast<size_t>(n_bytes),
@@ -42,10 +54,7 @@ torch::Tensor xpu_host_alloc(int64_t n_bytes) {
       ptr != nullptr,
       "Failed to allocate ",
       n_bytes,
-      " bytes of USM host memory. The device limits a single allocation to ",
-      c10::xpu::get_raw_device(device)
-          .get_info<sycl::info::device::max_mem_alloc_size>(),
-      " bytes (max_mem_alloc_size).");
+      " bytes of USM host memory.");
   return torch::from_blob(
       ptr,
       {n_bytes},

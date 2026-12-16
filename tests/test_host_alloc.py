@@ -74,9 +74,12 @@ def test_host_alloc_free_waits_for_kernels() -> None:
     for _ in range(20):  # keep the queue busy ahead of the gather
         busy = busy @ a
     out = _gather(host, picked)
-    assert not torch.xpu.current_stream().query()
+    # Not Stream.query(): it can report a finished queue as busy on PVC.
+    gathered = torch.xpu.Event()
+    gathered.record()
+    assert not gathered.query()
     del host
-    assert torch.xpu.current_stream().query()
+    assert gathered.query()
     assert out.eq(3).all()
 
 
