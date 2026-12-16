@@ -151,47 +151,65 @@ struct recurrent_kda_kernel {
     if (args.fallback_flags != nullptr && args.fallback_flags[seq] == 0) {
       return;
     }
-    int seq_start;
-    if constexpr (Mode == state_mode_prefill) {
-      // `kda_prefill` passes bounds that are already sanitized.
-      seq_start = sycl::clamp(args.cu_seqlens[seq], 0, args.num_tokens);
-    } else {
-      // The bounds `sanitize_cu_seqlens` would produce: the running maximum
-      // of the clamped boundaries, scanned by the work-group itself so decode
-      // needs no extra launch.
-      int prefix = 0;
-      for (int i = static_cast<int>(item.get_local_linear_id()); i <= seq;
-           i += work_group_size) {
-        prefix = sycl::max(
-            prefix, sycl::clamp(args.cu_seqlens[i], 0, args.num_tokens));
-      }
-      seq_start = sycl::reduce_over_group(
-          item.get_group(), prefix, sycl::maximum<int>());
-    }
-    const int seq_end =
-        sycl::clamp(args.cu_seqlens[seq + 1], seq_start, args.num_tokens);
-    if (seq_end <= seq_start) {
-      return;
-    }
-
     const auto sub_group = item.get_sub_group();
     const int lane = sub_group.get_local_id();
     const int value_start = value_bucket * values_per_work_group +
                             sub_group.get_group_id() * values_per_sub_group;
     const bool io_vec = args.vectorized_io;
 
+    // The slot and the end bound do not depend on the scan below, so their
+    // loads are issued first and overlap it.
     int64_t state_row = seq;
-    bool load_state = args.has_initial_state;
     if constexpr (Mode != state_mode_prefill) {
       int column = 0;
       if (Mode == state_mode_spec && args.num_accepted_tokens != nullptr) {
         column = sycl::max(args.num_accepted_tokens[seq], 1) - 1;
       }
-      const int slot =
+      state_row =
           column < args.state_indices_cols
               ? args.state_indices[seq * args.state_indices_stride + column]
               : 0;
-      if (slot <= 0 || slot >= args.num_state_slots) {
+    }
+
+    const int end_bound = args.cu_seqlens[seq + 1];
+    int seq_start;
+    if constexpr (Mode == state_mode_prefill) {
+      // `kda_prefill` passes bounds that are already sanitized.
+      seq_start = sycl::clamp(args.cu_seqlens[seq], 0, args.num_tokens);
+    } else {
+      // The bounds `sanitize_cu_seqlens` would produce: the running maximum
+      // of the clamped boundaries. Every sub-group scans them redundantly, so
+      // decode needs neither an extra launch nor a work-group barrier. Each
+      // lane loads `scan_unroll` boundaries per round, so up to 128 sequences
+      // take a single round.
+      constexpr int scan_unroll = 4;
+      constexpr int scan_round = scan_unroll * sub_group_size;
+      int prefix = 0;
+      auto scan = [&](int base) {
+#pragma unroll
+        for (int u = 0; u < scan_unroll; ++u) {
+          const int i = base + u * sub_group_size;
+          if (i <= seq) {
+            prefix = sycl::max(
+                prefix, sycl::clamp(args.cu_seqlens[i], 0, args.num_tokens));
+          }
+        }
+      };
+      scan(lane);
+      for (int base = lane + scan_round; base <= seq; base += scan_round) {
+        scan(base);
+      }
+      seq_start =
+          sycl::reduce_over_group(sub_group, prefix, sycl::maximum<int>());
+    }
+    const int seq_end = sycl::clamp(end_bound, seq_start, args.num_tokens);
+    if (seq_end <= seq_start) {
+      return;
+    }
+
+    bool load_state = args.has_initial_state;
+    if constexpr (Mode != state_mode_prefill) {
+      if (state_row <= 0 || state_row >= args.num_state_slots) {
         if (lane == 0) {
           const float zeros[values_per_sub_group] = {};
           store_from_float<T, values_per_sub_group>(
@@ -202,7 +220,6 @@ struct recurrent_kda_kernel {
         }
         return;
       }
-      state_row = slot;
       load_state = true;
     }
 
