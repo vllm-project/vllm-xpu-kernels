@@ -190,7 +190,8 @@ inline void dispatch_by_page_size(
     const paged_decode_args_t& args) {
   // The mainloop iterates page_size / TileShapeQK[1] sub-tiles per page using
   // the page-table indirection, so any page_size that is a positive multiple
-  // of the policy's kv_tile is supported.
+  // of the policy's kv_tile is supported. get_paged_decode_kv_tile owns the
+  // mapping so the host split heuristic uses the same tile.
   //
   // NOTE: We intentionally route page_size that is a multiple of 128 through
   // the kv_tile=_64 policy (instead of _128) because the _128 decode policy
@@ -204,11 +205,12 @@ inline void dispatch_by_page_size(
   // for page=256, ...), so correctness is preserved at a small parallelism
   // cost. Restore the _128 routing once the underlying ReduceK=8 bug is fixed
   // upstream.
-  if (page_size == 16) {
+  const int kv_tile = get_paged_decode_kv_tile(page_size);
+  if (kv_tile == 16) {
     dispatch_by_head_size<QGroup, _16>(head_case, queue, cuQKType, args);
-  } else if (page_size == 32) {
+  } else if (kv_tile == 32) {
     dispatch_by_head_size<QGroup, _32>(head_case, queue, cuQKType, args);
-  } else if (page_size > 0 && (page_size % 64) == 0) {
+  } else if (kv_tile == 64) {
     dispatch_by_head_size<QGroup, _64>(head_case, queue, cuQKType, args);
   } else {
     TORCH_CHECK(
@@ -252,6 +254,12 @@ __attribute__((visibility("hidden"))) void cutlass_paged_decode_impl(
     std::optional<const at::Tensor>& is_prefill,
     std::optional<at::Tensor>& splits_per_seq,
     std::optional<at::Tensor>& work_list,
-    std::optional<at::Tensor>& softmax_lse);
+    std::optional<at::Tensor>& softmax_lse,
+    int spec_q_len = 1,
+    int num_sink_tokens = 0,
+    bool split_seq_major = false,
+    // Pre-gathered packed Q [batch, Hq * spec_q_len, D] for native
+    // speculative decode (see flash_api.cpp); null reads query directly.
+    const at::Tensor* q_prepacked = nullptr);
 
 }  // namespace vllm::xpu::xe3

@@ -124,14 +124,24 @@ function(paged_decode_configure FILENAME_SUFFIX)
   set(policy_16_64_64 "decode_policy_q16_h64_p64")
   set(policy_16_96_64 "decode_policy_q16_h96_p64")
   set(policy_16_128_64 "decode_policy_q16_h128_p64")
+  set(policy_32_128_64 "decode_policy_q32_h128_p64")
+  set(policy_64_128_64 "decode_policy_q64_h128_p64")
   set(policy_16_256_64 "decode_policy_q16_h256_p64")
+  set(policy_32_256_64 "decode_policy_q32_h256_p64")
+  set(policy_64_256_64 "decode_policy_q64_h256_p64")
 
   set(policy_16_64_128 "decode_policy_q16_h64_p128")
   set(policy_16_96_128 "decode_policy_q16_h96_p128")
   set(policy_16_128_128 "decode_policy_q16_h128_p128")
 
+  # Q-group size 32/64 policies (head_dim 128/256, page size 64): packed
+  # speculative decode with 17..64 rows per KV head. paged_decode_xe3.cpp only
+  # dispatches them for plain (non-causal, non-local, non-sink) decode, so only
+  # that tuple is generated for them, in "all" and selective mode alike.
+  set(plain_only_qgroups "32" "64")
+
   # Configuration space dimensions (for "all" mode)
-  set(qgroup_list "8" "16")
+  set(qgroup_list "8" "16" "32" "64")
   set(headsize_list
       "64"
       "96"
@@ -164,6 +174,14 @@ function(paged_decode_configure FILENAME_SUFFIX)
              STREQUAL "")
             continue()
           endif()
+          if("${IMPL_QGROUP}" IN_LIST plain_only_qgroups)
+            list(
+              APPEND
+              BUILD_TUPLES
+              "${IMPL_QGROUP}|${IMPL_HEADSIZE}|${IMPL_PAGESIZE}|false|false|false"
+            )
+            continue()
+          endif()
           foreach(IMPL_KISCAUSAL ${L_BOOLS})
             foreach(IMPL_KISLOCAL ${L_BOOLS})
               foreach(IMPL_KISSINK ${L_BOOLS})
@@ -193,7 +211,26 @@ function(paged_decode_configure FILENAME_SUFFIX)
 
       # Skip entries that don't match XE3's supported configuration space
       if(NOT "${policy_${_qgroup}_${_headsize}_${_pagesize}}" STREQUAL "")
-        if(_nparts GREATER_EQUAL 6)
+        if("${_qgroup}" IN_LIST plain_only_qgroups)
+          # Only the plain tuple is reachable for the 32/64-row tiles.
+          if(_nparts GREATER_EQUAL 6)
+            list(GET _parts 3 _causal)
+            list(GET _parts 4 _local)
+            list(GET _parts 5 _sink)
+            if(NOT
+               ("${_causal}" STREQUAL "false"
+                AND "${_local}" STREQUAL "false"
+                AND "${_sink}" STREQUAL "false"))
+              message(
+                STATUS
+                  "XE3 paged decode: skipping unreachable config entry: ${_entry}"
+              )
+              continue()
+            endif()
+          endif()
+          list(APPEND BUILD_TUPLES
+               "${_qgroup}|${_headsize}|${_pagesize}|false|false|false")
+        elseif(_nparts GREATER_EQUAL 6)
           # Explicit boolean values provided
           list(GET _parts 3 _causal)
           list(GET _parts 4 _local)

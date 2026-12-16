@@ -205,13 +205,38 @@ struct DecodeTileScheduler {
     // Compact grid mode: work_list[total_wgs] lookup table
     const DecodeWorkItem* work_list = nullptr;
     int total_wgs = 0;  // = sum(splits_per_seq) per head
+    // Split path grid order. false: flat = (split * batch + b) * heads + head.
+    // true: flat = (b * splits + split) * heads + head, which keeps the active
+    // work-groups of a batch padded with empty sequences (CUDA-graph padding)
+    // contiguous and spread over all Xe cores. divmod_batch must then divide
+    // by splits * heads (see set_split_seq_major).
+    bool split_seq_major = false;
+    // Persistent grid mode: original logical grid.z when launched with a
+    // capped grid.z (0 = non-persistent, one work item per work-group).
+    int total_grid_z = 0;
   };
 
   bool valid_ = true;
+  int flat_idx_ = 0;
   Params params;
 
+  static void set_split_seq_major(Params& params, int num_heads_kv) {
+    if (params.num_kv_splits_ >= 1) {
+      params.split_seq_major = true;
+      params.divmod_batch = FastDivmod(params.num_kv_splits_ * num_heads_kv);
+    }
+  }
+
   CUTLASS_DEVICE
-  DecodeTileScheduler(Params const& params) : params(params) {}
+  DecodeTileScheduler(Params const& params)
+      : flat_idx_(BlockIdxZ()), params(params) {}
+
+  template <bool Persistent = false>
+  CUTLASS_DEVICE void init_persistent() {
+    if constexpr (Persistent) {
+      valid_ = (flat_idx_ < params.total_grid_z);
+    }
+  }
 
   template <class ProblemShape, class TileShape>
   static Params to_underlying_arguments(
@@ -264,19 +289,21 @@ struct DecodeTileScheduler {
   CUTLASS_DEVICE
   bool is_valid() { return valid_; }
 
-  CUTLASS_DEVICE
-  auto get_block_coord() {
+  template <bool Persistent = false>
+  CUTLASS_DEVICE auto get_block_coord() {
     using namespace cute;
-    int flat_idx = BlockIdxZ();
+    int flat_idx = Persistent ? flat_idx_ : BlockIdxZ();
     int head, idx_b;
     int idx_kv_split;
 
     if (params.work_list != nullptr && params.total_wgs > 0) {
-      // Compact grid: direct lookup, O(1)
-      // flat_idx = head_kv * total_wgs + work_idx
-      int work_idx = flat_idx % params.total_wgs;
-      head = flat_idx / params.total_wgs;
-      // Read pre-computed work assignment — O(1) direct lookup
+      // Compact grid: direct lookup, O(1).
+      // flat_idx = work_idx * num_heads_kv + head_kv places all KV heads of a
+      // (seq, split) slice adjacent in Z so co-scheduled work-groups share the
+      // same KV pages' DRAM row buffers, and reuses divmod_num_heads instead of
+      // a 32-bit integer divide on Xe.
+      int work_idx;
+      params.divmod_num_heads(work_idx, head, flat_idx);
       DecodeWorkItem wi = params.work_list[work_idx];
       idx_b = wi.seq_idx;
       idx_kv_split = wi.split_idx;
@@ -291,9 +318,15 @@ struct DecodeTileScheduler {
     }
 
     if (params.num_kv_splits_ >= 1) {
-      idx_kv_split = flat_idx;
-      params.divmod_batch(idx_kv_split, idx_b, idx_kv_split);
-      params.divmod_num_heads(idx_b, head, idx_b);
+      if (params.split_seq_major) {
+        int rem;
+        params.divmod_batch(idx_b, rem, flat_idx);
+        params.divmod_num_heads(idx_kv_split, head, rem);
+      } else {
+        idx_kv_split = flat_idx;
+        params.divmod_batch(idx_kv_split, idx_b, idx_kv_split);
+        params.divmod_num_heads(idx_b, head, idx_b);
+      }
       return make_coord(
           BlockIdxY(),
           BlockIdxX(),
@@ -310,11 +343,19 @@ struct DecodeTileScheduler {
         BlockIdxY(), BlockIdxX(), head, idx_b, (int)-1, (int)-1, (int)-1);
   }
 
-  CUTLASS_DEVICE
-  DecodeTileScheduler& operator++() {
-    valid_ = false;
+  template <bool Persistent = false>
+  CUTLASS_DEVICE DecodeTileScheduler& advance() {
+    if constexpr (Persistent) {
+      flat_idx_ += GridDimZ();
+      valid_ = (flat_idx_ < params.total_grid_z);
+    } else {
+      valid_ = false;
+    }
     return *this;
   }
+
+  CUTLASS_DEVICE
+  DecodeTileScheduler& operator++() { return advance<false>(); }
 };
 
 struct XeReduceSplitKTileScheduler {

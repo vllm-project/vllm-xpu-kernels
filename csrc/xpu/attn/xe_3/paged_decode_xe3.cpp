@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 #include "paged_decode_xe3.h"
 #include "csrc/xpu/attn/xe_3/paged_decode_utils.hpp"
 #include "csrc/xpu/attn/xe_3/paged_decode_extern.hpp"
@@ -5,6 +7,185 @@
 
 namespace vllm::xpu::xe3 {
 using namespace cute;
+
+namespace {
+
+bool use_q32_q64_tiles() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("VLLM_XPU_DECODE_Q32");
+    return !(
+        e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+              std::strcmp(e, "False") == 0));
+  }();
+  return enabled;
+}
+
+// head_dim 128 (head_case == 2) with 17..32 / 33..64 rows per KV head (packed
+// speculative decode at GQA ratio >= 6, e.g. 64 Q / 8 KV heads verifying 3-4
+// tokens -> 24-32 rows, or 80 Q / 8 KV heads verifying 4 tokens -> 40 rows):
+// decode_policy_q32_h128_p64 (32 KB SLM) and decode_policy_q64_h128_p64 (0 KB
+// SLM) stream K/V once per work-group instead of ceil(rows / 16) 16-row
+// work-groups re-reading DRAM (16-bit Q only: full fp8 keeps the 16-row tile
+// and fp16 Q with an fp8 KV cache the 8-row tile). Set VLLM_XPU_DECODE_Q32=0
+// (or false) to keep the 16-row tile.
+bool q32_q64_tile_eligible(
+    int batch_size,
+    int num_heads_kv,
+    int max_seqlen_k,
+    int head_size,
+    int num_q_group_size,
+    int block_size,
+    bool is_fp8_q,
+    bool fp16_q_fp8_kv,
+    bool is_causal,
+    bool is_local,
+    bool is_sink) {
+  constexpr bool q32_h128_tile_built = is_decode_policy_tuple_enabled<
+      decode_policy_q32_h128_p64,
+      false,
+      false,
+      false>::value;
+  constexpr bool q64_h128_tile_built = is_decode_policy_tuple_enabled<
+      decode_policy_q64_h128_p64,
+      false,
+      false,
+      false>::value;
+  return use_q32_q64_tiles() && head_size > HEAD_SIZE_LIMIT_2 &&
+         head_size <= HEAD_SIZE_LIMIT_3 && num_q_group_size > 16 &&
+         num_q_group_size <= 64 && block_size % 64 == 0 && !is_fp8_q &&
+         !fp16_q_fp8_kv && !is_causal && !is_local && !is_sink &&
+         (num_q_group_size <= 32 ? q32_h128_tile_built : q64_h128_tile_built);
+}
+
+bool is_fp8_dtype(at::ScalarType t) {
+  return t == at::ScalarType::Float8_e5m2 || t == at::ScalarType::Float8_e4m3fn;
+}
+
+// Rows per work-group of the tile cutlass_paged_decode_impl runs for head_dim
+// 129..256 (head_case 4): the single source for the dispatch below and for
+// paged_decode_tile_rows (tests, split heuristic).
+//
+// 17..32 / 33..64 rows per KV head (packed speculative decode, e.g. Qwen3.8
+// 24/4 q_len 3..4 or Qwen3.5/3.6 16/2 q_len 3..8) with a 16-bit query use
+// decode_policy_q32_h256_p64 / decode_policy_q64_h256_p64: one work-group
+// reads K/V once for all rows instead of ceil(rows / 16) 16-row work-groups
+// each streaming it. Full fp8 keeps the 16-row tile.
+// Only the plain (non-causal, no sliding window, no sink) tuples are
+// reachable, so anything else, or a build whose config lacks the 32,256,64 /
+// 64,256,64 tuples, falls through to the 16-row tile. VLLM_XPU_DECODE_Q32=0
+// (or false) disables both.
+//
+// More than 8 rows otherwise use decode_policy_q16_h256_p64 (see the dispatch
+// comment), except full fp8 with an attention sink and fp16 Q with an fp8 KV
+// cache, which keep the 8-row tile.
+int h256_decode_tile_rows(
+    int batch_size,
+    int num_heads_kv,
+    int max_seqlen_k,
+    int num_q_group_size,
+    int block_size,
+    bool is_fp8_q,
+    bool fp16_q_fp8_kv,
+    bool is_causal,
+    bool is_local,
+    bool is_sink) {
+  constexpr bool q32_h256_tile_built = is_decode_policy_tuple_enabled<
+      decode_policy_q32_h256_p64,
+      false,
+      false,
+      false>::value;
+  constexpr bool q64_h256_tile_built = is_decode_policy_tuple_enabled<
+      decode_policy_q64_h256_p64,
+      false,
+      false,
+      false>::value;
+  if (use_q32_q64_tiles() && num_q_group_size > 16 && num_q_group_size <= 64 &&
+      block_size % 64 == 0 && !is_fp8_q && !fp16_q_fp8_kv && !is_causal &&
+      !is_local && !is_sink) {
+    if (num_q_group_size <= 32 && q32_h256_tile_built) return 32;
+    if (num_q_group_size > 32 && q64_h256_tile_built) return 64;
+  }
+  if (num_q_group_size > 8 && block_size % 64 == 0 && !(is_fp8_q && is_sink) &&
+      !fp16_q_fp8_kv) {
+    return 16;
+  }
+  return 8;
+}
+
+}  // namespace
+
+bool paged_decode_uses_q32_q64_tile(
+    const at::Tensor& query,
+    const at::Tensor& key_cache,
+    int max_seqlen_k,
+    bool is_causal,
+    bool is_local,
+    bool is_sink,
+    int spec_q_len,
+    int batch_size) {
+  // Paged decode: query [tokens, heads, head_size], key_cache [num_blocks,
+  // block_size, num_heads_kv, head_size]. When spec_q_len > 1 on native
+  // unpacked query [total_q, num_heads_q, head_size], each KV head packs up to
+  // (num_heads_q / num_heads_kv) * spec_q_len query rows per sequence.
+  const int64_t num_heads_kv = key_cache.size(2);
+  if (num_heads_kv <= 0) return false;
+  const int eff_spec = std::max(1, spec_q_len);
+  const int eff_batch =
+      batch_size > 0 ? batch_size
+                     : std::max(1, static_cast<int>(query.size(0) / eff_spec));
+  const bool is_fp8_q = is_fp8_dtype(query.scalar_type());
+  const bool fp16_q_fp8_kv = is_fp8_dtype(key_cache.scalar_type()) &&
+                             query.scalar_type() == at::ScalarType::Half;
+  return q32_q64_tile_eligible(
+      eff_batch,
+      static_cast<int>(num_heads_kv),
+      max_seqlen_k,
+      static_cast<int>(query.size(-1)),
+      static_cast<int>((query.size(1) * eff_spec) / num_heads_kv),
+      static_cast<int>(key_cache.size(1)),
+      is_fp8_q,
+      fp16_q_fp8_kv,
+      is_causal,
+      is_local,
+      is_sink);
+}
+
+int paged_decode_tile_rows(
+    const at::Tensor& query,
+    const at::Tensor& key_cache,
+    int max_seqlen_k,
+    bool is_causal,
+    bool is_local,
+    bool is_sink,
+    int spec_q_len,
+    int batch_size) {
+  // Packed query [batch, heads, head_size], or (spec_q_len > 1) native
+  // unpacked [total_q, num_heads_q, head_size], as in
+  // paged_decode_uses_q32_q64_tile.
+  const int64_t num_heads_kv = key_cache.size(2);
+  if (num_heads_kv <= 0) return 0;
+  const int eff_spec = std::max(1, spec_q_len);
+  const int eff_batch =
+      batch_size > 0 ? batch_size
+                     : std::max(1, static_cast<int>(query.size(0) / eff_spec));
+  const int64_t head_size = query.size(-1);
+  if (head_size <= HEAD_SIZE_LIMIT_4 || head_size > HEAD_SIZE_LIMIT_5) {
+    return 0;  // only head_dim 129..256 is modelled here
+  }
+  const bool fp16_q_fp8_kv = is_fp8_dtype(key_cache.scalar_type()) &&
+                             query.scalar_type() == at::ScalarType::Half;
+  return h256_decode_tile_rows(
+      eff_batch,
+      static_cast<int>(num_heads_kv),
+      max_seqlen_k,
+      static_cast<int>((query.size(1) * eff_spec) / num_heads_kv),
+      static_cast<int>(key_cache.size(1)),
+      is_fp8_dtype(query.scalar_type()),
+      fp16_q_fp8_kv,
+      is_causal,
+      is_local,
+      is_sink);
+}
 
 void cutlass_paged_decode_xe3(
     sycl::queue& queue,
@@ -36,7 +217,11 @@ void cutlass_paged_decode_xe3(
     std::optional<const at::Tensor>& is_prefill,
     std::optional<at::Tensor>& splits_per_seq,
     std::optional<at::Tensor>& work_list,
-    std::optional<at::Tensor>& softmax_lse) {
+    std::optional<at::Tensor>& softmax_lse,
+    int spec_q_len,
+    int num_sink_tokens,
+    bool split_seq_major,
+    const at::Tensor* q_prepacked) {
   cutlass_paged_decode_impl(
       queue,
       query,
@@ -66,7 +251,11 @@ void cutlass_paged_decode_xe3(
       is_prefill,
       splits_per_seq,
       work_list,
-      softmax_lse);
+      softmax_lse,
+      spec_q_len,
+      num_sink_tokens,
+      split_seq_major,
+      q_prepacked);
 }
 
 void cutlass_paged_decode_impl(
@@ -99,7 +288,11 @@ void cutlass_paged_decode_impl(
     std::optional<const at::Tensor>& is_prefill,
     std::optional<at::Tensor>& splits_per_seq,
     std::optional<at::Tensor>& work_list,
-    std::optional<at::Tensor>& softmax_lse) {
+    std::optional<at::Tensor>& softmax_lse,
+    int spec_q_len,
+    int num_sink_tokens,
+    bool split_seq_major,
+    const at::Tensor* q_prepacked) {
   bool is_fp8_kv = key_cache.scalar_type() == at::ScalarType::Float8_e5m2 ||
                    key_cache.scalar_type() == at::ScalarType::Float8_e4m3fn;
   bool is_fp8_q = query.scalar_type() == at::ScalarType::Float8_e5m2 ||
@@ -162,7 +355,7 @@ void cutlass_paged_decode_impl(
       value_cache.data_ptr(),
       out.data_ptr(),
       temp_out.data_ptr(),
-      softmax_lse_accum.data_ptr(),
+      softmax_lse_accum.defined() ? softmax_lse_accum.data_ptr() : nullptr,
       block_table.data_ptr(),
       cu_seqlens_q.data_ptr(),
       cu_seqlens_k.data_ptr(),
@@ -206,6 +399,32 @@ void cutlass_paged_decode_impl(
       is_varlen ? query.stride(1) : query.stride(1),
       is_varlen ? int64_t{0} : query.stride(0),
       page_stride_elements};
+  args.spec_q_len = spec_q_len;
+  // Native unpacked speculative decode: query/out are ragged
+  // [total_q, num_heads_q, D] with max_seqlen_q == spec_q_len > 1 and
+  // per-request query lengths read directly from device cu_seqlens_q.
+  if (is_varlen && spec_q_len > 1 && max_seqlen_q == spec_q_len) {
+    num_heads_q *= spec_q_len;
+    args.unpacked_spec_q = true;
+    args.num_heads_q = num_heads_q;
+    args.max_queries = 1;
+    args.o_stride_seq = out.stride(0);
+    args.o_stride_heads = out.stride(1);
+    if (q_prepacked != nullptr) {
+      // Q was gathered on device into the packed per-sequence layout
+      // [batch, num_heads_kv * spec_q_len * hg, D]; the kernel reads it with
+      // plain block loads and keeps native output addressing.
+      args.query = q_prepacked->data_ptr();
+      args.q_stride_seq = q_prepacked->stride(0);
+      args.q_stride_heads = q_prepacked->stride(1);
+      args.q_prepacked = true;
+    }
+  }
+  // Attention-sink tokens only change what a sliding window can see; without
+  // a window every token is visible already.
+  TORCH_CHECK(num_sink_tokens >= 0, "num_sink_tokens must be >= 0");
+  args.num_sink_tokens = is_local ? num_sink_tokens : 0;
+  args.split_seq_major = split_seq_major;
 
   // For non-contiguous paged KV (e.g., cross-layer KV cache), enlarge
   // total_seqlen_k to cover the full physical extent for the 2D block
@@ -220,12 +439,12 @@ void cutlass_paged_decode_impl(
   }
 
   // Per-sequence adaptive split-K: use pre-computed splits_per_seq from Python
-  // if available. This avoids GPU→CPU sync and extra computation here.
+  // if available. This avoids GPU->CPU sync and extra computation here.
   if (splits_per_seq.has_value() && splits_per_seq->numel() > 0) {
     args.splits_per_seq = splits_per_seq->data_ptr<int>();
   }
 
-  // Per-sequence work_list for compact grid scheduling
+  // Per-sequence work_list for compact grid scheduling.
   if (work_list.has_value() && work_list->numel() > 0) {
     args.work_list = work_list->data_ptr<int>();
     args.total_wgs = work_list->size(0);  // [total_wgs, 4]
@@ -308,19 +527,83 @@ void cutlass_paged_decode_impl(
   // XE3 (bf16/fp16 and fp8 alike). Two _8 tiles per KV head re-read K/V once
   // but keep the reduction at 32 KB.
   //
-  // Exception: head_dim 256 with GQA ratio 9..16 and a block size that is a
-  // multiple of 64 uses decode_policy_q16_h256_p64 (an 8 x 256 accumulator per
-  // subgroup), which reads K/V once per KV head; its 16,256,64 tuples must be
-  // compiled. Full fp8 with an attention sink (bf16 output) keeps the 8-row
-  // tile: that 16-row kernel hangs the GPU. fp16 Q with an fp8 KV cache hangs
-  // on every 16-row tile, so it always uses the 8-row tile.
+  // Exception: head_dim 256 with more than 8 rows per KV head and a block size
+  // that is a multiple of 64 uses decode_policy_q16_h256_p64 (an 8 x 256
+  // accumulator per subgroup), whose work-groups each read K/V once for 16
+  // rows; its 16,256,64 tuples must be compiled. The rows are the GQA ratio,
+  // times spec_q_len for packed speculative decode: e.g. Qwen3.8 (24 Q / 4 KV
+  // heads) verifying 3 tokens packs 18 rows, which two 16-row work-groups
+  // decode 1.4-1.6x faster on average (up to 2.7x) than three 8-row ones on
+  // CRI. Full fp8 with an attention sink (bf16 output) keeps the
+  // 8-row tile: that 16-row kernel hangs the GPU. fp16 Q with an fp8 KV cache
+  // hangs on every 16-row tile, so it always uses the 8-row tile.
   const bool fp16_q_fp8_kv =
       is_fp8_kv && query.scalar_type() == at::ScalarType::Half;
-  if (head_case == 4 && num_q_group_size > 8 && num_q_group_size <= 16 &&
-      block_size % 64 == 0 && !(is_fp8_q && args.is_sink) && !fp16_q_fp8_kv) {
-    dispatch_by_page_size<_16>(block_size, head_case, queue, cuQKType, args);
-  } else if (
-      num_q_group_size <= 8 || args.head_size > HEAD_SIZE_LIMIT_3 ||
+  // Packed 32/64-row head_dim-128 tiles; see q32_q64_tile_eligible.
+  if (q32_q64_tile_eligible(
+          batch_size,
+          num_heads_kv,
+          max_seqlen_k,
+          args.head_size,
+          num_q_group_size,
+          block_size,
+          is_fp8_q,
+          fp16_q_fp8_kv,
+          args.is_causal,
+          args.is_local,
+          args.is_sink)) {
+    if (num_q_group_size <= 32) {
+      decode_policy_dispatch_func<
+          decode_policy_q32_h128_p64,
+          false,
+          false,
+          false>(queue, cuQKType, args);
+    } else {
+      decode_policy_dispatch_func<
+          decode_policy_q64_h128_p64,
+          false,
+          false,
+          false>(queue, cuQKType, args);
+    }
+    return;
+  }
+  // head_dim 129..256: see h256_decode_tile_rows.
+  if (head_case == 4) {
+    switch (h256_decode_tile_rows(
+        args.batch_size,
+        args.num_heads_k,
+        args.max_keys,
+        num_q_group_size,
+        block_size,
+        is_fp8_q,
+        fp16_q_fp8_kv,
+        args.is_causal,
+        args.is_local,
+        args.is_sink)) {
+      case 32:
+        decode_policy_dispatch_func<
+            decode_policy_q32_h256_p64,
+            false,
+            false,
+            false>(queue, cuQKType, args);
+        return;
+      case 64:
+        decode_policy_dispatch_func<
+            decode_policy_q64_h256_p64,
+            false,
+            false,
+            false>(queue, cuQKType, args);
+        return;
+      case 16:
+        dispatch_by_page_size<_16>(
+            block_size, head_case, queue, cuQKType, args);
+        return;
+      default:
+        dispatch_by_page_size<_8>(block_size, head_case, queue, cuQKType, args);
+        return;
+    }
+  }
+  if (num_q_group_size <= 8 || args.head_size > HEAD_SIZE_LIMIT_3 ||
       fp16_q_fp8_kv) {
     dispatch_by_page_size<_8>(block_size, head_case, queue, cuQKType, args);
   } else {
