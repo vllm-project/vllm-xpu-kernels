@@ -172,13 +172,19 @@ inline void check_writable_state(
       " rows must not overlap (row stride >= heads * dim * dim)");
 }
 
-// Half-open byte range that the elements of `t` may occupy.
+// Half-open byte range that the elements of `t` may occupy, or with
+// `skip_dim` those with index 0 along that dimension.
 inline std::pair<std::uintptr_t, std::uintptr_t>
-byte_span(const torch::Tensor& t) {
+byte_span(const torch::Tensor& t, int64_t skip_dim = -1) {
+  const auto sizes = t.sizes();
+  const auto strides = t.strides();
   int64_t low = 0;
   int64_t high = 0;
-  for (int64_t d = 0; d < t.dim(); ++d) {
-    const int64_t extent = (t.size(d) - 1) * t.stride(d);
+  for (int64_t d = 0; d < static_cast<int64_t>(sizes.size()); ++d) {
+    if (d == skip_dim) {
+      continue;
+    }
+    const int64_t extent = (sizes[d] - 1) * strides[d];
     (extent < 0 ? low : high) += extent;
   }
   const auto base = reinterpret_cast<std::uintptr_t>(t.data_ptr());
@@ -199,23 +205,24 @@ inline bool overlaps(const torch::Tensor& a, const torch::Tensor& b) {
 // byte stride are compared row by row, so views interleaved in one buffer (q,
 // k, v and raw_beta sliced out of a packed projection) are told apart.
 inline bool rows_overlap(const torch::Tensor& a, const torch::Tensor& b) {
-  if (a.numel() == 0 || b.numel() == 0) {
+  if (!overlaps(a, b)) {
     return false;
   }
   if (a.dim() < 2 || b.dim() < 2 || a.size(0) != 1 || b.size(0) != 1 ||
       a.size(1) != b.size(1) || a.size(1) < 2) {
-    return overlaps(a, b);
+    return true;
   }
   const int64_t stride = a.stride(1) * a.element_size();
   if (stride <= 0 || stride != b.stride(1) * b.element_size()) {
-    return overlaps(a, b);
+    return true;
   }
-  const auto row_a = byte_span(a.select(1, 0));
-  const auto row_b = byte_span(b.select(1, 0));
+  // Spans of the first rows, without materializing `select(1, 0)` views.
+  const auto row_a = byte_span(a, 1);
+  const auto row_b = byte_span(b, 1);
   const int64_t len_a = int64_t(row_a.second - row_a.first);
   const int64_t len_b = int64_t(row_b.second - row_b.first);
   if (len_a > stride || len_b > stride) {
-    return overlaps(a, b);
+    return true;
   }
   // Row t + m of b starts `shift + m * stride` bytes after row t of a; the
   // two overlap iff that lies in (-len_b, len_a), for |m| < T.
@@ -255,9 +262,17 @@ inline void check_disjoint(
     const torch::Tensor& written,
     const char* name,
     std::initializer_list<Named> others) {
+  if (written.numel() == 0) {
+    return;
+  }
+  const auto span = byte_span(written);
   for (const Named& other : others) {
+    if (other.t == nullptr || other.t->numel() == 0) {
+      continue;
+    }
+    const auto o = byte_span(*other.t);
     TORCH_CHECK(
-        other.t == nullptr || !overlaps(written, *other.t),
+        !(span.first < o.second && o.first < span.second),
         name,
         " must not overlap ",
         other.name);
