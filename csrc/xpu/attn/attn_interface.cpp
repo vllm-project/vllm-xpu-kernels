@@ -76,9 +76,6 @@ void cutlass_chunk_prefill_interface(
 #ifdef VLLM_XPU_ENABLE_XE3P
   else if (force_xe3p || vllm::xpu::is_xe3p_arch()) {
     TORCH_CHECK(
-        !bidir_range.has_value(),
-        "bidir_range is only supported by the XE2 chunk prefill kernel");
-    TORCH_CHECK(
         !dynamic_causal.has_value(),
         "dynamic_causal is not supported by the XE3P attention kernel");
     // Use XE3 cutlass kernel
@@ -106,7 +103,9 @@ void cutlass_chunk_prefill_interface(
         is_local,
         is_sink,
         softmax_lse,
-        is_prefill);
+        is_prefill,
+        bidir_range,
+        bidir_clamp);
   }
 #endif
   else {

@@ -372,6 +372,7 @@ def ref_paged_attn(query: torch.Tensor,
         attn = torch.einsum("qhd,khd->hqk", q, k).float()
         empty_mask = torch.ones(query_len, kv_len).to(attn.device)
         mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
+        # A query inside a bidirectional range also sees every key of the range.
         bidir_keep = None
         if bidir_range is not None:
             ranges = bidir_range[start_idx:start_idx + query_len].to(

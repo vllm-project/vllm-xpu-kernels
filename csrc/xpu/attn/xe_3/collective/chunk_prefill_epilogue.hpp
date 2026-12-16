@@ -43,6 +43,13 @@
 #include "cute/algorithm/tensor_algorithms.hpp"
 
 #include "flash_attention_v2/utils/mha_copy_slm.hpp"
+#include "csrc/xpu/attn/xe_3/collective/chunk_prefill_gqa.hpp"
+
+#ifdef __SYCL_DEVICE_ONLY__
+SYCL_EXTERNAL extern "C" void
+__builtin_IB_subgroup_setBlock2DAddressPayloadHeight(
+    int* addrPayload, int height_minus_one);
+#endif
 
 namespace cutlass::fmha::collective {
 // Arch-tagged inline namespace: gives these definitions a mangled name
@@ -192,15 +199,20 @@ class FMHAFwdEpilogue {
   CUTLASS_HOST_DEVICE
   FMHAFwdEpilogue(Params const&, SharedStorage& shared_) : shared(shared_) {}
 
-  template <bool SumIsReduced = false, typename QVCoord, typename FragSPRow>
+  template <
+      bool SumIsReduced = false,
+      bool GqaFused = false,
+      typename QVCoord,
+      typename FragSPRow>
   CUTLASS_DEVICE void operator()(
-      TensorO2D const& O,        // Global O tensor: (q,v)
+      TensorO2D const& O,        // Global O tensor: (q,v), or (group,v) heads
       FragA& tArA,               // O accumulator:   (q,v)
       FragARow& tA_max,          // Softmax row-wise max accumulator
       FragSPRow& tA_sum,         // Softmax row-wise partial sum (per-lane)
       QVCoord blk_qv,            // WG tile indices: (q,v)
       ElementSink const& tSink,  // Sink for current head
-      int thr_id) {              // Work-item ID
+      int thr_id,                // Work-item ID
+      GqaPackedRows const& gqa = {}) {  // Packed O rows when GqaFused
 
     using namespace cute;
     using ElementA = typename FragA::element_type;
@@ -224,7 +236,10 @@ class FMHAFwdEpilogue {
         rA_sum(i) += sycl::native::exp2(
             static_cast<ElementA>(tSink * kLog2e) - tA_max(i));
       }
-      rA_sum(i) = ElementA(1) / rA_sum(i);
+      // Fully-masked rows have a zero row sum; write 0 instead of 1/0 == inf
+      // so O == 0 instead of NaN (mirrors DecodeFwdEpilogue).
+      rA_sum(i) =
+          rA_sum(i) > ElementA(0) ? ElementA(1) / rA_sum(i) : ElementA(0);
     }
 
     // CUTLASS_PRAGMA_UNROLL
@@ -232,7 +247,10 @@ class FMHAFwdEpilogue {
     //   rA(i) *= broadcast<0>(rA_sum, rA, i);
 
     /* Tile output */
-    Tensor cO = make_identity_tensor(O.shape());       // (q,v)
+    // Fused tiles index packed rows over the (group, v) surface.
+    Tensor cO = make_identity_tensor(
+        GqaFused ? make_shape(gqa.group * gqa.positions, get<1>(O.shape()))
+                 : O.shape());                         // (q,v)
     Tensor gO = local_tile(cO, TileShapeO{}, blk_qv);  // (q,v)
 
     /* Prepare slices */
@@ -247,7 +265,12 @@ class FMHAFwdEpilogue {
     for (int i = 0; i < rA.size(); i++)
       rA(i) *= broadcast<0>(rA_sum, rA, i);
     cute::reorder(rA, tOrO);
-    copy(copy_o, tOrO, tOgO);
+    if constexpr (GqaFused) {
+      auto prepared_o = prepare_packed_row_payloads<true>(copy_o, tOgO, gqa);
+      copy(copy_o, prepared_o, tOrO);
+    } else {
+      copy(copy_o, tOrO, tOgO);
+    }
   }
 
   // Reduce k-blocks of A and A_sum across WG, if needed.

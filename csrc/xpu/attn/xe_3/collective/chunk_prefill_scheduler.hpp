@@ -43,7 +43,7 @@ namespace cutlass::fmha::kernel {
 // while leaving name lookup (cutlass::fmha::...) unchanged.
 inline namespace vllm_xpu_xe3 {
 
-template <bool Causal>
+template <bool Causal, bool QFastest = false>
 struct XeFHMAIndividualTileScheduler {
   struct Params {
     dim3 grid;
@@ -64,7 +64,7 @@ struct XeFHMAIndividualTileScheduler {
     using namespace cute;
 
     dim3 grid;
-    if constexpr (Causal) {
+    if constexpr (Causal && !QFastest) {
       grid = dim3(
           size(ceil_div(shape.head_size_vo, get<1>(tile_shape))),  // V
           size(shape.batch * shape.num_heads_q),                   // (h, b)
@@ -91,12 +91,18 @@ struct XeFHMAIndividualTileScheduler {
     using namespace cute;
 
     int head, idx_b;
-    if constexpr (Causal) {
+    if constexpr (Causal && !QFastest) {
       // Causal: (V, (h,b), Q)
       idx_b = BlockIdxY();
       params.divmod_num_heads(idx_b, head, idx_b);
       // Reverse Q dispatch order for causal
       int q_tile = params.grid.z - 1 - BlockIdxZ();
+      return make_coord(q_tile, BlockIdxX(), head, idx_b);
+    } else if constexpr (Causal) {
+      // (V, Q, (h,b)): a head's Q tiles run together, heaviest first.
+      idx_b = BlockIdxZ();
+      params.divmod_num_heads(idx_b, head, idx_b);
+      int q_tile = params.grid.y - 1 - BlockIdxY();
       return make_coord(q_tile, BlockIdxX(), head, idx_b);
     } else {
       // Non-causal: (V, Q, (h,b))
@@ -109,6 +115,75 @@ struct XeFHMAIndividualTileScheduler {
   CUTLASS_DEVICE
   XeFHMAIndividualTileScheduler& operator++() {
     valid_ = false;
+    return *this;
+  }
+};
+
+// Persistent tile scheduler (non-causal). One WG per resident slot, static
+// round-robin.
+struct XeFHMAPersistentTileScheduler {
+  static constexpr bool kPersistent = true;
+  struct Params {
+    int total_tiles;
+    int hw_threads;  // device HW threads at this GRF mode (0 = unknown)
+    int forced_wgs;  // VLLM_XPU_FMHA_PERSIST_WGS override (0 = auto)
+    int v_blocks;    // plain ints: FastDivmod lowers to llvm.umulh, which
+                     // llvm-spirv rejects here
+    int q_blocks;
+    int num_heads;
+  };
+  Params params;
+  int tile_ = 0;
+  int stride_ = 1;
+
+  CUTLASS_DEVICE
+  XeFHMAPersistentTileScheduler(Params const& params) : params(params) {
+    tile_ = int(BlockIdxX());
+    stride_ = int(GridDimX());
+  }
+
+  template <class ProblemShape, class TileShape>
+  static Params to_underlying_arguments(
+      ProblemShape const& shape,
+      KernelHardwareInfo hw_info,
+      TileShape const& tile_shape) {
+    using namespace cute;
+    int vb = size(ceil_div(shape.head_size_vo, get<1>(tile_shape)));
+    int qb = size(ceil_div(shape.seq_len_qo, get<0>(tile_shape)));
+    int hb = shape.batch * shape.num_heads_q;
+    int forced = 0;
+    if (const char* e = std::getenv("VLLM_XPU_FMHA_PERSIST_WGS"))
+      forced = std::atoi(e);
+    return Params{
+        vb * qb * hb, hw_info.sm_count, forced, vb, qb, shape.num_heads_q};
+  }
+
+  template <int Num_SGs>
+  static dim3 get_grid_shape(Params const& params) {
+    int resident = params.forced_wgs > 0   ? params.forced_wgs
+                   : params.hw_threads > 0 ? params.hw_threads / Num_SGs
+                                           : 64;
+    return dim3(cute::max(1, cute::min(params.total_tiles, resident)), 1, 1);
+  }
+
+  CUTLASS_DEVICE bool is_valid() { return tile_ < params.total_tiles; }
+  CUTLASS_DEVICE bool has_next() {
+    return tile_ + stride_ < params.total_tiles;
+  }
+
+  CUTLASS_DEVICE auto decode(int t) {
+    using namespace cute;
+    int v = t % params.v_blocks, rest = t / params.v_blocks;
+    int q = rest % params.q_blocks, hb = rest / params.q_blocks;
+    int h = hb % params.num_heads, b = hb / params.num_heads;
+    return make_coord(q, v, h, b);
+  }
+  CUTLASS_DEVICE auto get_block_coord() { return decode(tile_); }
+  CUTLASS_DEVICE auto get_next_block_coord() { return decode(tile_ + stride_); }
+
+  CUTLASS_DEVICE
+  XeFHMAPersistentTileScheduler& operator++() {
+    tile_ += stride_;
     return *this;
   }
 };
