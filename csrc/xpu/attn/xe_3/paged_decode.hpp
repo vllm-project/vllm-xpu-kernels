@@ -57,13 +57,16 @@ using decode_policy_q16_h128_p64 = decode_policy_qpacked_head<_16, _128, _64>;
 // q_len 3..4 x GQA 8): one 32-row work-group reads each K/V tile once for all
 // rows instead of two 16-row work-groups each streaming it. Subgroups are 4 (Q
 // rows) x 2 (KV slices), so each keeps an 8 x 128 accumulator and cross-SG
-// reduction SLM stays at 8 SGs x 8 x 128 x 4 B = 32 KB.
+// reduction SLM stays at 8 SGs x 8 x 128 x 4 B = 32 KB (both 16-bit Q and full
+// fp8).
 struct decode_policy_q32_h128_p64 : decode_policy_qpacked_head<_32, _128, _64> {
   using SubgroupLayoutQK = Layout<Shape<_4, _2, _1>>;
 };
 // head_dim 128, 33..64 rows per KV head (e.g. GQA 10 x q_len 4 or GQA 8 x
 // q_len 5..8): 8 subgroups each own 8 Q rows and the full 64-wide KV tile
-// (ReduceK = 1, no cross-SG SLM reduction, 0 KB SLM).
+// (ReduceK = 1, no cross-SG SLM reduction). Full fp8 uses it too, switching to
+// 4 subgroups of 16 Q rows on throughput-bound grids (split_q_rows); both
+// layouts keep ReduceK = 1 and 0 KB SLM.
 struct decode_policy_q64_h128_p64 : decode_policy_qpacked_head<_64, _128, _64> {
   using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
 };
@@ -80,8 +83,10 @@ struct decode_policy_q16_h256_p64 : decode_policy_qpacked_head<_16, _256, _64> {
 // head_dim 256, 17..32 rows per KV head (packed speculative decode, e.g.
 // Qwen3.8 24/4 q_len=3..4 or Qwen3.5/3.6 16/2 q_len=3..4): one 32-row
 // work-group reads each K/V tile once instead of two 16-row work-groups
-// re-reading K/V from DRAM. Subgroups are 4 (Q rows) x 4 (KV slices) = 16 SGs,
-// with per-a_tile multi-pass SLM reduction keeping SLM <= 34 KiB.
+// re-reading K/V from DRAM. Subgroups are 4 (Q rows) x 4 (KV slices) = 16 SGs
+// for 16-bit/FP8-KV (or 4 x 2 = 8 SGs for full fp8 via
+// fp8_decode_subgroup_layout_t), with per-a_tile multi-pass SLM reduction
+// keeping SLM <= 34 KiB (16-bit/FP8-KV) or <= 17 KiB (full fp8, 2 WGs/core).
 struct decode_policy_q32_h256_p64 : decode_policy_qpacked_head<_32, _256, _64> {
   using SubgroupLayoutQK = Layout<Shape<_4, _4, _1>>;
 };
@@ -824,18 +829,25 @@ struct PagedDecodeConfig {
 // kv_tile == 16 cannot reach K = 32 within a single tile; those policies are
 // rejected for fp8 by the kPVContract % 32 guard in the dispatch below, so the
 // (clamped) layout produced here is never instantiated for them.
-template <typename ShapeQK, typename SubgroupLayoutQK>
+template <typename ShapeQK, typename SubgroupLayoutQK, int QSplitOverride = 0>
 struct fp8_decode_subgroup_layout {
+  static constexpr int kQPacked = cute::size<0>(ShapeQK{});
   static constexpr int kKvTile = cute::size<1>(ShapeQK{});
-  static constexpr int kKvSplit = (kKvTile >= 32) ? (kKvTile / 32) : 1;
-  static constexpr int kQSplit = cute::size<0>(SubgroupLayoutQK{});
+  // Keep kKvSplit = 1 on 64-row tiles (64 KV tokens/SG = two 32-deep fp8 DPAS
+  // blocks) so ReduceK == 1 avoids a >= 64 KB cross-SG SLM allocation.
+  static constexpr int kKvSplit =
+      (kQPacked >= 64) ? 1 : ((kKvTile >= 32) ? (kKvTile / 32) : 1);
+  static constexpr int kQSplit =
+      (QSplitOverride > 0) ? QSplitOverride : cute::size<0>(SubgroupLayoutQK{});
   using type =
       cute::Layout<cute::Shape<cute::C<kQSplit>, cute::C<kKvSplit>, cute::_1>>;
 };
 
-template <typename ShapeQK, typename SubgroupLayoutQK>
-using fp8_decode_subgroup_layout_t =
-    typename fp8_decode_subgroup_layout<ShapeQK, SubgroupLayoutQK>::type;
+template <typename ShapeQK, typename SubgroupLayoutQK, int QSplitOverride = 0>
+using fp8_decode_subgroup_layout_t = typename fp8_decode_subgroup_layout<
+    ShapeQK,
+    SubgroupLayoutQK,
+    QSplitOverride>::type;
 
 // bf16 Q with an fp8 KV cache on 8-row-per-subgroup tuned tiles
 // (decode_policy_q16_h256_p64 and decode_policy_q8_h128_p64): fp8 -> bf16
@@ -1050,11 +1062,13 @@ void decode_policy_dispatch_impl(
         TORCH_CHECK(
             false,
             "Full fp8 paged_decode only supports head dimension 128 or 256.");
-      } else if constexpr (kQPacked > 16) {
-        // paged_decode_xe3.cpp runs the 32/64-row tiles for 16-bit Q only.
+      } else if constexpr (
+          kQPacked > 16 && kHeadDim != 128 &&
+          !(kHeadDim == 256 && (kQPacked == 32 || kQPacked == 64))) {
         TORCH_CHECK(
             false,
-            "Full fp8 paged_decode supports at most 16 rows per work-group.");
+            "Full fp8 > 16-row paged_decode only supports head dimension 128 "
+            "or 32/64x256.");
       } else {
         constexpr int kPVContract =
             cute::size<2>(typename decode_policy::ShapePV{});
@@ -1063,79 +1077,100 @@ void decode_policy_dispatch_impl(
               cuQKType.q_type == cuQKType.k_type,
               "Full fp8 paged_decode requires Q and K/V to share the same fp8 "
               "type (both e4m3 or both e5m2).");
+          // Full fp8 16/32/64x128 p64 without sink: adaptive 16-row-per-SG
+          // (throughput-bound grids) vs 8-row-per-SG (latency-bound grids,
+          // <= 4 work-groups per Xe core). On 64x128, kKvSplit = 1 (64 KV
+          // tokens = two 32-deep fp8 DPAS blocks per SG) keeps SLM at 0 KB.
+          // Instantiate the 16-row-per-SG kernel BEFORE the 8-row-per-SG
+          // kernel so IGC preserves identical register allocation on 16x128.
+          constexpr bool kCanSplitFp8QRows =
+              (kQPacked == 16 || kQPacked == 32 || kQPacked == 64) &&
+              kHeadDim == 128 && kPVContract == 64 &&
+              (kQPacked > 16 ||
+               cute::size<0>(typename decode_policy::SubgroupLayoutQK{}) ==
+                   1) &&
+              !Sink;
+          auto dispatch_fp8 = [&]<typename ElemFP8, typename ElemO>() {
+            if constexpr (kCanSplitFp8QRows) {
+              const auto dev = queue.get_device();
+              const int num_xe_cores =
+                  dev.get_info<sycl::ext::intel::info::device::gpu_slices>() *
+                  dev.get_info<sycl::ext::intel::info::device::
+                                   gpu_subslices_per_slice>();
+              const int64_t q_wgs =
+                  (args.num_heads_q / args.num_heads_k + kQPacked - 1) /
+                  kQPacked;
+              const int64_t z_wgs =
+                  (args.work_list != nullptr && args.total_wgs > 0)
+                      ? int64_t{args.total_wgs} * args.num_heads_k
+                      : int64_t{args.batch_size} * args.num_heads_k *
+                            std::max(args.num_kv_splits, 1);
+              if (!vllm::xpu::paged_decode_tuning::split_q_rows(
+                      q_wgs * z_wgs, num_xe_cores)) {
+                return PagedDecodeConfig<
+                    typename decode_policy::ShapeQK,
+                    typename decode_policy::ShapePV,
+                    typename decode_policy::ShapeOut,
+                    fp8_decode_subgroup_layout_t<
+                        typename decode_policy::ShapeQK,
+                        typename decode_policy::SubgroupLayoutQK,
+                        kQPacked / 16>,
+                    void,
+                    PipelineStages,
+                    Causal,
+                    Local,
+                    Sink,
+                    ElemFP8,
+                    ElemFP8,
+                    ElemFP8,
+                    ElemO>::kernel_dispatch(queue, args);
+              }
+              return PagedDecodeConfig<
+                  typename decode_policy::ShapeQK,
+                  typename decode_policy::ShapePV,
+                  typename decode_policy::ShapeOut,
+                  fp8_decode_subgroup_layout_t<
+                      typename decode_policy::ShapeQK,
+                      typename decode_policy::SubgroupLayoutQK,
+                      kQPacked / 8>,
+                  void,
+                  PipelineStages,
+                  Causal,
+                  Local,
+                  Sink,
+                  ElemFP8,
+                  ElemFP8,
+                  ElemFP8,
+                  ElemO>::kernel_dispatch(queue, args);
+            } else {
+              return PagedDecodeConfig<
+                  typename decode_policy::ShapeQK,
+                  typename decode_policy::ShapePV,
+                  typename decode_policy::ShapeOut,
+                  fp8_decode_subgroup_layout_t<
+                      typename decode_policy::ShapeQK,
+                      typename decode_policy::SubgroupLayoutQK>,
+                  void,
+                  PipelineStages,
+                  Causal,
+                  Local,
+                  Sink,
+                  ElemFP8,
+                  ElemFP8,
+                  ElemFP8,
+                  ElemO>::kernel_dispatch(queue, args);
+            }
+          };
           if (cuQKType.q_type == CutlassDType::float8_e4m3) {
             if (cuQKType.o_type == CutlassDType::half) {
-              return PagedDecodeConfig<
-                  typename decode_policy::ShapeQK,
-                  typename decode_policy::ShapePV,
-                  typename decode_policy::ShapeOut,
-                  fp8_decode_subgroup_layout_t<
-                      typename decode_policy::ShapeQK,
-                      typename decode_policy::SubgroupLayoutQK>,
-                  void,
-                  PipelineStages,
-                  Causal,
-                  Local,
-                  Sink,
-                  float_e4m3_t,
-                  float_e4m3_t,
-                  float_e4m3_t,
-                  half_t>::kernel_dispatch(queue, args);
-            } else {
-              return PagedDecodeConfig<
-                  typename decode_policy::ShapeQK,
-                  typename decode_policy::ShapePV,
-                  typename decode_policy::ShapeOut,
-                  fp8_decode_subgroup_layout_t<
-                      typename decode_policy::ShapeQK,
-                      typename decode_policy::SubgroupLayoutQK>,
-                  void,
-                  PipelineStages,
-                  Causal,
-                  Local,
-                  Sink,
-                  float_e4m3_t,
-                  float_e4m3_t,
-                  float_e4m3_t,
-                  bfloat16_t>::kernel_dispatch(queue, args);
+              return dispatch_fp8.template operator()<float_e4m3_t, half_t>();
             }
-          } else {  // float8_e5m2
-            if (cuQKType.o_type == CutlassDType::half) {
-              return PagedDecodeConfig<
-                  typename decode_policy::ShapeQK,
-                  typename decode_policy::ShapePV,
-                  typename decode_policy::ShapeOut,
-                  fp8_decode_subgroup_layout_t<
-                      typename decode_policy::ShapeQK,
-                      typename decode_policy::SubgroupLayoutQK>,
-                  void,
-                  PipelineStages,
-                  Causal,
-                  Local,
-                  Sink,
-                  float_e5m2_t,
-                  float_e5m2_t,
-                  float_e5m2_t,
-                  half_t>::kernel_dispatch(queue, args);
-            } else {
-              return PagedDecodeConfig<
-                  typename decode_policy::ShapeQK,
-                  typename decode_policy::ShapePV,
-                  typename decode_policy::ShapeOut,
-                  fp8_decode_subgroup_layout_t<
-                      typename decode_policy::ShapeQK,
-                      typename decode_policy::SubgroupLayoutQK>,
-                  void,
-                  PipelineStages,
-                  Causal,
-                  Local,
-                  Sink,
-                  float_e5m2_t,
-                  float_e5m2_t,
-                  float_e5m2_t,
-                  bfloat16_t>::kernel_dispatch(queue, args);
-            }
+            return dispatch_fp8.template operator()<float_e4m3_t, bfloat16_t>();
           }
+          if (cuQKType.o_type == CutlassDType::half) {
+            return dispatch_fp8.template operator()<float_e5m2_t, half_t>();
+          }
+          return dispatch_fp8.template operator()<float_e5m2_t, bfloat16_t>();
         } else {
           TORCH_CHECK(
               false,

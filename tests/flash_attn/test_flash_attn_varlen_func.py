@@ -3513,6 +3513,29 @@ GQA_FUSED_HEAD256_CASES = [
 ]
 
 
+def _paged_decode_tile_rows(
+    batch: int,
+    heads: int,
+    key_cache: torch.Tensor,
+    max_seqlen_k: int,
+    q_dtype: torch.dtype = torch.float8_e4m3fn,
+):
+    """Rows per work-group of the head_dim-256 decode tile the XE3P dispatch
+    launches (csrc/xpu/attn/xe_3/paged_decode_xe3.cpp h256_decode_tile_rows),
+    or None if this build has no tile query."""
+    op = getattr(torch.ops._vllm_fa2_C, "get_paged_decode_tile_rows", None)
+    if op is None:
+        return None
+    q = torch.empty(
+        batch,
+        heads,
+        key_cache.size(-1),
+        dtype=torch.bfloat16,
+        device=key_cache.device,
+    ).to(q_dtype)
+    return int(op(q, key_cache, max_seqlen_k))
+
+
 def _ref_ragged_active(query, key_cache, value_cache, query_lens, kv_lens,
                        block_tables, scale, window_size, dtype,
                        sink=None, q_descale=None, k_descale=None,
@@ -4396,7 +4419,7 @@ def test_decode_paged_kv_count_only_splits_per_seq(
 # 33..64 rows on the 64-row tile decode_policy_q64_h256_p64, each in one
 # work-group. Covers 16-bit and fp8 KV with a 16-bit query, short and split-K
 # lengths, and the hybrid-model block sizes (1088 for 16-bit KV, 2176 for fp8
-# KV). A sink keeps the 16-row tile and is checked as well.
+# KV). A sink and full fp8 keep the 16-row tile and are checked as well.
 # Requires the 32,256,64 and 64,256,64 tuples of paged_decode_default.conf.
 @pytest.mark.parametrize("q_len", [3, 4, 5, 8])
 @pytest.mark.parametrize("kv_lens", [[1328, 18, 463], [5000] * 8])
@@ -4405,6 +4428,7 @@ def test_decode_paged_kv_count_only_splits_per_seq(
     (False, False, False),
     (True, False, False),
     (False, False, True),
+    (True, True, False),
 ])
 @torch.inference_mode()
 def test_spec_decode_packed_hd256_32_64row(
@@ -4620,11 +4644,152 @@ def test_spec_decode_split_seq_major_padded(
     torch.xpu.empty_cache()
 
 
+# fp8 query + fp8 KV through the speculative-decoding fast path: q_descale must
+# reach the kernel on both the packed and the expanded variants, and the output
+# defaults to fp16 like varlen_fwd.
+@pytest.mark.parametrize("q_len", [2, 4, 8])
+@pytest.mark.parametrize("num_heads", [(8, 2), (16, 1), (16, 2)])
+@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("packed", [True, False])
+@torch.inference_mode()
+def test_spec_decode_fp8_query(
+    q_len: int,
+    num_heads: tuple[int, int],
+    head_size: int,
+    packed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    # Only the XE3 paged decode kernel takes q_scale; XE2 rejects fp8 Q.
+    if not fai._spec_decode_packed_supported(0):
+        pytest.skip("fp8 query spec decode needs CRI / NVL_P")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", packed)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(463)
+
+    kv_lens = [1328, 18, 463]
+    num_seqs = len(kv_lens)
+    query_lens = [q_len] * num_seqs
+    num_query_heads, num_kv_heads = num_heads
+    # (16, 2) at head_size 256 and q_len 4 / 8 packs 32 / 64 rows per KV head
+    # (Qwen3.5/3.6 MTP verify): the full-fp8 32/64-row tiles.
+    block_size, num_blocks = 64, 2048
+    dtype, fp8 = torch.bfloat16, torch.float8_e4m3fn
+    max_kv_len = max(kv_lens)
+    scale = head_size**-0.5
+
+    query = torch.randn(
+        sum(query_lens), num_query_heads, head_size, dtype=dtype) * 4
+    key_cache = torch.randn(num_blocks,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    # Non-unit descales so a dropped q_descale is caught.
+    q_descale = (query.abs().max() / 200).float()
+    k_descale = (key_cache.abs().max() / 200).float()
+    v_descale = (value_cache.abs().max() / 200).float()
+    q_fp8 = (query / q_descale).to(fp8)
+    k_fp8 = (key_cache / k_descale).to(fp8)
+    v_fp8 = (value_cache / v_descale).to(fp8)
+
+    cu_query_lens = torch.tensor([0] + query_lens,
+                                 dtype=torch.int32).cumsum(dim=0,
+                                                           dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    max_num_blocks_per_seq = (max_kv_len + block_size - 1) // block_size
+    block_tables = torch.randint(0,
+                                 num_blocks,
+                                 (num_seqs, max_num_blocks_per_seq),
+                                 dtype=torch.int32)
+    scale_shape = (num_seqs, num_kv_heads)
+
+    calls = {"spec": 0, "packed": 0}
+    orig_spec = fai._spec_decode_varlen_fwd
+    orig_packed = fai._spec_decode_packed_varlen_fwd
+
+    def _spec(*args, **kwargs):
+        calls["spec"] += 1
+        return orig_spec(*args, **kwargs)
+
+    def _packed(*args, **kwargs):
+        calls["packed"] += 1
+        return orig_packed(*args, **kwargs)
+
+    monkeypatch.setattr(fai, "_spec_decode_varlen_fwd", _spec)
+    monkeypatch.setattr(fai, "_spec_decode_packed_varlen_fwd", _packed)
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("spec-decode fast path fell back to the "
+                             "PyTorch reference attention")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+
+    output = flash_attn_varlen_func(q_fp8,
+                                    k_fp8,
+                                    v_fp8,
+                                    q_len,
+                                    cu_query_lens,
+                                    max_kv_len,
+                                    seqused_k=seq_k,
+                                    q_descale=q_descale.expand(scale_shape),
+                                    k_descale=k_descale.expand(scale_shape),
+                                    v_descale=v_descale.expand(scale_shape),
+                                    softmax_scale=scale,
+                                    causal=True,
+                                    block_table=block_tables)
+    assert calls["spec"] == 1, "speculative-decode fast path was not taken"
+    assert calls["packed"] == (1 if packed else 0)
+    assert output.dtype == torch.float16
+    if packed and head_size == 256:
+        # The packed call folds q_len into the heads: rows per KV head are
+        # (Hq / Hkv) * q_len. 17..32 / 33..64 rows must run on the 32 / 64-row
+        # tile (one work-group per KV head), not ceil(rows / 16) 16-row ones.
+        rows = num_query_heads // num_kv_heads * q_len
+        if 32 < rows <= 64:
+            want = 64
+        elif 16 < rows <= 32:
+            want = 32
+        else:  # > 64 rows run as ceil(rows / 16) 16-row work-groups
+            want = 16 if rows > 8 else 8
+        got = _paged_decode_tile_rows(num_seqs, num_query_heads * q_len,
+                                      k_fp8, max_kv_len)
+        if got is not None:
+            assert got == want, (rows, got, want)
+
+    ref_output = ref_paged_attn(query=q_fp8,
+                                key_cache=k_fp8,
+                                value_cache=v_fp8,
+                                query_lens=query_lens,
+                                kv_lens=kv_lens,
+                                block_tables=block_tables,
+                                scale=scale,
+                                casual=True,
+                                is_paged=True,
+                                q_descale=q_descale,
+                                k_descale=k_descale,
+                                v_descale=v_descale,
+                                window_size_left=-1,
+                                window_size_right=-1,
+                                is_fp8kv=True,
+                                is_fp8_query=True,
+                                dtype=dtype)
+    # Tolerance as in the fp8-query varlen test: the kernel also rounds P.
+    torch.testing.assert_close(output.to(dtype),
+                               ref_output,
+                               atol=1e-1,
+                               rtol=1e-1)
+    torch.xpu.empty_cache()
+
+
 # Packed speculative decode at head_dim 256 with more than 16 rows per KV head:
 # Qwen3.8 (24 Q / 4 KV heads) verifying 2 or 3 draft tokens packs 18 or 24
 # rows, which run on the 16-row tile decode_policy_q16_h256_p64 in two
 # work-groups. Covers 16-bit and fp8 KV with a 16-bit query
-# (with and without a sink), short and split-K lengths, and the
+# (with and without a sink), full fp8, short and split-K lengths, and the
 # hybrid-model block size. Requires the 16,256,64 tuples of
 # paged_decode_default.conf.
 @pytest.mark.parametrize("q_len", [3, 4])
@@ -4635,6 +4800,7 @@ def test_spec_decode_split_seq_major_padded(
     (False, False, True),
     (True, False, False),
     (True, False, True),
+    (True, True, False),
 ])
 @torch.inference_mode()
 def test_spec_decode_packed_hd256_16row(
@@ -5091,6 +5257,123 @@ def test_decode_paged_kv_large_batch_offsets(
     torch.xpu.empty_cache()
 
 
+# Full fp8 head_dim 256 with 33..64 packed rows per KV head (Qwen3.5/3.6 16 Q /
+# 2 KV heads, q_len 5..8) runs on the 64-row tile, except tiny grids (batch *
+# Hkv <= 2 at >= 32K tokens), which keep the 16-row tile so the 32-split cap
+# does not starve the Xe cores. Both sides of the guard must select the
+# expected tile and match the reference.
+@pytest.mark.parametrize(
+    "batch,kv_len,want_rows",
+    [
+        (1, 40000, 16),  # 1 x 2 KV heads, >= 32K: starved -> 16-row tile
+        (1, 32767, 64),  # just below the length threshold
+        (2, 40000, 64),  # 2 x 2 KV heads > 2 -> 64-row tile
+    ],
+)
+@pytest.mark.parametrize("q_len", [6, 8])
+@torch.inference_mode()
+def test_spec_decode_fp8_query_hd256_64row_starved_grid(
+    batch: int,
+    kv_len: int,
+    want_rows: int,
+    q_len: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if not fai._spec_decode_packed_supported(0):
+        pytest.skip("fp8 query spec decode needs CRI / NVL_P")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", True)
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to reference attention")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    calls = {"packed": 0}
+    orig_packed = fai._spec_decode_packed_varlen_fwd
+
+    def _packed(*args, **kwargs):
+        calls["packed"] += 1
+        return orig_packed(*args, **kwargs)
+
+    monkeypatch.setattr(fai, "_spec_decode_packed_varlen_fwd", _packed)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(6464)
+
+    num_query_heads, num_kv_heads, head_size, block_size = 16, 2, 256, 64
+    dtype, fp8 = torch.bfloat16, torch.float8_e4m3fn
+    blocks_per_seq = (kv_len + block_size - 1) // block_size
+    num_blocks = batch * blocks_per_seq + 1
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=dtype
+    )
+    value_cache = torch.randn_like(key_cache)
+    query = (
+        torch.randn(batch * q_len, num_query_heads, head_size, dtype=dtype) * 4
+    )
+    q_descale = (query.abs().max() / 200).float()
+    k_descale = (key_cache.abs().max() / 200).float()
+    v_descale = (value_cache.abs().max() / 200).float()
+    q_fp8 = (query / q_descale).to(fp8)
+    k_fp8 = (key_cache / k_descale).to(fp8)
+    v_fp8 = (value_cache / v_descale).to(fp8)
+    del query, key_cache, value_cache
+
+    got = _paged_decode_tile_rows(batch, num_query_heads * q_len, k_fp8, kv_len)
+    if got is None:
+        pytest.skip("this build has no get_paged_decode_tile_rows query")
+    assert got == want_rows, (batch, kv_len, q_len, got, want_rows)
+
+    block_tables = torch.randperm(num_blocks - 1, dtype=torch.int32)[
+        : batch * blocks_per_seq
+    ].view(batch, blocks_per_seq)
+    cu_query_lens = torch.arange(0, batch * q_len + 1, q_len, dtype=torch.int32)
+    kv_lens = [kv_len] * batch
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    scale = head_size**-0.5
+    scale_shape = (batch, num_kv_heads)
+    output = flash_attn_varlen_func(
+        q_fp8,
+        k_fp8,
+        v_fp8,
+        q_len,
+        cu_query_lens,
+        kv_len,
+        seqused_k=seq_k,
+        q_descale=q_descale.expand(scale_shape),
+        k_descale=k_descale.expand(scale_shape),
+        v_descale=v_descale.expand(scale_shape),
+        softmax_scale=scale,
+        causal=True,
+        block_table=block_tables,
+    )
+    assert calls["packed"] == 1, "packed spec-decode path was not taken"
+    ref_output = ref_paged_attn(
+        query=q_fp8,
+        key_cache=k_fp8,
+        value_cache=v_fp8,
+        query_lens=[q_len] * batch,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        casual=True,
+        is_paged=True,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        window_size_left=-1,
+        window_size_right=-1,
+        is_fp8kv=True,
+        is_fp8_query=True,
+        dtype=dtype,
+    )
+    torch.testing.assert_close(
+        output.to(dtype), ref_output, atol=1.5e-1, rtol=1.5e-1
+    )
+    torch.xpu.empty_cache()
+
+
 @pytest.mark.parametrize(
     "packed,window_size,route",
     [
@@ -5106,6 +5389,7 @@ def test_decode_paged_kv_large_batch_offsets(
     ("bf16", False),
     ("fp8kv", False),
     ("fp8kv", True),
+    ("fp8", False),
 ])
 @pytest.mark.parametrize("kv_mode", ["short_sp1", "long_sp_gt1"])
 @torch.inference_mode()
@@ -5664,3 +5948,88 @@ def test_paged_kv_block_table_row_view(
     if spec_decode:
         assert calls["packed"] == 2, "packed spec-decode path was not taken"
     torch.testing.assert_close(outs[0], outs[1], atol=0, rtol=0)
+
+
+# Full fp8 chunk prefill on a paged K/V pool taller than one 2D block-load
+# surface (2^24 rows). With the heads of a page stored one after another
+# (vLLM's LBHNC layout, which the KV offload connector selects) a page spans
+# block_size * num_kv_heads rows, so Qwen3.5/3.6 (2 KV heads, head_size 256,
+# block 2176) crosses 2^24 rows at about 3,860 pages. The output must match
+# the same K/V stored token-major (LBNHC).
+@pytest.mark.parametrize("q_lens,kv_lens,with_q_descale", [
+    ([512], [6500], True),
+    ([512], [6500], False),  # no q_descale: identity query scale
+    ([1, 4, 1, 4], [9000, 20000, 3000, 40000], True),
+])
+@torch.inference_mode()
+def test_fp8_query_tall_paged_kv_surface(q_lens: list[int], kv_lens: list[int],
+                                         with_q_descale: bool) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if not fai._spec_decode_packed_supported(0):
+        pytest.skip("full fp8 attention needs CRI / NVL_P")
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(1 << 24)
+    num_heads_q, num_kv_heads, head_size, block_size = 16, 2, 256, 2176
+    num_blocks = 3900
+    # The two fp8 pools (LBHNC and its LBNHC copy) dominate memory; the pool
+    # is filled in 256-page chunks, so the bf16 staging adds ~2.3 GB.
+    need = num_blocks * block_size * num_kv_heads * 2 * head_size
+    chunk = 256
+    staging = 2 * 2 * chunk * block_size * num_kv_heads * 2 * head_size
+    free, _ = torch.xpu.mem_get_info()
+    if free < 2.2 * need + staging:
+        pytest.skip("not enough device memory for a 2^24-row K/V pool")
+    fp8 = torch.float8_e4m3fn
+    # Physical [blocks, heads, tokens, 2 * head_size] (LBHNC), K and V packed.
+    hnc = torch.empty(num_blocks, num_kv_heads, block_size, 2 * head_size,
+                      dtype=fp8)
+    for b0 in range(0, num_blocks, chunk):
+        b1 = min(num_blocks, b0 + chunk)
+        hnc[b0:b1] = (torch.randn(b1 - b0, num_kv_heads, block_size,
+                                  2 * head_size, dtype=torch.bfloat16) *
+                      0.5).to(fp8)
+    nhc = hnc.transpose(1, 2).contiguous()
+    k_hnc, v_hnc = hnc.transpose(1, 2).split(head_size, dim=-1)
+    k_nhc, v_nhc = nhc.split(head_size, dim=-1)
+    assert k_hnc.stride(2) == block_size * 2 * head_size
+    num_seqs = len(q_lens)
+    nbs = [(k + block_size - 1) // block_size for k in kv_lens]
+    # Use the top pages, which lie past row 2^24 of the LBHNC surface.
+    pages = torch.arange(num_blocks - 1, num_blocks - 1 - sum(nbs), -1,
+                         dtype=torch.int32)
+    block_table = torch.zeros(num_seqs, max(nbs), dtype=torch.int32)
+    o = 0
+    for i, nb in enumerate(nbs):
+        block_table[i, :nb] = pages[o:o + nb]
+        o += nb
+    cu_q = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(
+        0, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    query = torch.randn(sum(q_lens), num_heads_q, head_size,
+                        dtype=torch.bfloat16)
+    q_descale = (query.abs().max() / 200).float() if with_q_descale else None
+    q_fp8 = (query / q_descale).to(fp8) if with_q_descale else (
+        query.clamp(-400, 400).to(fp8))
+    ones = torch.ones((), dtype=torch.float32)
+    shape = (num_seqs, num_kv_heads)
+    outs = []
+    for k, v in ((k_nhc, v_nhc), (k_hnc, v_hnc)):
+        outs.append(
+            flash_attn_varlen_func(q_fp8,
+                                   k,
+                                   v,
+                                   max(q_lens),
+                                   cu_q,
+                                   max(kv_lens),
+                                   seqused_k=seq_k,
+                                   q_descale=(q_descale.expand(shape)
+                                              if with_q_descale else None),
+                                   k_descale=ones.expand(shape),
+                                   v_descale=ones.expand(shape),
+                                   softmax_scale=head_size**-0.5,
+                                   causal=True,
+                                   block_table=block_table).float())
+    torch.testing.assert_close(outs[1], outs[0], atol=2e-2, rtol=2e-2)
+    torch.xpu.empty_cache()
