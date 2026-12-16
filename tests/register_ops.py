@@ -821,6 +821,14 @@ def xpu_host_unregister(ptr: int) -> bool:
     return torch.ops._C.xpu_host_unregister(ptr)
 
 
+def xpu_host_alloc(n_bytes: int) -> torch.Tensor:
+    """Allocate exactly n_bytes of USM host memory as a uint8 CPU tensor.
+
+    Kernels can read it directly. It is freed, after waiting for the device,
+    when the last tensor referencing it goes away."""
+    return torch.ops._C.xpu_host_alloc(n_bytes)
+
+
 def topk_sigmoid(topk_weights: torch.Tensor, topk_ids: torch.Tensor,
                  token_expert_indices: torch.Tensor,
                  gating_output: torch.Tensor, renormalize: bool,
