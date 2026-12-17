@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import mmap
 import os
 
@@ -21,6 +22,9 @@ MINI_PYTEST_PARAMS = {
         "device": ["xpu:0"],
     },
     "test_host_register_beyond_max_alloc_size": {
+        "device": ["xpu:0"],
+    },
+    "test_host_register_opts_out_of_numa_balancing": {
         "device": ["xpu:0"],
     },
     "test_host_register_rejects_unaligned": {
@@ -47,6 +51,31 @@ def _force_cpu_default_device():
     yield
     torch.set_default_device(original)
 
+
+def _private_mmap(n_bytes: int) -> mmap.mmap:
+    """Private anonymous memory, like vLLM's CPU KV pools.
+
+    NUMA balancing skips the shared mapping mmap.mmap(-1, n) creates.
+    """
+    return mmap.mmap(-1, n_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+
+
+_MPOL_DEFAULT, _MPOL_LOCAL, _MPOL_F_ADDR = 0, 4, 2
+_SYS_GET_MEMPOLICY, _SYS_MBIND = 239, 237  # x86_64
+
+
+def _syscall(*args) -> int:
+    libc = ctypes.CDLL(None, use_errno=True)
+    return 0 if libc.syscall(*args) == 0 else ctypes.get_errno()
+
+
+def _mem_policy(addr: int) -> int:
+    mode = ctypes.c_int()
+    assert _syscall(_SYS_GET_MEMPOLICY, ctypes.byref(mode), None,
+                    ctypes.c_ulong(0), ctypes.c_void_p(addr),
+                    ctypes.c_ulong(_MPOL_F_ADDR)) == 0
+    return mode.value
+
 @pytest.mark.parametrize("device", ["xpu:0"])
 def test_host_register_mmap_roundtrip(device: str) -> None:
     """Registered mmap memory must still transfer correct bytes.
@@ -60,7 +89,7 @@ def test_host_register_mmap_roundtrip(device: str) -> None:
 
     torch.xpu.set_device(device)
 
-    with mmap.mmap(-1, total) as region:
+    with _private_mmap(total) as region:
         host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
         host_ptr = host.data_ptr()
 
@@ -114,7 +143,7 @@ def test_host_register_mmap_kernel_read(device: str) -> None:
 
     torch.xpu.set_device(device)
 
-    with mmap.mmap(-1, total) as region:
+    with _private_mmap(total) as region:
         host = torch.frombuffer(memoryview(region),
                                 dtype=torch.uint8).view(host_rows, row_width)
         host.copy_(
@@ -152,7 +181,7 @@ def test_host_register_beyond_max_alloc_size(device: str) -> None:
     if os.sysconf("SC_AVPHYS_PAGES") * page < 2 * total:
         pytest.skip("not enough free host memory to pin the range")
 
-    with mmap.mmap(-1, total) as region:
+    with _private_mmap(total) as region:
         host = torch.frombuffer(memoryview(region),
                                 dtype=torch.uint8).view(-1, row_width)
         rows = torch.arange(host.shape[0] - 16, host.shape[0])
@@ -164,6 +193,33 @@ def test_host_register_beyond_max_alloc_size(device: str) -> None:
         finally:
             assert ops.xpu_host_unregister(host.data_ptr())
             del host
+
+
+@pytest.mark.skipif(os.uname().machine != "x86_64",
+                    reason="uses x86_64 syscall numbers")
+@pytest.mark.parametrize("device", ["xpu:0"])
+def test_host_register_opts_out_of_numa_balancing(device: str) -> None:
+    """The driver bans the device's VM when NUMA balancing keeps invalidating
+    a registered range, so the range carries an explicit NUMA policy until its
+    last unregister."""
+    torch.xpu.set_device(device)
+    with _private_mmap(8192) as region:
+        buf = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = buf.data_ptr()
+        if _syscall(_SYS_MBIND, ctypes.c_void_p(base), ctypes.c_ulong(8192),
+                    _MPOL_DEFAULT, None, ctypes.c_ulong(0), 0) != 0:
+            del buf
+            pytest.skip("mbind is not permitted")
+        assert _mem_policy(base) == _MPOL_DEFAULT
+        assert ops.xpu_host_register(base, 8192)
+        try:
+            assert ops.xpu_host_register(base, 8192)
+            assert ops.xpu_host_unregister(base)
+            assert _mem_policy(base) == _MPOL_LOCAL
+        finally:
+            assert ops.xpu_host_unregister(base)
+        assert _mem_policy(base) == _MPOL_DEFAULT
+        del buf
 
 
 @pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPUs")

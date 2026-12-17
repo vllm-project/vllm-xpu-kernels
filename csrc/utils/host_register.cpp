@@ -1,9 +1,12 @@
 #include <level_zero/ze_api.h>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <linux/mempolicy.h>
 #include <sycl/sycl.hpp>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -92,6 +95,17 @@ bool unregisterChunks(uintptr_t p, size_t n_bytes, const sycl::device& dev) {
   return ok;
 }
 
+// Registered ranges are userptr mappings that the driver rebinds whenever the
+// kernel invalidates them. NUMA balancing keeps invalidating private anonymous
+// memory, and a rebind that keeps failing bans the device's VM (DEVICE_LOST).
+// An explicit MPOL_LOCAL policy places pages like the default one but takes
+// the range out of NUMA balancing.
+void setMemPolicy(uintptr_t p, size_t n_bytes, int mode) {
+  if (syscall(SYS_mbind, p, n_bytes, mode, nullptr, 0, 0) != 0) {
+    TORCH_WARN("xpu_host_register: mbind failed (errno ", errno, ")");
+  }
+}
+
 const std::pair<const uintptr_t, Registration>*
 findContaining(const RangeMap& ranges, uintptr_t p) {
   auto it = ranges.upper_bound(p);
@@ -136,6 +150,7 @@ bool hostRegister(void* ptr, size_t n_bytes) {
   }
   const size_t chunk = chunkBytes(dev);
   size_t done = 0;
+  setMemPolicy(p, n_bytes, MPOL_LOCAL);
   try {
     const auto& ctx = deviceContext(dev);
     for (; done < n_bytes; done += chunk) {
@@ -147,6 +162,7 @@ bool hostRegister(void* ptr, size_t n_bytes) {
   } catch (const sycl::exception& e) {
     TORCH_WARN("register_host_memory failed (", e.what(), ")");
     if (done > 0) unregisterChunks(p, done, dev);
+    setMemPolicy(p, n_bytes, MPOL_DEFAULT);
     return false;
   }
   ranges.emplace(p, Registration{n_bytes, dev, 1});
@@ -166,6 +182,7 @@ bool hostUnregister(void* ptr) {
     return true;
   }
   const bool ok = unregisterChunks(p, it->second.n_bytes, it->second.device);
+  setMemPolicy(p, it->second.n_bytes, MPOL_DEFAULT);
   // Erase even on failure: the range is no longer wholly registered.
   ranges.erase(it);
   return ok;
