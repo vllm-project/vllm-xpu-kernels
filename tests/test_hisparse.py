@@ -64,6 +64,8 @@ def ref_resolve_residency(a):
         state = req
         if rsi is not None:
             state = rsi[req] if 0 <= req < len(rsi) else -1
+        if state >= len(dgi):
+            state = -1
         if state < 0:
             hot[first] = [-1] * top_k
             valid[first] = 0
@@ -234,6 +236,62 @@ def test_hisparse_resolve_residency(seed, use_requests, corrupt_lru):
             f"step {step}: stats"
 
 
+def test_hisparse_resolve_residency_state_out_of_range():
+    # A request mapped past the allocated state rows has no hot-buffer region:
+    # its rows resolve to nothing instead of indexing past
+    # device_global_indices and lru_slots.
+    top_k, hot_size, hbs, att_stride = 8, 16, 8, 8
+    num_states, host_rows = 2, 64 * hbs
+    sbt = [[1, 2], [3, 4], [5, 6]]
+    rbt = [[0, 0] for _ in range(num_states)]
+    hbt = [[1, 2], [3, 4], [5, 6]]
+    rsi = [1, num_states, 0]  # request 1 maps past the state rows
+    rid = [0, 1, 1, 2]
+    gi = [list(range(top_k)) for _ in rid]
+    dgi = [[-1] * hot_size for _ in range(num_states)]
+    lru = [list(range(hot_size)) for _ in range(num_states)]
+    num_rows = len(rid)
+    a = dict(gi=gi, hbt=hbt, dgi=dgi, lru=lru, hbs=hbs, abs=att_stride,
+             rid=rid, rsi=rsi, nvr=None, sbt=sbt, rbt=rbt, sbs=hbs, rbs=hbs,
+             host_rows=host_rows, max_union=hot_size,
+             sh=[-7] * (num_rows * top_k), sd=[-7] * (num_rows * top_k))
+    hot, att, valid, swap_counts, _ = ref_resolve_residency(a)
+    assert hot[1] == hot[2] == [-1] * top_k
+
+    def t(x, dtype=torch.int32):
+        return torch.tensor(x, dtype=dtype, device=DEVICE)
+
+    # Over-allocate the state tables and pass views of the first rows, so an
+    # out-of-bounds state row would land in the canary rows.
+    dgi_full = t([[-1] * hot_size] * (num_states + 2))
+    lru_full = torch.full((num_states + 2, hot_size), 1234, dtype=torch.int16,
+                          device=DEVICE)
+    dgi_t, lru_t = dgi_full[:num_states], lru_full[:num_states]
+    lru_t.copy_(torch.arange(hot_size, dtype=torch.int16))
+    hot_t = t([[0] * top_k] * num_rows)
+    att_t = t([[0] * top_k] * num_rows)
+    valid_t = t([0] * num_rows)
+    sh_t = t([[-7] * top_k] * num_rows)
+    sd_t = t([[-7] * top_k] * num_rows)
+    sc_t = t([0] * num_rows)
+    OPS.hisparse_resolve_residency(
+        torch.zeros(host_rows, 32, dtype=torch.bfloat16),
+        torch.zeros(8, hbs, 32, dtype=torch.bfloat16, device=DEVICE), t(hbt),
+        t(gi), hot_t, dgi_t, lru_t, t(rsi), hot_size, hot_size, None, att_t,
+        att_stride, t(rid), t(sbt), hbs, valid_t, sh_t, sd_t, sc_t, t(rbt),
+        hbs, None)
+    assert hot_t.tolist() == hot
+    assert att_t.tolist() == att
+    assert valid_t.tolist() == valid
+    assert sc_t.tolist() == swap_counts
+    assert sh_t.flatten().tolist() == a["sh"]
+    assert sd_t.flatten().tolist() == a["sd"]
+    assert dgi_t.tolist() == dgi
+    assert lru_t.tolist() == lru
+    assert dgi_full[num_states:].eq(-1).all()
+    assert lru_full[num_states:].eq(1234).all()
+
+
 _OVERFLOW_SCRIPT = """
 import torch
 import vllm_xpu_kernels._C
@@ -250,11 +308,15 @@ torch.xpu.synchronize()
 """
 
 
-def test_hisparse_resolve_residency_union_overflow_aborts():
+def test_hisparse_resolve_residency_union_overflow_aborts(tmp_path):
     # A union above max_union_rows aborts the process, as CUDA traps.
+    # Run outside the checkout: `python -c` puts the working directory first
+    # on sys.path, which would shadow the installed package that conftest.py
+    # selects with the unbuilt one in the checkout.
     proc = subprocess.run([sys.executable, "-c", _OVERFLOW_SCRIPT],
                           capture_output=True,
                           text=True,
+                          cwd=tmp_path,
                           timeout=300)
     assert proc.returncode != 0
     assert "more host rows than max_union_rows" in proc.stdout + proc.stderr
