@@ -303,9 +303,7 @@ void xpuAsyncMemcpyBatch(
           at::xpu::getCurrentXPUStream());
     }
   } else {
-    // Unstaged H2D, D2H or D2D: dst_is_pageable was probed once from the
-    // first non-zero entry (all entries share the same direction and memory
-    // class).
+    // Unstaged H2D, D2H or D2D.
     // Pageable D2H is unsafe with async DMA; fall back to sync copy.
     for (int64_t i = 0; i < n; i++) {
       size_t sz = static_cast<size_t>(sizes[i]);
