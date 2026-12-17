@@ -598,7 +598,7 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
       const float kh_v = kn * inv_decay;
       qt_row[e] = to_bf16(qv[e] * q_mul * decay);
       kt_row[e] = to_bf16(kn * decay);
-      kr_row[e] = to_bf16(kh_v * gm[e]);
+      kr_row[e] = to_bf16(kn * sycl::native::exp2(gamma[e] - cum[e]));
       kh_row[e] = to_bf16(kh_v);
       kt_a[r / slice_rows][e][r % slice_rows] = kt_row[e];
       qt_a[r / slice_rows][e][r % slice_rows] = qt_row[e];

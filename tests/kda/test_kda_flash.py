@@ -50,6 +50,11 @@ CASES = {
     # Checkpoint rows that are not 16-byte aligned, in bf16.
     "unaligned_checkpoints": dict(lens=(160, 96), offsets=(128, 64),
                                   ckpt_dtype="bfloat16", ckpt_skew=1),
+    # No L2 norm with saturated -5 gate: exercises kr = kn * 2^(Gamma-G)
+    # without intermediate overflow while keeping (I + L) well-conditioned.
+    "no_l2norm_saturated": dict(lens=(64, 32), l2norm=False, scale=0.3,
+                                gate_shift=20.0, qk_scale=0.2,
+                                state="float32", offsets=(0, 0)),
 }
 
 # Long enough to span two workspace segments (512 MiB, 808 tiles at 48 heads
