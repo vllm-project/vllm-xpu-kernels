@@ -3,6 +3,7 @@
 // Portions derived from FlashKDA (https://github.com/MoonshotAI/FlashKDA),
 // Copyright (c) 2026 MoonshotAI
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 #include <torch/all.h>
 
 #include <algorithm>
@@ -48,7 +49,7 @@ void launch_k2(sycl::queue& queue, const Params& p, int64_t num_seqs) {
   namespace intelex = sycl::ext::intel::experimental;
   using Shape = K2Shape<D, k2_atoms<D, Ckpt>>;
   syclex::properties props{
-      syclex::sub_group_size<sub_group_size>, intelex::grf_size<256>};
+      syclex::sub_group_size<sub_group_size>, intelex::maximum_registers<256>};
   const int64_t groups = num_seqs * p.num_heads;
   queue.submit([&](sycl::handler& cgh) {
     cgh.parallel_for<FlashKdaXe2K2Kernel<D, Ckpt>>(
@@ -84,7 +85,7 @@ void launch(
   namespace syclex = sycl::ext::oneapi::experimental;
   namespace intelex = sycl::ext::intel::experimental;
   syclex::properties k1_props{
-      syclex::sub_group_size<sub_group_size>, intelex::grf_size<256>};
+      syclex::sub_group_size<sub_group_size>, intelex::maximum_registers<256>};
   for (int64_t begin = 0; begin < tile_bound; begin += segment_tiles) {
     p.tile_begin = static_cast<int>(begin);
     p.tile_end = static_cast<int>(std::min(begin + segment_tiles, tile_bound));

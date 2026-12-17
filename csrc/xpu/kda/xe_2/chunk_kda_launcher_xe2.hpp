@@ -4,6 +4,7 @@
 #include <type_traits>
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 #include <torch/all.h>
 
 #include "chunk_kda_kernels_xe2.hpp"
@@ -79,7 +80,7 @@ void chunk_kda_launcher(
   namespace intelex = sycl::ext::intel::experimental;
   syclex::properties kernel_props{
       syclex::sub_group_size<cute::detail::subgroup_size>,
-      intelex::grf_size<256>};
+      intelex::maximum_registers<256>};
   syclex::properties prepare_props{
       syclex::sub_group_size<prepare_sub_group_size>};
 
