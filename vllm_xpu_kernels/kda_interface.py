@@ -151,6 +151,8 @@ def _check_qkv(op: str, q: torch.Tensor, k: torch.Tensor,
     if len(shape) != 4:
         raise ValueError(f"q must be [B, T, H, K], got {tuple(shape)}")
     B, T, H, K = shape
+    if len(v.shape) < 1:
+        raise ValueError(f"v must be [B, T, H, V], got {tuple(v.shape)}")
     V = v.shape[-1]
     if B != 1:
         raise KDAUnsupportedError(op, f"batch {B} != 1 (use cu_seqlens)")
@@ -198,8 +200,13 @@ def _check_gate_and_out(op: str, T: int, H: int, K: int, dtype: torch.dtype,
         if len(s) != 4:
             raise ValueError(f"out must be [1, T, H, V], got "
                              f"{tuple(out.shape)}")
-        if (out.dtype != dtype or s[3] != 1 or s[2] != K
-                or (T > 1 and s[1] < H * K)):
+        if out.dtype != dtype:
+            raise KDAUnsupportedError(
+                op, f"out must have dtype {dtype}, got {out.dtype}")
+        if s[3] != 1 or s[2] != K or (T > 1 and s[1] < H * K):
+            if out.shape != (1, T, H, K):
+                raise ValueError(f"out must be [1, {T}, {H}, {K}], got "
+                                 f"{tuple(out.shape)}")
             raise KDAUnsupportedError(
                 op, f"out must have dtype {dtype}, dense heads and "
                 f"non-overlapping tokens; got {out.dtype} strides {s}")
@@ -252,11 +259,13 @@ def _not_a_tensor(op: str, e: AttributeError) -> TypeError:
 def _dense_heads(x: torch.Tensor, D: int) -> torch.Tensor:
     """Keep token-strided views; densify anything else."""
     s = x.stride()
-    return x if s[-1] == 1 and s[-2] == D else x.contiguous()
+    return (x if len(s) < 2 or (s[-1] == 1 and s[-2] == D) else
+            x.contiguous())
 
 
 def _dense_beta(raw_beta: torch.Tensor) -> torch.Tensor:
-    return raw_beta if raw_beta.stride(-1) == 1 else raw_beta.contiguous()
+    return (raw_beta if raw_beta.ndim < 1 or raw_beta.stride(-1) == 1 else
+            raw_beta.contiguous())
 
 
 def _f32(t: torch.Tensor) -> torch.Tensor:
@@ -363,6 +372,15 @@ def chunk_kda_with_fused_gate(
                             out)
         if cu_seqlens is None:
             raise KDAUnsupportedError(op, "needs varlen cu_seqlens")
+        if cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 1:
+            raise ValueError(
+                "cu_seqlens must be a 1D tensor with at least one element, "
+                f"got {tuple(cu_seqlens.shape)}")
+        _ = (cu_seqlens.dtype, A_log.dtype)
+        if g_bias is not None:
+            _ = g_bias.dtype
+        if checkpoint_offsets is not None:
+            _ = checkpoint_offsets.dtype
         if checkpoint_state is None and checkpoint_offsets is not None:
             raise ValueError("checkpoint_offsets needs checkpoint_state")
         if checkpoint_state is not None and checkpoint_offsets is None:
@@ -497,6 +515,11 @@ def fused_recurrent_kda(
                             out)
         if cu_seqlens is None:
             raise KDAUnsupportedError(op, "needs varlen cu_seqlens")
+        _ = (cu_seqlens.dtype, ssm_state_indices.dtype, A_log.dtype)
+        if num_accepted_tokens is not None:
+            _ = num_accepted_tokens.dtype
+        if dt_bias is not None:
+            _ = dt_bias.dtype
         _check_recurrent_state(op, initial_state, H, K, dtype)
         _check_xpu(op, q)
     except AttributeError as e:
@@ -543,18 +566,17 @@ def fused_recurrent_kda_packed_decode(
                              f"{tuple(state_shape)}")
         _, H, V, K = state_shape
         shape = mixed_qkv.shape
-        if (len(shape) != 2 or shape[1] != 2 * H * K + H * V
-                or mixed_qkv.stride(-1) != 1):
+        if len(shape) != 2 or shape[1] != 2 * H * K + H * V:
             raise ValueError(
-                f"mixed_qkv must be [B, {2 * H * K + H * V}] and dense in "
-                f"its last dim, got shape {tuple(shape)} strides "
-                f"{mixed_qkv.stride()}")
+                f"mixed_qkv must be [B, {2 * H * K + H * V}], got shape "
+                f"{tuple(shape)}")
         B = shape[0]
         if state_indices.ndim != 1 or state_indices.shape[0] != B:
             raise ValueError(f"state_indices must be [{B}], got "
                              f"{tuple(state_indices.shape)}")
         if K != V:
             raise KDAUnsupportedError(op, f"non-square heads K={K}, V={V}")
+        _ = (A_log.dtype, dt_bias.dtype, state_indices.dtype)
         dtype = mixed_qkv.dtype
         _check_gate_and_out(op, B, H, K, dtype, raw_g, raw_beta, lower_bound,
                             out)
@@ -564,6 +586,8 @@ def fused_recurrent_kda_packed_decode(
         raise _not_a_tensor(op, e) from e
 
     state_indices = _int32("state_indices", state_indices)
+    if mixed_qkv.stride(-1) != 1:
+        mixed_qkv = mixed_qkv.contiguous()
     # Token-strided views of the packed rows.
     q, k, v = mixed_qkv.view(1, B, 3, H, K).unbind(2)
     if out is None:

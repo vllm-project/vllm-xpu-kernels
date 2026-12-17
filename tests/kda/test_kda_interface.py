@@ -327,6 +327,20 @@ INVALID = {
     ("fused_recurrent_kda", ValueError, lambda a: a.update(q=a["q"][0])),
     "out_3d": ("chunk_kda_with_fused_gate", ValueError,
                lambda a: a.update(out=a["out"][0])),
+    "out_bad_shape": ("chunk_kda_with_fused_gate", ValueError,
+                      lambda a: a.update(out=torch.full(
+                          (1, 3, H, 16), SENTINEL, dtype=a["out"].dtype))),
+    "v_0d": ("chunk_kda_with_fused_gate", ValueError,
+             lambda a: a.update(v=torch.tensor(1.0, dtype=a["v"].dtype))),
+    "cu_seqlens_0d": ("chunk_kda_with_fused_gate", ValueError,
+                      lambda a: a.update(cu_seqlens=torch.tensor(
+                          0, dtype=torch.int32))),
+    "cu_seqlens_empty": ("chunk_kda_with_fused_gate", ValueError,
+                         lambda a: a.update(cu_seqlens=torch.empty(
+                             0, dtype=torch.int32))),
+    "cu_seqlens_2d_prefill":
+    ("chunk_kda_with_fused_gate", ValueError,
+     lambda a: a.update(cu_seqlens=a["cu_seqlens"][None])),
     "state_3d": ("fused_recurrent_kda", ValueError,
                  lambda a: a.update(initial_state=a["initial_state"][0])),
     "state_shape": ("fused_recurrent_kda", ValueError,
@@ -334,6 +348,10 @@ INVALID = {
                         (4, H, D, 16), SENTINEL))),
     "not_a_tensor": ("chunk_kda_with_fused_gate", TypeError,
                      lambda a: a.update(raw_beta=[0.0])),
+    "cu_seqlens_not_a_tensor": ("fused_recurrent_kda", TypeError,
+                                lambda a: a.update(cu_seqlens=[0, 1, 2, 3])),
+    "A_log_not_a_tensor": ("chunk_kda_with_fused_gate", TypeError,
+                           lambda a: a.update(A_log=[0.0, 0.0])),
     "mixed_qkv_width": ("fused_recurrent_kda_packed_decode", ValueError,
                         lambda a: a.update(mixed_qkv=a["mixed_qkv"][:, 1:])),
     "packed_indices":
@@ -564,8 +582,10 @@ def test_fused_recurrent_kda(ref, mode, state_dtype, lower_bound, index_dtype):
 
 @pytest.mark.parametrize("lower_bound", [None, -5.0])
 @pytest.mark.parametrize("scale", [None, 0.05])
+@pytest.mark.parametrize("non_contiguous_qkv", [False, True])
 @torch.inference_mode()
-def test_fused_recurrent_kda_packed_decode(ref, lower_bound, scale):
+def test_fused_recurrent_kda_packed_decode(ref, lower_bound, scale,
+                                           non_contiguous_qkv):
     H, D, B, dtype = 8, 128, 5, torch.bfloat16
     gen = torch.Generator(device="cpu").manual_seed(3)
     # Post-conv QKV is a row-strided view of a wider buffer.
@@ -573,6 +593,9 @@ def test_fused_recurrent_kda_packed_decode(ref, lower_bound, scale):
     mixed_qkv = mixed[:, :3 * H * D]
     q, k, v = (mixed[:, i * H * D:(i + 1) * H * D].view(1, B, H, D)
                for i in range(3))
+    if non_contiguous_qkv:
+        mixed_qkv = mixed_qkv.t().contiguous().t()
+        assert mixed_qkv.stride(-1) != 1
     _, _, _, raw_g, raw_beta, A_log, dt_bias = ref._make(B, H, D, dtype)
     state = torch.randn(9, H, D, D, device="xpu") * 0.1
     indices = torch.tensor([2, 4, 0, 6, 8], dtype=torch.int32, device="xpu")
