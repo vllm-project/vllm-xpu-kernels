@@ -1,13 +1,15 @@
+#include <level_zero/ze_api.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <sycl/sycl.hpp>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
-#include <utility>
-#include <vector>
+#include <unordered_map>
 
 #include "ops.h"
 #include "utils.h"
@@ -18,9 +20,8 @@ namespace xpu {
 
 namespace {
 
-// Ranges registered through hostRegister, tracked per SYCL context with their
-// size and a ref count for repeated registrations of the same range in one
-// context.
+// Ranges registered through hostRegister, with their size, the device they
+// are mapped for, and a ref count for repeated registrations of the same range.
 //
 // Locking: hostRegister and hostUnregister hold the lock exclusive across
 // both the SYCL call and the map update; lookups hold it shared across both
@@ -28,6 +29,7 @@ namespace {
 // register/unregister from exposing a partially covered range as USM host.
 struct Registration {
   size_t n_bytes;
+  sycl::device device;
   size_t ref_count;
 };
 using RangeMap = std::map<uintptr_t, Registration>;
@@ -36,22 +38,58 @@ std::shared_mutex& registeredMutex() {
   static std::shared_mutex m;
   return m;
 }
-std::vector<std::pair<sycl::context, RangeMap>>& contextRanges() {
-  static std::vector<std::pair<sycl::context, RangeMap>> r;
+RangeMap& registeredRanges() {
+  static RangeMap r;
   return r;
 }
 
-RangeMap* findRanges(const sycl::context& ctx) {
-  for (auto& [c, m] : contextRanges()) {
-    if (c == ctx) return &m;
+// Level Zero maps an external host range only into the first device of the
+// ze context it is registered with. All XPU devices share one default context,
+// and SYCL contexts for a device subset still get a ze context spanning every
+// device, so registering through either maps the range for device 0 only.
+// Registering through a ze context created for just the target device maps it
+// there; the mapping is driver-global, so queues in the default context on
+// that device can then access the range.
+const sycl::context& deviceContext(const sycl::device& dev) {
+  static std::unordered_map<sycl::device, sycl::context> contexts;
+  if (auto it = contexts.find(dev); it != contexts.end()) return it->second;
+  constexpr auto kL0 = sycl::backend::ext_oneapi_level_zero;
+  auto ze_dev = sycl::get_native<kL0>(dev);
+  ze_context_desc_t desc{ZE_STRUCTURE_TYPE_CONTEXT_DESC, nullptr, 0};
+  ze_context_handle_t ze_ctx = nullptr;
+  if (zeContextCreateEx(
+          sycl::get_native<kL0>(dev.get_platform()),
+          &desc,
+          1,
+          &ze_dev,
+          &ze_ctx) != ZE_RESULT_SUCCESS) {
+    throw sycl::exception(sycl::errc::runtime, "zeContextCreateEx failed");
   }
-  return nullptr;
+  return contexts.emplace(dev, sycl::make_context<kL0>({ze_ctx, {dev}}))
+      .first->second;
 }
 
-RangeMap& getOrCreateRanges(const sycl::context& ctx) {
-  if (auto* m = findRanges(ctx)) return *m;
-  contextRanges().emplace_back(ctx, RangeMap{});
-  return contextRanges().back().second;
+// A single register_host_memory call fails beyond the device's
+// max_mem_alloc_size, so larger ranges are registered in page-aligned chunks
+// of at most that size.
+size_t chunkBytes(const sycl::device& dev) {
+  const size_t page = sysconf(_SC_PAGESIZE);
+  return dev.get_info<sycl::info::device::max_mem_alloc_size>() / page * page;
+}
+
+bool unregisterChunks(uintptr_t p, size_t n_bytes, const sycl::device& dev) {
+  const size_t chunk = chunkBytes(dev);
+  const auto& ctx = deviceContext(dev);
+  bool ok = true;
+  for (size_t off = 0; off < n_bytes; off += chunk) {
+    try {
+      syclex::unregister_host_memory(reinterpret_cast<void*>(p + off), ctx);
+    } catch (const sycl::exception& e) {
+      TORCH_WARN("unregister_host_memory failed (", e.what(), ")");
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 const std::pair<const uintptr_t, Registration>*
@@ -64,14 +102,13 @@ findContaining(const RangeMap& ranges, uintptr_t p) {
 }
 
 // The SYCL counterpart of cudaHostRegister: page-locks an existing host
-// allocation and maps it into the current device's SYCL context as USM host
-// memory via register_host_memory, so both DMA transfers and GPU kernels can
-// access it directly. Both ptr and n_bytes must be page-aligned and every
-// device in the context must have aspect::ext_oneapi_register_host_memory.
+// allocation and maps it into the current device as USM host memory via
+// register_host_memory, so both DMA transfers and GPU kernels on that device
+// can access it directly. A range is mapped for one device at a time. Both
+// ptr and n_bytes must be page-aligned and the device must have
+// aspect::ext_oneapi_register_host_memory.
 // Returns false if unsupported, unaligned, or registration failed.
 bool hostRegister(void* ptr, size_t n_bytes) {
-  if (ptr == nullptr || n_bytes == 0) return false;
-
   const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
   const auto p = reinterpret_cast<uintptr_t>(ptr);
   if (p % page != 0 || n_bytes % page != 0) {
@@ -82,68 +119,69 @@ bool hostRegister(void* ptr, size_t n_bytes) {
     return false;
   }
 
-  auto ctx = vllm::xpu::vllmGetQueue().get_context();
+  const auto dev = vllm::xpu::vllmGetQueue().get_device();
 
   std::unique_lock<std::shared_mutex> g(registeredMutex());
-  auto& ranges = getOrCreateRanges(ctx);
+  auto& ranges = registeredRanges();
   if (auto it = ranges.find(p); it != ranges.end()) {
-    if (it->second.n_bytes == n_bytes) {
+    if (it->second.n_bytes == n_bytes && it->second.device == dev) {
       ++it->second.ref_count;
       return true;
     }
     TORCH_WARN(
-        "xpu_host_register: pointer already registered with a different size");
+        "xpu_host_register: pointer already registered with a different size "
+        "or device");
     return false;
   }
-
+  const size_t chunk = chunkBytes(dev);
+  size_t done = 0;
   try {
-    syclex::register_host_memory(ptr, n_bytes, ctx);
+    const auto& ctx = deviceContext(dev);
+    for (; done < n_bytes; done += chunk) {
+      syclex::register_host_memory(
+          reinterpret_cast<void*>(p + done),
+          std::min(chunk, n_bytes - done),
+          ctx);
+    }
   } catch (const sycl::exception& e) {
     TORCH_WARN("register_host_memory failed (", e.what(), ")");
+    if (done > 0) unregisterChunks(p, done, dev);
     return false;
   }
-  ranges[p] = {n_bytes, 1};
+  ranges.emplace(p, Registration{n_bytes, dev, 1});
   return true;
 }
 
 // Releases a host range previously passed to hostRegister. Every command
 // using the range must have completed.
 bool hostUnregister(void* ptr) {
-  if (ptr == nullptr) return false;
-
-  auto ctx = vllm::xpu::vllmGetQueue().get_context();
   const auto p = reinterpret_cast<uintptr_t>(ptr);
   std::unique_lock<std::shared_mutex> g(registeredMutex());
-  auto* ranges = findRanges(ctx);
-  if (ranges == nullptr) return false;
-  auto it = ranges->find(p);
-  if (it == ranges->end()) return false;
+  auto& ranges = registeredRanges();
+  auto it = ranges.find(p);
+  if (it == ranges.end()) return false;
   if (it->second.ref_count > 1) {
     --it->second.ref_count;
     return true;
   }
-  try {
-    syclex::unregister_host_memory(ptr, ctx);
-  } catch (const sycl::exception& e) {
-    TORCH_WARN("unregister_host_memory failed (", e.what(), ")");
-    return false;
-  }
-  ranges->erase(it);
-  return true;
+  const bool ok = unregisterChunks(p, it->second.n_bytes, it->second.device);
+  // Erase even on failure: the range is no longer wholly registered.
+  ranges.erase(it);
+  return ok;
 }
 
 }  // namespace
 
 bool isUsmHostMemory(
-    const void* ptr, size_t n_bytes, const sycl::context& ctx) {
+    const void* ptr, size_t n_bytes, const sycl::queue& queue) {
   const auto p = reinterpret_cast<uintptr_t>(ptr);
   std::shared_lock<std::shared_mutex> g(registeredMutex());
-  if (const auto* ranges = findRanges(ctx)) {
-    if (const auto* entry = findContaining(*ranges, p)) {
-      return n_bytes <= entry->second.n_bytes - (p - entry->first);
-    }
+  if (const auto* entry = findContaining(registeredRanges(), p)) {
+    return entry->second.device == queue.get_device() &&
+           n_bytes <= entry->second.n_bytes - (p - entry->first);
   }
-  return sycl::get_pointer_type(ptr, ctx) == sycl::usm::alloc::host;
+  return sycl::get_pointer_type(ptr, queue.get_context()) ==
+         sycl::usm::alloc::host;
 }
 
 }  // namespace xpu

@@ -35,11 +35,12 @@ void xpuAsyncMemcpy(
     const void* hctx,
     bool is_pinned);
 
-// True if [ptr, ptr + n_bytes) is USM host memory in ctx: either lying wholly
-// inside one range registered with xpu_host_register, or (when ptr does not
-// start inside a registered range) a USM host allocation.
+// True if [ptr, ptr + n_bytes) is USM host memory usable by queue: either
+// lying wholly inside one range registered with xpu_host_register for the
+// queue's device, or (when ptr does not start inside a registered range) a USM
+// host allocation in the queue's context.
 // Thread-safe; the answer holds at the time of the call only.
-bool isUsmHostMemory(const void* ptr, size_t n_bytes, const sycl::context& ctx);
+bool isUsmHostMemory(const void* ptr, size_t n_bytes, const sycl::queue& queue);
 
 /**
  * @brief Batch async memcpy: copies N independent (src, dst, size) triples

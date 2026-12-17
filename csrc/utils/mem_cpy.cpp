@@ -234,14 +234,13 @@ void xpuAsyncMemcpyBatch(
 
   // Without a snapshot, pinned sources are copied directly.
   if (needs_staging && !snapshot_src) {
-    auto ctx = queue.get_context();
     bool all_pinned = true;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
       all_pinned = isUsmHostMemory(
           reinterpret_cast<const void*>(src_ptrs[i]),
           static_cast<size_t>(sizes[i]),
-          ctx);
+          queue);
     }
     needs_staging = !all_pinned;
   }
@@ -249,14 +248,13 @@ void xpuAsyncMemcpyBatch(
   // D2H into pinned host memory is asynchronous, in stream order, when every
   // destination is pinned.
   if (dst_is_pageable) {
-    auto ctx = queue.get_context();
     bool all_pinned = true;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
       all_pinned = isUsmHostMemory(
           reinterpret_cast<const void*>(dst_ptrs[i]),
           static_cast<size_t>(sizes[i]),
-          ctx);
+          queue);
     }
     dst_is_pageable = !all_pinned;
   }
