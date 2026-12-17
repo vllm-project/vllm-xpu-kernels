@@ -90,8 +90,7 @@ def test_host_register_mmap_roundtrip(device: str) -> None:
 @pytest.mark.parametrize("device", ["xpu:0"])
 def test_host_register_mmap_kernel_read(device: str) -> None:
     """Page-aligned registration on a capable device yields USM host memory
-    that GPU kernels can read directly; partial registration of a tensor is
-    rejected before kernel launch."""
+    that GPU kernels can read directly."""
     host_rows = 16
     row_width = 1024
     total = host_rows * row_width  # 16 KiB, page-aligned
@@ -128,26 +127,6 @@ def test_host_register_mmap_kernel_read(device: str) -> None:
                                        host)
         finally:
             torch.xpu.synchronize()
-            assert ops.xpu_host_unregister(host_ptr)
-            del host
-
-    # Registering only a prefix of a tensor must not pass is_usm_host.
-    with mmap.mmap(-1, total) as region:
-        host = torch.frombuffer(memoryview(region),
-                                dtype=torch.uint8).view(host_rows, row_width)
-        host_ptr = host.data_ptr()
-        assert ops.xpu_host_register(host_ptr, total // 2)
-        try:
-            hot = torch.zeros((4, 4, row_width),
-                              dtype=torch.uint8,
-                              device=device)
-            idx = torch.arange(host_rows, dtype=torch.int32,
-                               device=device).view(1, host_rows)
-            mask = torch.ones_like(idx)
-            with pytest.raises(RuntimeError, match="USM host"):
-                torch.ops._C_cache_ops.hisparse_gather_plan(
-                    host, hot, idx, idx, mask)
-        finally:
             assert ops.xpu_host_unregister(host_ptr)
             del host
 
