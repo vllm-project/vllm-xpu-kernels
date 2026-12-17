@@ -238,7 +238,7 @@ void xpuAsyncMemcpyBatch(
     bool all_pinned = true;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
-      all_pinned = isPinnedHostMemory(
+      all_pinned = isUsmHostMemory(
           reinterpret_cast<const void*>(src_ptrs[i]),
           static_cast<size_t>(sizes[i]),
           ctx);
@@ -253,7 +253,7 @@ void xpuAsyncMemcpyBatch(
     bool all_pinned = true;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
-      all_pinned = isPinnedHostMemory(
+      all_pinned = isUsmHostMemory(
           reinterpret_cast<const void*>(dst_ptrs[i]),
           static_cast<size_t>(sizes[i]),
           ctx);

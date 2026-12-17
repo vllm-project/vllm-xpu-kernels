@@ -15,7 +15,7 @@ MINI_PYTEST_PARAMS = {
     "test_host_register_mmap_kernel_read": {
         "device": ["xpu:0"],
     },
-    "test_host_register_unaligned_fallback": {
+    "test_host_register_rejects_unaligned": {
         "device": ["xpu:0"],
     },
     "test_host_register_rejects_empty": {
@@ -56,7 +56,10 @@ def test_host_register_mmap_roundtrip(device: str) -> None:
         host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
         host_ptr = host.data_ptr()
 
-        assert ops.xpu_host_register(host_ptr, total)
+        if not ops.xpu_host_register(host_ptr, total):
+            del host
+            pytest.skip(
+                "device does not support ext_oneapi_register_host_memory")
         try:
             expected = torch.randint(0, 256, (total, ), dtype=torch.uint8)
             dev = expected.to(device)
@@ -102,11 +105,12 @@ def test_host_register_mmap_kernel_read(device: str) -> None:
             torch.randint(0, 256, (host_rows, row_width), dtype=torch.uint8))
         host_ptr = host.data_ptr()
 
-        assert ops.xpu_host_register(host_ptr, total)
+        if not ops.xpu_host_register(host_ptr, total):
+            del host
+            pytest.skip(
+                "device does not support ext_oneapi_register_host_memory")
         try:
-            if not host.is_pinned():
-                pytest.skip(
-                    "device does not support ext_oneapi_register_host_memory")
+            assert host.is_pinned()
             # Duplicate registration in the same context is ref-counted.
             assert ops.xpu_host_register(host_ptr, total)
             assert ops.xpu_host_unregister(host_ptr)
@@ -149,33 +153,18 @@ def test_host_register_mmap_kernel_read(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", ["xpu:0"])
-def test_host_register_unaligned_fallback(device: str) -> None:
-    """Non-page-aligned ranges fall back to prepare_for_device_copy and clean
-    up via release_from_device_copy."""
-    offset = 16
-    size = 3000
+def test_host_register_rejects_unaligned(device: str) -> None:
+    """Non-page-aligned pointers and sizes are rejected."""
     torch.xpu.set_device(device)
 
     with mmap.mmap(-1, 8192) as region:
         buf = torch.frombuffer(memoryview(region), dtype=torch.uint8)
-        host = buf[offset:offset + size]
-        host_ptr = host.data_ptr()
+        base = buf.data_ptr()
 
-        assert ops.xpu_host_register(host_ptr, size)
-        try:
-            expected = torch.randint(0, 256, (size, ), dtype=torch.uint8)
-            dev = expected.to(device)
-            sizes = torch.tensor([size], dtype=torch.uint64)
-            ops.swap_blocks_batch(
-                torch.tensor([dev.data_ptr()], dtype=torch.uint64),
-                torch.tensor([host_ptr], dtype=torch.uint64),
-                sizes,
-            )
-            torch.xpu.synchronize()
-            torch.testing.assert_close(host, expected)
-        finally:
-            assert ops.xpu_host_unregister(host_ptr)
-            del host, buf
+        assert not ops.xpu_host_register(base + 16, 4096)
+        assert not ops.xpu_host_register(base, 3000)
+        assert not ops.xpu_host_unregister(base + 16)
+        del buf
 
 
 @pytest.mark.parametrize("device", ["xpu:0"])

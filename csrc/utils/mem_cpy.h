@@ -35,16 +35,9 @@ void xpuAsyncMemcpy(
     const void* hctx,
     bool is_pinned);
 
-// True if [ptr, ptr + n_bytes) is DMA-capable host memory in ctx: either
-// lying wholly inside one range registered with xpu_host_register, or (when
-// ptr does not start inside a registered range) USM host memory.
-// Thread-safe; the answer holds at the time of the call only.
-bool isPinnedHostMemory(
-    const void* ptr, size_t n_bytes, const sycl::context& ctx);
-
-// True if [ptr, ptr + n_bytes) is kernel-readable USM host memory in ctx:
-// either lying wholly inside one range registered with register_host_memory,
-// or (when ptr does not start inside a registered range) USM host memory.
+// True if [ptr, ptr + n_bytes) is USM host memory in ctx: either lying wholly
+// inside one range registered with xpu_host_register, or (when ptr does not
+// start inside a registered range) a USM host allocation.
 // Thread-safe; the answer holds at the time of the call only.
 bool isUsmHostMemory(const void* ptr, size_t n_bytes, const sycl::context& ctx);
 

@@ -1509,9 +1509,9 @@ def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
-    """Host memory registered with xpu_host_register may be reported by SYCL
-    as usm::alloc::unknown, not USM host. With snapshot_src=False it must
-    still be copied directly, in stream order: the H2D copy must see a D2H copy
+    """Host memory registered with xpu_host_register is mapped as USM host
+    memory. With snapshot_src=False it must be copied directly, in stream
+    order: the H2D copy must see a D2H copy
     into the same registered range that was queued just before it. The order
     comes from the in-order queue, not from timing.
 
@@ -1539,7 +1539,10 @@ def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
     seen = {False: [], True: []}
     with mmap.mmap(-1, total) as region:
         host = torch.frombuffer(memoryview(region), dtype=torch.float32)
-        assert ops.xpu_host_register(host.data_ptr(), total)
+        if not ops.xpu_host_register(host.data_ptr(), total):
+            del host
+            pytest.skip(
+                "device does not support ext_oneapi_register_host_memory")
         try:
             d2h = _build_batch_args(src.view(n_blocks, block_elems),
                                     host.view(n_blocks, block_elems),
@@ -1630,7 +1633,10 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
     with mmap.mmap(-1, 3 * reg) as region:
         host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
         base = host.data_ptr()
-        assert ops.xpu_host_register(base + reg, reg)
+        if not ops.xpu_host_register(base + reg, reg):
+            del host
+            pytest.skip(
+                "device does not support ext_oneapi_register_host_memory")
         try:
             spans = spans_of(reg, block)
             total = sum(size for _, size in spans)

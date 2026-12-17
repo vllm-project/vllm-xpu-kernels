@@ -19,8 +19,8 @@ namespace xpu {
 namespace {
 
 // Ranges registered through hostRegister, tracked per SYCL context with their
-// size, whether they went through register_host_memory, and a ref count for
-// repeated registrations of the same range in one context.
+// size and a ref count for repeated registrations of the same range in one
+// context.
 //
 // Locking: hostRegister and hostUnregister hold the lock exclusive across
 // both the SYCL call and the map update; lookups hold it shared across both
@@ -28,7 +28,6 @@ namespace {
 // register/unregister from exposing a partially covered range as USM host.
 struct Registration {
   size_t n_bytes;
-  bool usm_host;
   size_t ref_count;
 };
 using RangeMap = std::map<uintptr_t, Registration>;
@@ -64,42 +63,27 @@ findContaining(const RangeMap& ranges, uintptr_t p) {
   return nullptr;
 }
 
-// register_host_memory maps the range into the device address space as USM
-// host memory, so kernels can read it directly. It needs page-aligned bounds
-// and support on every device in the context.
-bool tryRegisterUsmHost(void* ptr, size_t n_bytes, const sycl::context& ctx) {
-  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-  if (reinterpret_cast<uintptr_t>(ptr) % page != 0 || n_bytes % page != 0)
-    return false;
-  for (const auto& dev : ctx.get_devices())
-    if (!dev.has(sycl::aspect::ext_oneapi_register_host_memory)) return false;
-  try {
-    syclex::register_host_memory(ptr, n_bytes, ctx);
-  } catch (const sycl::exception& e) {
-    TORCH_WARN(
-        "register_host_memory failed (",
-        e.what(),
-        "); falling back to prepare_for_device_copy");
-    return false;
-  }
-  return true;
-}
-
 // The SYCL counterpart of cudaHostRegister: page-locks an existing host
-// allocation for the current device's SYCL context. Host memory that cannot
-// be obtained from the caching host allocator -- notably a shared mmap
-// region -- is otherwise pageable, which forces staged (H2D) or synchronous
-// (D2H) copies. Uses register_host_memory where supported, which also makes
-// the range readable by kernels, and otherwise prepare_for_device_copy, which
-// only speeds up copies. Registration is scoped to the device's context, so
-// each device that transfers to or from the range must register it
-// separately. Returns false if registration is unsupported or failed, in
-// which case transfers remain correct but slower.
+// allocation and maps it into the current device's SYCL context as USM host
+// memory via register_host_memory, so both DMA transfers and GPU kernels can
+// access it directly. Both ptr and n_bytes must be page-aligned and every
+// device in the context must have aspect::ext_oneapi_register_host_memory.
+// Returns false if unsupported, unaligned, or registration failed.
 bool hostRegister(void* ptr, size_t n_bytes) {
   if (ptr == nullptr || n_bytes == 0) return false;
 
-  auto ctx = vllm::xpu::vllmGetQueue().get_context();
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
   const auto p = reinterpret_cast<uintptr_t>(ptr);
+  if (p % page != 0 || n_bytes % page != 0) {
+    TORCH_WARN(
+        "xpu_host_register requires page-aligned ptr and n_bytes (page size ",
+        page,
+        ")");
+    return false;
+  }
+
+  auto ctx = vllm::xpu::vllmGetQueue().get_context();
+
   std::unique_lock<std::shared_mutex> g(registeredMutex());
   auto& ranges = getOrCreateRanges(ctx);
   if (auto it = ranges.find(p); it != ranges.end()) {
@@ -112,19 +96,13 @@ bool hostRegister(void* ptr, size_t n_bytes) {
     return false;
   }
 
-  const bool usm_host = tryRegisterUsmHost(ptr, n_bytes, ctx);
-  if (!usm_host) {
-    try {
-      syclex::prepare_for_device_copy(ptr, n_bytes, ctx);
-    } catch (const sycl::exception& e) {
-      TORCH_WARN(
-          "prepare_for_device_copy failed (",
-          e.what(),
-          "); transfers stay correct but fall back to pageable host memory");
-      return false;
-    }
+  try {
+    syclex::register_host_memory(ptr, n_bytes, ctx);
+  } catch (const sycl::exception& e) {
+    TORCH_WARN("register_host_memory failed (", e.what(), ")");
+    return false;
   }
-  ranges[p] = {n_bytes, usm_host, 1};
+  ranges[p] = {n_bytes, 1};
   return true;
 }
 
@@ -145,12 +123,9 @@ bool hostUnregister(void* ptr) {
     return true;
   }
   try {
-    if (it->second.usm_host)
-      syclex::unregister_host_memory(ptr, ctx);
-    else
-      syclex::release_from_device_copy(ptr, ctx);
+    syclex::unregister_host_memory(ptr, ctx);
   } catch (const sycl::exception& e) {
-    TORCH_WARN("host unregister failed (", e.what(), ")");
+    TORCH_WARN("unregister_host_memory failed (", e.what(), ")");
     return false;
   }
   ranges->erase(it);
@@ -159,26 +134,13 @@ bool hostUnregister(void* ptr) {
 
 }  // namespace
 
-bool isPinnedHostMemory(
-    const void* ptr, size_t n_bytes, const sycl::context& ctx) {
-  const auto p = reinterpret_cast<uintptr_t>(ptr);
-  std::shared_lock<std::shared_mutex> g(registeredMutex());
-  if (const auto* ranges = findRanges(ctx)) {
-    if (const auto* entry = findContaining(*ranges, p)) {
-      return n_bytes <= entry->second.n_bytes - (p - entry->first);
-    }
-  }
-  return sycl::get_pointer_type(ptr, ctx) == sycl::usm::alloc::host;
-}
-
 bool isUsmHostMemory(
     const void* ptr, size_t n_bytes, const sycl::context& ctx) {
   const auto p = reinterpret_cast<uintptr_t>(ptr);
   std::shared_lock<std::shared_mutex> g(registeredMutex());
   if (const auto* ranges = findRanges(ctx)) {
     if (const auto* entry = findContaining(*ranges, p)) {
-      return entry->second.usm_host &&
-             n_bytes <= entry->second.n_bytes - (p - entry->first);
+      return n_bytes <= entry->second.n_bytes - (p - entry->first);
     }
   }
   return sycl::get_pointer_type(ptr, ctx) == sycl::usm::alloc::host;
