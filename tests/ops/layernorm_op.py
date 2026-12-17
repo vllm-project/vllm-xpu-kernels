@@ -40,7 +40,7 @@ def rms_norm_gated(x: torch.Tensor, gate: torch.Tensor,
                    weight: Optional[torch.Tensor], variance_epsilon: float,
                    activation: str) -> torch.Tensor:
     import tests.register_ops as ops
-    out = torch.empty_like(x)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
     ops.fused_rms_norm_gated(
         out,
         x,

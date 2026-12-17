@@ -309,3 +309,19 @@ def test_rms_norm_gated_weight_aliasing_out(out_is):
                                       weight.clone(), 1e-5, "sigmoid")
     torch.ops._C.fused_rms_norm_gated(out, x, gate, weight, 1e-5, "sigmoid")
     torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
+
+
+@torch.inference_mode()
+def test_rms_norm_gated_transposed_input():
+    """RMSNormGated handles non-overlapping transposed inputs."""
+    torch.manual_seed(0)
+    layer = RMSNormGated(128, activation="sigmoid").to(device="xpu",
+                                                       dtype=torch.bfloat16)
+    x = torch.randn(4, 32, 128, device="xpu",
+                    dtype=torch.bfloat16).transpose(0, 1)
+    gate = torch.randn_like(x)
+    assert not x.is_contiguous() and not torch.empty_like(x).is_contiguous()
+    torch.testing.assert_close(layer(x, gate),
+                               layer.forward_native(x, gate),
+                               atol=1e-2,
+                               rtol=1e-2)
