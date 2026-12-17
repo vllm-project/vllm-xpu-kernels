@@ -217,16 +217,28 @@ inline torch::Tensor launch_chunk_prefill(
 #endif
 
 #ifdef VLLM_XPU_ENABLE_XE2
-// The FlashKDA kernels move whole token rows with 16-byte messages, so they
-// read and write row-strided views in place when every row is 16-byte
-// aligned; other layouts are copied.
-inline bool rows_aligned(const torch::Tensor& t) {
-  return reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0 &&
-         t.stride(1) % 8 == 0;
+// The FlashKDA kernels move whole token rows with 16-byte messages, and read
+// input rows via Xe2 block-2D prefetches whose pitch must cover the 64-byte
+// aligned width and stay within the 24-bit pitch limit; other layouts are
+// copied.
+inline bool rows_aligned(const torch::Tensor& t, bool for_block2d = true) {
+  const auto addr = reinterpret_cast<std::uintptr_t>(t.data_ptr());
+  if (addr % 16 != 0 || t.stride(1) % 8 != 0) {
+    return false;
+  }
+  if (!for_block2d) {
+    return true;
+  }
+  const int64_t skew = static_cast<int64_t>(addr & 63);
+  const int64_t width_bytes = skew + t.size(3) * 2;
+  const int64_t pitch_bytes = t.stride(1) * 2;
+  return pitch_bytes >= width_bytes && pitch_bytes <= (int64_t{1} << 24);
 }
 
-inline torch::Tensor row_aligned(const torch::Tensor& t) {
-  return rows_aligned(t) ? t : t.clone(at::MemoryFormat::Contiguous);
+inline torch::Tensor
+row_aligned(const torch::Tensor& t, bool for_block2d = true) {
+  return rows_aligned(t, for_block2d) ? t
+                                      : t.clone(at::MemoryFormat::Contiguous);
 }
 
 // Runs the 16-token FlashKDA pipeline, which needs no fallback.
@@ -238,7 +250,7 @@ inline void launch_flash_prefill(
     torch::Tensor& work,
     bool has_initial_state,
     const kda::PrefillCheckpoints& checkpoints) {
-  torch::Tensor out_rows = row_aligned(out);
+  torch::Tensor out_rows = row_aligned(out, /*for_block2d=*/false);
   flash_kda_xe2(
       queue,
       out_rows,

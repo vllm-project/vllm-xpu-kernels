@@ -55,6 +55,13 @@ CASES = {
     "no_l2norm_saturated": dict(lens=(64, 32), l2norm=False, scale=0.3,
                                 gate_shift=20.0, qk_scale=0.2,
                                 state="float32", offsets=(0, 0)),
+    # Broadcast input (stride(1) == 0) must be cloned instead of building an
+    # invalid pitch=0 block-2D surface.
+    "broadcast_input": dict(lens=(64, 32), broadcast_q=True, offsets=(0, 0)),
+    # 16-byte aligned (not 64B aligned) with stride(1) == D == 64:
+    # pitch_bytes=128 < skew(16) + 128 = 144, so block-2D needs a dense copy.
+    "narrow_skewed_pitch": dict(lens=(48, 32), H=1, D=64, layout="dense_skew16",
+                                offsets=(0, 0)),
 }
 
 # Long enough to span two workspace segments (512 MiB, 808 tiles at 48 heads
@@ -73,16 +80,23 @@ def _build(case, seed):
         return (torch.randn(*shape, generator=gen) * scale).to(DEVICE)
 
     hidden = H * D
-    if case.get("layout", "packed") == "odd":
-        pitch = 3 * hidden + 3
+    layout = case.get("layout", "packed")
+    if layout == "dense_skew16":
+        buf = rand(T * hidden + 8, scale=0.5).to(torch.bfloat16)
+        q = buf[8:].view(1, T, H, D)
+        assert q.data_ptr() % 64 != 0 and q.data_ptr() % 16 == 0
+        k = rand(1, T, H, D, scale=0.5).to(torch.bfloat16)
+        v = rand(1, T, H, D, scale=0.5).to(torch.bfloat16)
     else:
-        pitch = 3 * hidden + 24
-    packed = rand(T, pitch, scale=0.5)
-    packed[:, 2 * hidden:3 * hidden] *= case.get("value_scale", 1.0)
-    packed[:, :2 * hidden] *= case.get("qk_scale", 1.0)
-    packed = packed.to(torch.bfloat16)
-    q, k, v = (packed[:, i * hidden:(i + 1) * hidden].view(1, T, H, D)
-               for i in range(3))
+        pitch = 3 * hidden + 3 if layout == "odd" else 3 * hidden + 24
+        packed = rand(T, pitch, scale=0.5)
+        packed[:, 2 * hidden:3 * hidden] *= case.get("value_scale", 1.0)
+        packed[:, :2 * hidden] *= case.get("qk_scale", 1.0)
+        packed = packed.to(torch.bfloat16)
+        q, k, v = (packed[:, i * hidden:(i + 1) * hidden].view(1, T, H, D)
+                   for i in range(3))
+    if case.get("broadcast_q"):
+        q = q[:, :1].expand(1, T, H, D)
     raw_g = rand(1, T, H, D, scale=0.5) + case.get("gate_shift", -2.5)
     state_dtype = case.get("state", "float32")
     initial = final = None
