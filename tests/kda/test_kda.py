@@ -581,7 +581,7 @@ def test_kda_recurrent_sanitizes_sequence_bounds(case, spec):
 
 @pytest.mark.parametrize("bad", [
     "out_stride0", "state_rows_overlap", "out_overlaps_q", "final_is_ckpt",
-    "final_overlaps_out"
+    "final_overlaps_out", "final_alias_initial_diff_dtype"
 ])
 @torch.inference_mode()
 def test_kda_rejects_overlapping_outputs(bad):
@@ -604,6 +604,16 @@ def test_kda_rejects_overlapping_outputs(bad):
                 out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5, None,
                 True, state, cu,
                 torch.ones(1, dtype=torch.int32, device=DEVICE))
+        return
+    if bad == "final_alias_initial_diff_dtype":
+        # Same base pointer, shape and strides, different dtype -> must reject.
+        buf = torch.zeros(1, H, D, D, dtype=torch.float32, device=DEVICE)
+        init_bf16 = buf.view(torch.bfloat16).view(-1)[:H * D * D].view(
+            1, H, D, D)
+        with pytest.raises(RuntimeError, match="alias"):
+            torch.ops._xpu_C.kda_prefill(
+                out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5, None,
+                True, cu, init_bf16, buf)
         return
     ckpt = final if bad == "final_is_ckpt" else None
     if bad == "final_overlaps_out":

@@ -243,8 +243,8 @@ inline bool rows_overlap(const torch::Tensor& a, const torch::Tensor& b) {
 }
 
 inline bool same_view(const torch::Tensor& a, const torch::Tensor& b) {
-  return a.data_ptr() == b.data_ptr() && a.sizes() == b.sizes() &&
-         a.strides() == b.strides();
+  return a.data_ptr() == b.data_ptr() && a.scalar_type() == b.scalar_type() &&
+         a.sizes() == b.sizes() && a.strides() == b.strides();
 }
 
 // A tensor that a written tensor is checked against; `t` is null for an absent

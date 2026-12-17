@@ -122,7 +122,7 @@ inline WorkState prepare_work_state(
                                  {num_seqs, shape.heads, shape.dim, shape.dim},
                                  torch::dtype(torch::kFloat32).device(device));
   if (initial_state.has_value()) {
-    if (!work.is_same(*initial_state)) {
+    if (!same_view(work, *initial_state)) {
       work.copy_(*initial_state);
     }
   } else if (final_state.has_value()) {
