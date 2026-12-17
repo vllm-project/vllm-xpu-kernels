@@ -16,7 +16,9 @@ Output format matches the other GDN benchmarks
 """
 # isort: off
 import gc
+import random
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import triton
@@ -47,7 +49,7 @@ class KdaShape:
     num_heads: int
     head_dim: int
     tp_size: int = 1
-    lower_bound: float | None = None
+    lower_bound: Optional[float] = None
 
 
 MODEL_SHAPES = [
@@ -75,7 +77,12 @@ def _lengths(workload):
 def make_inputs(shape, workload, dtype):
     H = shape.num_heads // shape.tp_size
     D = shape.head_dim
-    lens = _lengths(workload)
+    rng_state = random.getstate()
+    random.seed(f"{shape.name}:{workload.name}")
+    try:
+        lens = _lengths(workload)
+    finally:
+        random.setstate(rng_state)
     T, N = sum(lens), len(lens)
     cu = torch.zeros(N + 1, dtype=torch.int32)
     cu[1:] = torch.tensor(lens).cumsum(0)
