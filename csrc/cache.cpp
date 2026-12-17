@@ -2340,7 +2340,7 @@ void swap_blocks(
  *        triples in a single call, amortising per-copy overhead.
  *
  * Thin wrapper that validates the CPU tensor inputs and delegates to
- * vllm::xpu::xpuAsyncMemcpyBatch for the actual copy logic.
+ * vllm::xpu::xpuMemcpyBatchAsync for the actual copy logic.
  */
 void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
@@ -2360,12 +2360,24 @@ void swap_blocks_batch(
 
   if (n == 0) return;
 
-  vllm::xpu::xpuAsyncMemcpyBatch(
-      src_ptrs.data_ptr<uint64_t>(),
+  int64_t fail_idx = 0;
+  const int64_t order = snapshot_src ? vllm::xpu::kSrcAccessOrderDuringApiCall
+                                     : vllm::xpu::kSrcAccessOrderStream;
+  const int64_t err = vllm::xpu::xpuMemcpyBatchAsync(
       dst_ptrs.data_ptr<uint64_t>(),
+      src_ptrs.data_ptr<uint64_t>(),
       sizes.data_ptr<uint64_t>(),
       n,
-      snapshot_src);
+      order,
+      fail_idx,
+      /*infer_device=*/true);
+  TORCH_CHECK(
+      err == vllm::xpu::kMemcpySuccess,
+      "swap_blocks_batch failed at index ",
+      fail_idx,
+      " (err=",
+      err,
+      ")");
 }
 
 std::tuple<int64_t, int64_t> memcpy_batch_async(

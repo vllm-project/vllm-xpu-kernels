@@ -42,61 +42,6 @@ void xpuAsyncMemcpy(
 // Thread-safe; the answer holds at the time of the call only.
 bool isUsmHostMemory(const void* ptr, size_t n_bytes, const sycl::queue& queue);
 
-/**
- * @brief Batch async memcpy: copies N independent (src, dst, size) triples
- *        in a single call, amortising per-copy overhead.
- *
- * The copy direction is auto-detected from the first non-zero entry's USM
- * pointer types.  All entries must share the same direction.
- *
- * For H2D: snapshots all source blocks through a single contiguous pinned
- *   staging buffer so the caller may safely mutate host memory immediately.
- *   With snapshot_src=false and every source in pinned memory (USM host, or
- *   a range registered with xpu_host_register), copies directly from the
- *   sources instead, in stream order; the caller must then not modify the
- *   sources until the copies have completed. A source counts as registered
- *   only if its whole [src, src + size) lies inside one registered range;
- *   if any non-empty source is not pinned, the whole batch is staged.
- *
- *   Registration vs. enqueue. The pinned check runs once, at call time,
- *   under the registry lock: a range registered or unregistered before the
- *   call is seen as such, and a range unregistered before the call is
- *   staged. Nothing is checked or held after the call returns: the copies
- *   read the sources when the stream reaches them. With snapshot_src=false
- *   the caller must therefore keep every source range registered (and
- *   mapped) until the copies have completed, i.e. synchronize the stream or
- *   wait on an event recorded after the call before xpu_host_unregister.
- *   Unregistering while a direct copy is pending is undefined behaviour.
- *   A register or unregister racing with the call on another thread gives
- *   either the staged or the direct outcome, both correct, provided the
- *   rule above holds for the direct one.
- *
- *   Lifetime. Neither call holds a reference to a raw source: with
- *   snapshot_src=false the caller owns each source allocation until the
- *   copies have completed. It must not modify, free, reuse, unregister or
- *   unmap it before then. The staged path needs none of this; its staging
- *   buffer is returned to the caching host allocator only after the stream
- *   has passed the copies.
- * For D2H / D2D: direct async DMA without staging. A host destination that
- *   is neither USM host memory nor wholly inside one registered range is
- *   pageable and is copied synchronously. Registered destinations are copied
- *   asynchronously and follow the same lifetime rule: keep them allocated,
- *   registered and untouched by the CPU until the copies have completed.
- *
- * @param src_ptrs   Array of N raw source addresses
- * @param dst_ptrs   Array of N raw destination addresses
- * @param sizes      Array of N byte counts
- * @param n          Number of entries
- * @param snapshot_src  For H2D from pinned sources: stage (true) or copy
- *                      directly (false). Pageable sources are always staged.
- */
-void xpuAsyncMemcpyBatch(
-    const uint64_t* src_ptrs,
-    const uint64_t* dst_ptrs,
-    const uint64_t* sizes,
-    int64_t n,
-    bool snapshot_src = true);
-
 // Values match CUmemcpySrcAccessOrder and CUresult.
 constexpr int64_t kSrcAccessOrderStream = 1;
 constexpr int64_t kSrcAccessOrderDuringApiCall = 2;
@@ -107,7 +52,9 @@ constexpr int64_t kMemcpyErrorUnknown = 999;
 
 /**
  * @brief cuMemcpyBatchAsync counterpart: submits N copies to the current
- *        XPU stream, after all work already queued on it.
+ *        XPU stream (or, when infer_device is true, the device inferred from
+ *        the first non-zero entry's device pointer), after all work already
+ *        queued on it.
  *
  * Host memory that is USM host memory, or lies wholly inside one range
  * registered with xpu_host_register for the stream's device, is copied
@@ -118,10 +65,15 @@ constexpr int64_t kMemcpyErrorUnknown = 999;
  * the call returns. The caller owns every other pointer until the copies
  * complete.
  *
- * @param fail_idx  Index of the failing copy when the result is not success.
- * @return          kMemcpySuccess, or kMemcpyErrorInvalidValue for an invalid
- *                  src_access_order, or kMemcpyErrorUnknown if submission
- *                  failed (copies before fail_idx may have been submitted).
+ * @param fail_idx      Index of the failing copy when the result is not
+ * success.
+ * @param infer_device  If true, infer the target XPU device from the first
+ *                      non-zero entry's device pointer instead of using the
+ *                      current device.
+ * @return              kMemcpySuccess, or kMemcpyErrorInvalidValue for an
+ *                      invalid src_access_order, or kMemcpyErrorUnknown if
+ *                      submission failed (copies before fail_idx may have been
+ *                      submitted).
  */
 int64_t xpuMemcpyBatchAsync(
     const uint64_t* dst_ptrs,
@@ -129,7 +81,8 @@ int64_t xpuMemcpyBatchAsync(
     const uint64_t* sizes,
     int64_t n,
     int64_t src_access_order,
-    int64_t& fail_idx);
+    int64_t& fail_idx,
+    bool infer_device = false);
 
 }  // namespace xpu
 }  // namespace vllm

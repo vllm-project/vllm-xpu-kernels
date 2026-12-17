@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include "ops.h"
@@ -180,158 +181,39 @@ static at::DeviceIndex infer_xpu_device_from_ptr(const void* device_ptr) {
   return -1;
 }
 
-void xpuAsyncMemcpyBatch(
-    const uint64_t* src_ptrs,
-    const uint64_t* dst_ptrs,
-    const uint64_t* sizes,
-    int64_t n,
-    bool snapshot_src) {
-  if (n == 0) return;
-
-  // Scan the first non-zero entry to determine copy direction.
-  // Also capture the device-side pointer so we can infer which XPU to use.
-  const void* device_probe = nullptr;
-  bool needs_staging = false;
-  bool dst_is_pageable = false;  // D2H to non-pinned host -> sync copy
-  for (int64_t i = 0; i < n; i++) {
-    if (sizes[i] == 0) continue;
-    const void* first_src = reinterpret_cast<const void*>(src_ptrs[i]);
-    const void* first_dst = reinterpret_cast<const void*>(dst_ptrs[i]);
-
-    // Use device 0's context as a probe: we only need pointer *type* here,
-    // and USM pointer types are consistent across all devices on the same
-    // platform (host/unknown are always host; device is always device on its
-    // own platform).  The actual device index is resolved below via
-    // infer_xpu_device_from_ptr().
-    auto probe_ctx = vllm::xpu::vllmGetQueue(0).get_context();
-    auto src_type = sycl::get_pointer_type(first_src, probe_ctx);
-    auto dst_type = sycl::get_pointer_type(first_dst, probe_ctx);
-    bool src_is_host =
-        (src_type == sycl::usm::alloc::host ||
-         src_type == sycl::usm::alloc::unknown);
-    bool dst_is_device = (dst_type == sycl::usm::alloc::device);
-    needs_staging = src_is_host && dst_is_device;
-    // D2H to non-pinned host requires synchronous copy to avoid corruption.
-    dst_is_pageable = !dst_is_device;
-    // Device-side pointer: dst for H2D, src for D2H or D2D.
-    device_probe = needs_staging ? first_dst : first_src;
-    break;
-  }
-
-  if (device_probe == nullptr) return;  // all sizes are zero
-
-  // Infer the target XPU device from the device pointer and set the guard so
-  // that vllmGetQueue() returns the correct in-order queue.
-  const at::DeviceIndex dev = infer_xpu_device_from_ptr(device_probe);
-  const at::DeviceGuard device_guard(at::Device(at::kXPU, dev));
-
-  auto& queue = vllm::xpu::vllmGetQueue();
-
-  // Compute total bytes needed for the H2D staging buffer.
-  uint64_t total_bytes = 0;
-  for (int64_t i = 0; i < n; i++) {
-    total_bytes += sizes[i];
-  }
-
-  // Without a snapshot, pinned sources are copied directly.
-  if (needs_staging && !snapshot_src) {
-    bool all_pinned = true;
-    for (int64_t i = 0; i < n && all_pinned; i++) {
-      if (sizes[i] == 0) continue;
-      all_pinned = isUsmHostMemory(
-          reinterpret_cast<const void*>(src_ptrs[i]),
-          static_cast<size_t>(sizes[i]),
-          queue);
-    }
-    needs_staging = !all_pinned;
-  }
-
-  // D2H into pinned host memory is asynchronous, in stream order, when every
-  // destination is pinned.
-  if (dst_is_pageable) {
-    bool all_pinned = true;
-    for (int64_t i = 0; i < n && all_pinned; i++) {
-      if (sizes[i] == 0) continue;
-      all_pinned = isUsmHostMemory(
-          reinterpret_cast<const void*>(dst_ptrs[i]),
-          static_cast<size_t>(sizes[i]),
-          queue);
-    }
-    dst_is_pageable = !all_pinned;
-  }
-
-  if (needs_staging) {
-    // H2D: allocate one contiguous pinned staging buffer, snapshot all source
-    // blocks, then submit all async DMAs.  This avoids N separate allocator
-    // round-trips and protects against caller mutation after return.
-    auto staging = at::getHostAllocator(at::kXPU)->allocate(
-        static_cast<size_t>(total_bytes));
-    char* staging_ptr = static_cast<char*>(staging.get());
-    TORCH_CHECK(staging_ptr, "Failed to allocate pinned staging buffer");
-
-    // Phase 1: snapshot all source blocks into staging (pure CPU work).
-    size_t staging_offset = 0;
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
-      if (sz == 0) continue;
-      std::memcpy(
-          staging_ptr + staging_offset,
-          reinterpret_cast<const void*>(src_ptrs[i]),
-          sz);
-      staging_offset += sz;
-    }
-
-    // Phase 2: submit async DMA from staging to device in a tight loop,
-    // maximising PCIe/copy-engine throughput without interleaved CPU work.
-    staging_offset = 0;
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
-      if (sz == 0) continue;
-      queue.memcpy(
-          reinterpret_cast<void*>(dst_ptrs[i]),
-          staging_ptr + staging_offset,
-          sz);
-      staging_offset += sz;
-    }
-
-    // Keep the staging buffer alive until all submitted DMAs complete.
-    if (staging.get_context() != nullptr) {
-      at::getHostAllocator(at::kXPU)->record_event(
-          staging_ptr,
-          const_cast<void*>(staging.get_context()),
-          at::xpu::getCurrentXPUStream());
-    }
-  } else {
-    // Unstaged H2D, D2H or D2D.
-    // Pageable D2H is unsafe with async DMA; fall back to sync copy.
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
-      if (sz == 0) continue;
-
-      const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
-      void* dst = reinterpret_cast<void*>(dst_ptrs[i]);
-
-      if (dst_is_pageable) {
-        queue.memcpy(dst, src, sz).wait();
-      } else {
-        queue.memcpy(dst, src, sz);
-      }
-    }
-  }
-}
-
 int64_t xpuMemcpyBatchAsync(
     const uint64_t* dst_ptrs,
     const uint64_t* src_ptrs,
     const uint64_t* sizes,
     int64_t n,
     int64_t src_access_order,
-    int64_t& fail_idx) {
+    int64_t& fail_idx,
+    bool infer_device) {
   fail_idx = 0;
   if (src_access_order < kSrcAccessOrderStream ||
       src_access_order > kSrcAccessOrderAny) {
     return kMemcpyErrorInvalidValue;
   }
+  if (n == 0) return kMemcpySuccess;
+
+  std::optional<at::DeviceGuard> device_guard;
+  if (infer_device) {
+    const void* device_probe = nullptr;
+    for (int64_t i = 0; i < n; i++) {
+      if (sizes[i] == 0) continue;
+      const void* first_src = reinterpret_cast<const void*>(src_ptrs[i]);
+      const void* first_dst = reinterpret_cast<const void*>(dst_ptrs[i]);
+      auto probe_ctx = vllm::xpu::vllmGetQueue(0).get_context();
+      auto dst_type = sycl::get_pointer_type(first_dst, probe_ctx);
+      device_probe =
+          (dst_type == sycl::usm::alloc::device) ? first_dst : first_src;
+      break;
+    }
+    if (device_probe == nullptr) return kMemcpySuccess;
+    device_guard.emplace(
+        at::Device(at::kXPU, infer_xpu_device_from_ptr(device_probe)));
+  }
+
   auto& queue = vllm::xpu::vllmGetQueue();
   const auto ctx = queue.get_context();
   auto is_host = [&](uint64_t ptr) {
@@ -348,12 +230,14 @@ int64_t xpuMemcpyBatchAsync(
   const bool snapshot_all = src_access_order == kSrcAccessOrderDuringApiCall;
   std::vector<uint8_t> stage_src(n), sync_dst(n);
   size_t staging_bytes = 0;
+  bool has_sync_dst = false;
   for (int64_t i = 0; i < n; i++) {
     if (sizes[i] == 0) continue;
     stage_src[i] = snapshot_all ? is_host(src_ptrs[i])
                                 : is_pageable(src_ptrs[i], sizes[i]);
     sync_dst[i] = is_pageable(dst_ptrs[i], sizes[i]);
     if (stage_src[i]) staging_bytes += sizes[i];
+    if (sync_dst[i]) has_sync_dst = true;
   }
 
   at::DataPtr staging;
@@ -361,19 +245,40 @@ int64_t xpuMemcpyBatchAsync(
   if (staging_bytes > 0) {
     staging = at::getHostAllocator(at::kXPU)->allocate(staging_bytes);
     staging_ptr = static_cast<char*>(staging.get());
+    TORCH_CHECK(staging_ptr, "Failed to allocate pinned staging buffer");
   }
+
+  // Snapshot all staged sources up front when there are no synchronous D2H
+  // copies in the batch, avoiding interleaved CPU work during DMA submission.
+  const bool pre_stage = staging_bytes > 0 && !has_sync_dst;
+  if (pre_stage) {
+    size_t offset = 0;
+    for (int64_t i = 0; i < n; i++) {
+      if (!stage_src[i]) continue;
+      size_t size = sizes[i];
+      std::memcpy(
+          staging_ptr + offset,
+          reinterpret_cast<const void*>(src_ptrs[i]),
+          size);
+      offset += size;
+    }
+  }
+
   int64_t i = 0;
   int64_t err = kMemcpySuccess;
   try {
+    size_t offset = 0;
     for (; i < n; i++) {
       size_t size = sizes[i];
       if (size == 0) continue;
       const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
       void* dst = reinterpret_cast<void*>(dst_ptrs[i]);
       if (stage_src[i]) {
-        std::memcpy(staging_ptr, src, size);
-        src = staging_ptr;
-        staging_ptr += size;
+        if (!pre_stage) {
+          std::memcpy(staging_ptr + offset, src, size);
+        }
+        src = staging_ptr + offset;
+        offset += size;
       }
       auto event = queue.memcpy(dst, src, size);
       // The device may only write pageable memory synchronously.
