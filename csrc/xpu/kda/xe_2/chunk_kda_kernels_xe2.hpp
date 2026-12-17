@@ -997,12 +997,10 @@ CUTE_DEVICE void chunk_kda_inverse_opt_kernel(
     }
 
     while (chunk_id < cumsum_chunks) {
-      const int chunk_start_offset = chunk_id * chunk_size;
-
       auto A_ptr =
           A +
           static_cast<int64_t>(head_id) * total_virtual_seqlen * chunk_size +
-          chunk_start_offset * chunk_size;
+          static_cast<int64_t>(chunk_id) * chunk_size * chunk_size;
 
       CUTE_UNROLL
       for (int i = 0; i < 4; ++i) {
@@ -1016,7 +1014,7 @@ CUTE_DEVICE void chunk_kda_inverse_opt_kernel(
           A_local[e] = 0.0f;
         }
 
-        T A_load[16];
+        T A_load[16]{};
         CUTE_UNROLL
         for (int e = 0; e < sg_local_id; ++e) {
           A_load[e] = A_ptr_xx[sg_local_id * chunk_size + e];
