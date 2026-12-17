@@ -34,9 +34,10 @@ void xpuAsyncMemcpy(
     bool is_pinned);
 
 // True if [ptr, ptr + n_bytes) lies wholly inside one range registered with
-// xpu_host_register (prepare_for_device_copy): DMA-capable host memory that
-// sycl::get_pointer_type() reports as usm::alloc::unknown. A range only
-// partly covered, or spanning two registered ranges, is reported false.
+// xpu_host_register. Such a range is DMA-capable even when
+// sycl::get_pointer_type() reports it as usm::alloc::unknown (registered with
+// prepare_for_device_copy). A range only partly covered, or spanning two
+// registered ranges, is reported false.
 // Thread-safe; the answer holds at the time of the call only.
 bool isHostRegistered(const void* ptr, size_t n_bytes);
 

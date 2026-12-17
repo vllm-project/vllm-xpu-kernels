@@ -1509,9 +1509,9 @@ def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
-    """Host memory registered with xpu_host_register is reported by SYCL as
-    usm::alloc::unknown, not USM host. With snapshot_src=False it must still
-    be copied directly, in stream order: the H2D copy must see a D2H copy
+    """Host memory registered with xpu_host_register may be reported by SYCL
+    as usm::alloc::unknown, not USM host. With snapshot_src=False it must
+    still be copied directly, in stream order: the H2D copy must see a D2H copy
     into the same registered range that was queued just before it. The order
     comes from the in-order queue, not from timing.
 

@@ -1,4 +1,5 @@
 #include <sycl/sycl.hpp>
+#include <unistd.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -15,65 +16,104 @@ namespace xpu {
 
 namespace {
 
-// Ranges registered through hostRegister. SYCL reports an imported range as
-// usm::alloc::unknown, so callers that must tell a registered (DMA-capable)
-// range from pageable memory look it up here. Lookups take the lock shared,
-// register and unregister take it exclusive.
+// Ranges registered through hostRegister, mapped to their size and to
+// whether they went through register_host_memory. Lookups take the lock
+// shared, register and unregister take it exclusive.
 //
-// Ordering: hostRegister records a range only after prepare_for_device_copy
-// has succeeded, and hostUnregister forgets it before
-// release_from_device_copy. A lookup therefore never reports a range that is
-// not page-locked at the time of the lookup.
+// Ordering: hostRegister records a range only after registration has
+// succeeded, and hostUnregister forgets it before releasing it. A lookup
+// therefore never reports a range that is not page-locked at the time of the
+// lookup.
+struct Registration {
+  size_t n_bytes;
+  bool usm_host;
+};
 std::shared_mutex& registeredMutex() {
   static std::shared_mutex m;
   return m;
 }
-std::map<uintptr_t, size_t>& registeredRanges() {
-  static std::map<uintptr_t, size_t> r;
+std::map<uintptr_t, Registration>& registeredRanges() {
+  static std::map<uintptr_t, Registration> r;
   return r;
 }
 
-// Page-locks an existing host allocation and imports it into the current
-// device's SYCL context, the SYCL counterpart of cudaHostRegister. Host
-// memory that cannot be obtained from the caching host allocator -- notably
-// a shared mmap region -- is otherwise pageable, which forces staged (H2D)
-// or synchronous (D2H) copies. Registration is scoped to the device's
-// context, so each device that transfers to or from the range must
-// register it separately. Returns false if registration is unsupported or
-// failed, in which case transfers remain correct but slower.
-bool hostRegister(void* ptr, size_t n_bytes) {
-  if (ptr == nullptr || n_bytes == 0) return false;
-
-  auto ctx = vllm::xpu::vllmGetQueue().get_context();
+// register_host_memory maps the range into the device address space as USM
+// host memory, so kernels can read it directly. It needs page-aligned bounds
+// and support on every device in the context.
+bool tryRegisterUsmHost(void* ptr, size_t n_bytes, const sycl::context& ctx) {
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  if (reinterpret_cast<uintptr_t>(ptr) % page != 0 || n_bytes % page != 0)
+    return false;
+  for (const auto& dev : ctx.get_devices())
+    if (!dev.has(sycl::aspect::ext_oneapi_register_host_memory)) return false;
   try {
-    syclex::prepare_for_device_copy(ptr, n_bytes, ctx);
+    syclex::register_host_memory(ptr, n_bytes, ctx);
   } catch (const sycl::exception& e) {
     TORCH_WARN(
-        "prepare_for_device_copy failed (",
+        "register_host_memory failed (",
         e.what(),
-        "); transfers stay correct but fall back to pageable host memory");
+        "); falling back to prepare_for_device_copy");
     return false;
-  }
-  {
-    std::unique_lock<std::shared_mutex> g(registeredMutex());
-    registeredRanges()[reinterpret_cast<uintptr_t>(ptr)] = n_bytes;
   }
   return true;
 }
 
-// Releases a host range previously passed to hostRegister.
+// The SYCL counterpart of cudaHostRegister: page-locks an existing host
+// allocation for the current device's SYCL context. Host memory that cannot
+// be obtained from the caching host allocator -- notably a shared mmap
+// region -- is otherwise pageable, which forces staged (H2D) or synchronous
+// (D2H) copies. Uses register_host_memory where supported, which also makes
+// the range readable by kernels, and otherwise prepare_for_device_copy, which
+// only speeds up copies. Registration is scoped to the device's context, so
+// each device that transfers to or from the range must register it
+// separately. Returns false if registration is unsupported or failed, in
+// which case transfers remain correct but slower.
+bool hostRegister(void* ptr, size_t n_bytes) {
+  if (ptr == nullptr || n_bytes == 0) return false;
+
+  auto ctx = vllm::xpu::vllmGetQueue().get_context();
+  const bool usm_host = tryRegisterUsmHost(ptr, n_bytes, ctx);
+  if (!usm_host) {
+    try {
+      syclex::prepare_for_device_copy(ptr, n_bytes, ctx);
+    } catch (const sycl::exception& e) {
+      TORCH_WARN(
+          "prepare_for_device_copy failed (",
+          e.what(),
+          "); transfers stay correct but fall back to pageable host memory");
+      return false;
+    }
+  }
+  {
+    std::unique_lock<std::shared_mutex> g(registeredMutex());
+    registeredRanges()[reinterpret_cast<uintptr_t>(ptr)] = {n_bytes, usm_host};
+  }
+  return true;
+}
+
+// Releases a host range previously passed to hostRegister. Every command
+// using the range must have completed.
 bool hostUnregister(void* ptr) {
   if (ptr == nullptr) return false;
 
+  bool usm_host = false;
   {
     std::unique_lock<std::shared_mutex> g(registeredMutex());
-    registeredRanges().erase(reinterpret_cast<uintptr_t>(ptr));
+    auto& ranges = registeredRanges();
+    auto it = ranges.find(reinterpret_cast<uintptr_t>(ptr));
+    if (it != ranges.end()) {
+      usm_host = it->second.usm_host;
+      ranges.erase(it);
+    }
   }
   auto ctx = vllm::xpu::vllmGetQueue().get_context();
   try {
-    syclex::release_from_device_copy(ptr, ctx);
+    if (usm_host)
+      syclex::unregister_host_memory(ptr, ctx);
+    else
+      syclex::release_from_device_copy(ptr, ctx);
   } catch (const sycl::exception& e) {
-    TORCH_WARN("release_from_device_copy failed (", e.what(), ")");
+    TORCH_WARN("host unregister failed (", e.what(), ")");
     return false;
   }
   return true;
@@ -93,7 +133,7 @@ bool isHostRegistered(const void* ptr, size_t n_bytes) {
   const uintptr_t offset = p - it->first;
   // Whole-range containment only: a source that runs past the end of its
   // range, even into an adjacent registered range, is not reported.
-  return offset < it->second && n_bytes <= it->second - offset;
+  return offset < it->second.n_bytes && n_bytes <= it->second.n_bytes - offset;
 }
 
 }  // namespace xpu

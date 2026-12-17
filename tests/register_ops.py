@@ -799,10 +799,13 @@ def swap_blocks_batch(
 
 
 def xpu_host_register(ptr: int, n_bytes: int) -> bool:
-    """Page-lock a host range and import it into the device context so
-    transfers use direct DMA. Intended for host memory that cannot come from
-    the caching host allocator, such as a shared mmap region. Returns False if
-    registration is unsupported; transfers stay correct but slower.
+    """Page-lock a host range for the device context so transfers use direct
+    DMA, like cudaHostRegister. Intended for host memory that cannot come from
+    the caching host allocator, such as a shared mmap region. A page-aligned
+    range on a device with ext_oneapi_register_host_memory becomes USM host
+    memory that kernels can read; otherwise it only speeds up copies. Every
+    command using the range must complete before xpu_host_unregister. Returns
+    False if registration is unsupported; transfers stay correct but slower.
 
     ptr is a single-element uint64 tensor holding the raw address rather than
     a plain Python int: a scalar int64 op argument cannot losslessly carry
