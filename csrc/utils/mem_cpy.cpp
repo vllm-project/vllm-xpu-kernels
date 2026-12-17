@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "ops.h"
 #include "utils.h"
@@ -317,6 +318,74 @@ void xpuAsyncMemcpyBatch(
       }
     }
   }
+}
+
+int64_t xpuMemcpyBatchAsync(
+    const uint64_t* dst_ptrs,
+    const uint64_t* src_ptrs,
+    const uint64_t* sizes,
+    int64_t n,
+    int64_t src_access_order,
+    int64_t& fail_idx) {
+  fail_idx = 0;
+  if (src_access_order < kSrcAccessOrderStream ||
+      src_access_order > kSrcAccessOrderAny) {
+    return kMemcpyErrorInvalidValue;
+  }
+  auto& queue = vllm::xpu::vllmGetQueue();
+  const auto ctx = queue.get_context();
+  auto is_host = [&](uint64_t ptr) {
+    auto type = sycl::get_pointer_type(reinterpret_cast<void*>(ptr), ctx);
+    return type != sycl::usm::alloc::device && type != sycl::usm::alloc::shared;
+  };
+  auto is_pageable = [&](uint64_t ptr, uint64_t size) {
+    return is_host(ptr) &&
+           !isUsmHostMemory(reinterpret_cast<void*>(ptr), size, queue);
+  };
+
+  // Host sources read during the call: pageable ones always, since the
+  // device cannot write them asynchronously, and all with DURING_API_CALL.
+  const bool snapshot_all = src_access_order == kSrcAccessOrderDuringApiCall;
+  std::vector<uint8_t> stage_src(n), sync_dst(n);
+  size_t staging_bytes = 0;
+  for (int64_t i = 0; i < n; i++) {
+    if (sizes[i] == 0) continue;
+    stage_src[i] = snapshot_all ? is_host(src_ptrs[i])
+                                : is_pageable(src_ptrs[i], sizes[i]);
+    sync_dst[i] = is_pageable(dst_ptrs[i], sizes[i]);
+    if (stage_src[i]) staging_bytes += sizes[i];
+  }
+
+  at::DataPtr staging;
+  char* staging_ptr = nullptr;
+  if (staging_bytes > 0) {
+    staging = at::getHostAllocator(at::kXPU)->allocate(staging_bytes);
+    staging_ptr = static_cast<char*>(staging.get());
+  }
+  int64_t i = 0;
+  int64_t err = kMemcpySuccess;
+  try {
+    for (; i < n; i++) {
+      size_t size = sizes[i];
+      if (size == 0) continue;
+      const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
+      void* dst = reinterpret_cast<void*>(dst_ptrs[i]);
+      if (stage_src[i]) {
+        std::memcpy(staging_ptr, src, size);
+        src = staging_ptr;
+        staging_ptr += size;
+      }
+      auto event = queue.memcpy(dst, src, size);
+      // The device may only write pageable memory synchronously.
+      if (sync_dst[i]) event.wait();
+    }
+  } catch (const sycl::exception&) {
+    fail_idx = i;
+    err = kMemcpyErrorUnknown;
+  }
+  // Copies already submitted may still read the staging buffer.
+  record_host_alloc_event_if_possible(staging.get(), staging.get_context());
+  return err;
 }
 
 }  // namespace xpu

@@ -798,6 +798,19 @@ def swap_blocks_batch(
                                              snapshot_src)
 
 
+def memcpy_batch_async(
+    dst_ptrs: torch.Tensor,
+    src_ptrs: torch.Tensor,
+    sizes: torch.Tensor,
+    src_access_order: int = 1,
+) -> tuple[int, int]:
+    """cuMemcpyBatchAsync counterpart on the current stream; returns
+    (error code, failing index). Like CUDA, pageable host sources are read
+    during the call and copies to pageable host memory are synchronous."""
+    return torch.ops._C_cache_ops.memcpy_batch_async(dst_ptrs, src_ptrs,
+                                                     sizes, src_access_order)
+
+
 def xpu_host_register(ptr: int, n_bytes: int) -> bool:
     """Page-lock a host range and import it into the device context so
     transfers use direct DMA. Intended for host memory that cannot come from

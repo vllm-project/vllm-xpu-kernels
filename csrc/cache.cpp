@@ -2368,6 +2368,29 @@ void swap_blocks_batch(
       snapshot_src);
 }
 
+std::tuple<int64_t, int64_t> memcpy_batch_async(
+    const torch::Tensor& dst_ptrs,
+    const torch::Tensor& src_ptrs,
+    const torch::Tensor& sizes,
+    int64_t src_access_order) {
+  for (const auto* t : {&dst_ptrs, &src_ptrs, &sizes}) {
+    TORCH_CHECK(
+        t->device().is_cpu() && t->dtype() == torch::kUInt64 &&
+            t->is_contiguous() && t->numel() == sizes.numel(),
+        "dst_ptrs, src_ptrs and sizes must be contiguous CPU uint64 tensors "
+        "of equal length");
+  }
+  int64_t fail_idx = 0;
+  int64_t err = vllm::xpu::xpuMemcpyBatchAsync(
+      dst_ptrs.data_ptr<uint64_t>(),
+      src_ptrs.data_ptr<uint64_t>(),
+      sizes.data_ptr<uint64_t>(),
+      sizes.numel(),
+      src_access_order,
+      fail_idx);
+  return {err, fail_idx};
+}
+
 namespace vllm {
 
 // Kernel for FP8 conversion (matches CUDA convert_fp8_kernel pattern).

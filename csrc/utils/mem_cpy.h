@@ -97,5 +97,39 @@ void xpuAsyncMemcpyBatch(
     int64_t n,
     bool snapshot_src = true);
 
+// Values match CUmemcpySrcAccessOrder and CUresult.
+constexpr int64_t kSrcAccessOrderStream = 1;
+constexpr int64_t kSrcAccessOrderDuringApiCall = 2;
+constexpr int64_t kSrcAccessOrderAny = 3;
+constexpr int64_t kMemcpySuccess = 0;
+constexpr int64_t kMemcpyErrorInvalidValue = 1;
+constexpr int64_t kMemcpyErrorUnknown = 999;
+
+/**
+ * @brief cuMemcpyBatchAsync counterpart: submits N copies to the current
+ *        XPU stream, after all work already queued on it.
+ *
+ * Host memory that is USM host memory, or lies wholly inside one range
+ * registered with xpu_host_register for the stream's device, is copied
+ * asynchronously: with kSrcAccessOrderStream or kSrcAccessOrderAny a source
+ * is read when the stream reaches the copy, with kSrcAccessOrderDuringApiCall
+ * during the call. Like CUDA with pageable memory, other host sources are
+ * read during the call and copies to other host destinations complete before
+ * the call returns. The caller owns every other pointer until the copies
+ * complete.
+ *
+ * @param fail_idx  Index of the failing copy when the result is not success.
+ * @return          kMemcpySuccess, or kMemcpyErrorInvalidValue for an invalid
+ *                  src_access_order, or kMemcpyErrorUnknown if submission
+ *                  failed (copies before fail_idx may have been submitted).
+ */
+int64_t xpuMemcpyBatchAsync(
+    const uint64_t* dst_ptrs,
+    const uint64_t* src_ptrs,
+    const uint64_t* sizes,
+    int64_t n,
+    int64_t src_access_order,
+    int64_t& fail_idx);
+
 }  // namespace xpu
 }  // namespace vllm

@@ -1775,6 +1775,134 @@ def test_swap_blocks_batch_registered_other_device() -> None:
             del host
 
 
+_STREAM, _DURING_API_CALL, _ANY = 1, 2, 3
+
+
+@pytest.mark.parametrize("order", [_STREAM, _DURING_API_CALL, _ANY])
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async_copies(device: str, order: int) -> None:
+    """One batch mixing H2D from registered memory, D2H to pinned memory
+    and D2D."""
+    torch.xpu.set_device(device)
+    size = 1 << 20
+    expected = torch.randint(0, 256, (3, size), dtype=torch.uint8)
+    with mmap.mmap(-1, size) as region:
+        registered = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        assert ops.xpu_host_register(registered.data_ptr(), size)
+        try:
+            registered.copy_(expected[0])
+            pinned = torch.zeros(size, dtype=torch.uint8, pin_memory=True)
+            dev = torch.zeros((3, size), dtype=torch.uint8, device=device)
+            dev[1] = expected[1].to(device)
+            dev[2] = expected[2].to(device)
+            d2d_dst = torch.zeros(size, dtype=torch.uint8, device=device)
+            result = ops.memcpy_batch_async(
+                _u64([dev[0].data_ptr(), pinned.data_ptr(),
+                      d2d_dst.data_ptr()]),
+                _u64([registered.data_ptr(), dev[1].data_ptr(),
+                      dev[2].data_ptr()]),
+                _u64([size] * 3), order)
+            torch.xpu.synchronize()
+            assert result == (0, 0)
+            assert torch.equal(dev[0].cpu(), expected[0])
+            assert torch.equal(pinned, expected[1])
+            assert torch.equal(d2d_dst.cpu(), expected[2])
+        finally:
+            torch.xpu.synchronize()
+            assert ops.xpu_host_unregister(registered.data_ptr())
+            del registered
+
+
+@pytest.mark.parametrize("order", [_STREAM, _ANY])
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async_pageable(device: str, order: int) -> None:
+    """Pageable sources, including ones only partly inside a registered
+    range, are read during the call; a pageable destination is written
+    before the call returns, after the work queued before it."""
+    torch.xpu.set_device(device)
+    size, trials = 1 << 20, 8
+    stored, overwritten = 2, 3
+    with mmap.mmap(-1, 2 * size) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        assert ops.xpu_host_register(host.data_ptr(), size)
+        try:
+            partly_registered = host[size // 2:size // 2 + size]
+            pageable = torch.empty(size, dtype=torch.uint8)
+            src = torch.empty(size, dtype=torch.uint8, device=device)
+            dst = torch.empty((2, size), dtype=torch.uint8, device=device)
+            for _ in range(trials):
+                host.fill_(stored)
+                pageable.fill_(stored)
+                _busy(device)
+                assert ops.memcpy_batch_async(
+                    _u64([dst[0].data_ptr(), dst[1].data_ptr()]),
+                    _u64([pageable.data_ptr(),
+                          partly_registered.data_ptr()]),
+                    _u64([size] * 2), order) == (0, 0)
+                host.fill_(overwritten)
+                pageable.fill_(overwritten)
+                _busy(device)
+                src.fill_(stored + 2)
+                assert ops.memcpy_batch_async(_u64([pageable.data_ptr()]),
+                                              _u64([src.data_ptr()]),
+                                              _u64([size]), order) == (0, 0)
+                assert torch.all(pageable == stored + 2)
+                torch.xpu.synchronize()
+                assert torch.all(dst == stored)
+        finally:
+            torch.xpu.synchronize()
+            assert ops.xpu_host_unregister(host.data_ptr())
+            del host, partly_registered
+
+
+@torch.inference_mode()
+def test_memcpy_batch_async_rejects_invalid_order() -> None:
+    torch.xpu.set_device("xpu:0")
+    src = torch.ones(16, dtype=torch.uint8, device="xpu:0")
+    dst = torch.zeros_like(src)
+    args = (_u64([dst.data_ptr()]), _u64([src.data_ptr()]), _u64([16]))
+    for order in (0, 4):
+        assert ops.memcpy_batch_async(*args, order) == (1, 0)
+    torch.xpu.synchronize()
+    assert torch.all(dst == 0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async_source_access_order(device: str) -> None:
+    """STREAM reads a registered source after the D2H queued before it on the
+    same stream; DURING_API_CALL reads it during the call, before that D2H.
+    """
+    torch.xpu.set_device(device)
+    size, trials = 1 << 20, 8
+    stale, stored = 1, 2
+    src = torch.full((size, ), stored, dtype=torch.uint8, device=device)
+    dst = torch.empty_like(src)
+    with mmap.mmap(-1, size) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        assert ops.xpu_host_register(host.data_ptr(), size)
+        try:
+            to_host = (_u64([host.data_ptr()]), _u64([src.data_ptr()]),
+                       _u64([size]))
+            to_dev = (_u64([dst.data_ptr()]), _u64([host.data_ptr()]),
+                      _u64([size]))
+            for order, expected in ((_STREAM, stored),
+                                    (_DURING_API_CALL, stale)):
+                for _ in range(trials):
+                    host.fill_(stale)
+                    _busy(device)
+                    assert ops.memcpy_batch_async(*to_host) == (0, 0)
+                    assert ops.memcpy_batch_async(*to_dev, order) == (0, 0)
+                    torch.xpu.synchronize()
+                    assert torch.all(dst == expected), order
+        finally:
+            torch.xpu.synchronize()
+            assert ops.xpu_host_unregister(host.data_ptr())
+            del host
+
+
 @pytest.mark.skipif(torch.xpu.device_count() < 2,
                     reason="device-inference bug only manifests on a "
                     "non-zero XPU device (needs >= 2 devices)")
