@@ -21,6 +21,7 @@
 
 #include "ops.h"
 #include "utils.h"
+#include "utils/mem_cpy.h"
 #include "sycl_launch.h"
 
 namespace vllm {
@@ -680,8 +681,8 @@ class InvalidateWrittenSlotsKernel {
 
 bool is_usm_host(const torch::Tensor& t, sycl::queue& queue) {
   return t.device().is_cpu() &&
-         sycl::get_pointer_type(t.const_data_ptr(), queue.get_context()) ==
-             sycl::usm::alloc::host;
+         vllm::xpu::isUsmHostMemory(
+             t.const_data_ptr(), t.nbytes(), queue.get_context());
 }
 
 int64_t

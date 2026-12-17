@@ -6,6 +6,8 @@
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <utility>
+#include <vector>
 
 #include "ops.h"
 #include "utils.h"
@@ -16,25 +18,50 @@ namespace xpu {
 
 namespace {
 
-// Ranges registered through hostRegister, mapped to their size and to
-// whether they went through register_host_memory. Lookups take the lock
-// shared, register and unregister take it exclusive.
+// Ranges registered through hostRegister, tracked per SYCL context with their
+// size, whether they went through register_host_memory, and a ref count for
+// repeated registrations of the same range in one context.
 //
-// Ordering: hostRegister records a range only after registration has
-// succeeded, and hostUnregister forgets it before releasing it. A lookup
-// therefore never reports a range that is not page-locked at the time of the
-// lookup.
+// Locking: hostRegister and hostUnregister hold the lock exclusive across
+// both the SYCL call and the map update; lookups hold it shared across both
+// range containment and sycl::get_pointer_type(). This prevents a concurrent
+// register/unregister from exposing a partially covered range as USM host.
 struct Registration {
   size_t n_bytes;
   bool usm_host;
+  size_t ref_count;
 };
+using RangeMap = std::map<uintptr_t, Registration>;
+
 std::shared_mutex& registeredMutex() {
   static std::shared_mutex m;
   return m;
 }
-std::map<uintptr_t, Registration>& registeredRanges() {
-  static std::map<uintptr_t, Registration> r;
+std::vector<std::pair<sycl::context, RangeMap>>& contextRanges() {
+  static std::vector<std::pair<sycl::context, RangeMap>> r;
   return r;
+}
+
+RangeMap* findRanges(const sycl::context& ctx) {
+  for (auto& [c, m] : contextRanges()) {
+    if (c == ctx) return &m;
+  }
+  return nullptr;
+}
+
+RangeMap& getOrCreateRanges(const sycl::context& ctx) {
+  if (auto* m = findRanges(ctx)) return *m;
+  contextRanges().emplace_back(ctx, RangeMap{});
+  return contextRanges().back().second;
+}
+
+const std::pair<const uintptr_t, Registration>*
+findContaining(const RangeMap& ranges, uintptr_t p) {
+  auto it = ranges.upper_bound(p);
+  if (it == ranges.begin()) return nullptr;
+  --it;
+  if (p - it->first < it->second.n_bytes) return &(*it);
+  return nullptr;
 }
 
 // register_host_memory maps the range into the device address space as USM
@@ -72,6 +99,19 @@ bool hostRegister(void* ptr, size_t n_bytes) {
   if (ptr == nullptr || n_bytes == 0) return false;
 
   auto ctx = vllm::xpu::vllmGetQueue().get_context();
+  const auto p = reinterpret_cast<uintptr_t>(ptr);
+  std::unique_lock<std::shared_mutex> g(registeredMutex());
+  auto& ranges = getOrCreateRanges(ctx);
+  if (auto it = ranges.find(p); it != ranges.end()) {
+    if (it->second.n_bytes == n_bytes) {
+      ++it->second.ref_count;
+      return true;
+    }
+    TORCH_WARN(
+        "xpu_host_register: pointer already registered with a different size");
+    return false;
+  }
+
   const bool usm_host = tryRegisterUsmHost(ptr, n_bytes, ctx);
   if (!usm_host) {
     try {
@@ -84,10 +124,7 @@ bool hostRegister(void* ptr, size_t n_bytes) {
       return false;
     }
   }
-  {
-    std::unique_lock<std::shared_mutex> g(registeredMutex());
-    registeredRanges()[reinterpret_cast<uintptr_t>(ptr)] = {n_bytes, usm_host};
-  }
+  ranges[p] = {n_bytes, usm_host, 1};
   return true;
 }
 
@@ -96,19 +133,19 @@ bool hostRegister(void* ptr, size_t n_bytes) {
 bool hostUnregister(void* ptr) {
   if (ptr == nullptr) return false;
 
-  bool usm_host = false;
-  {
-    std::unique_lock<std::shared_mutex> g(registeredMutex());
-    auto& ranges = registeredRanges();
-    auto it = ranges.find(reinterpret_cast<uintptr_t>(ptr));
-    if (it != ranges.end()) {
-      usm_host = it->second.usm_host;
-      ranges.erase(it);
-    }
-  }
   auto ctx = vllm::xpu::vllmGetQueue().get_context();
+  const auto p = reinterpret_cast<uintptr_t>(ptr);
+  std::unique_lock<std::shared_mutex> g(registeredMutex());
+  auto* ranges = findRanges(ctx);
+  if (ranges == nullptr) return false;
+  auto it = ranges->find(p);
+  if (it == ranges->end()) return false;
+  if (it->second.ref_count > 1) {
+    --it->second.ref_count;
+    return true;
+  }
   try {
-    if (usm_host)
+    if (it->second.usm_host)
       syclex::unregister_host_memory(ptr, ctx);
     else
       syclex::release_from_device_copy(ptr, ctx);
@@ -116,24 +153,35 @@ bool hostUnregister(void* ptr) {
     TORCH_WARN("host unregister failed (", e.what(), ")");
     return false;
   }
+  ranges->erase(it);
   return true;
 }
 
 }  // namespace
 
-bool isHostRegistered(const void* ptr, size_t n_bytes) {
+bool isPinnedHostMemory(
+    const void* ptr, size_t n_bytes, const sycl::context& ctx) {
   const auto p = reinterpret_cast<uintptr_t>(ptr);
   std::shared_lock<std::shared_mutex> g(registeredMutex());
-  const auto& ranges = registeredRanges();
-  // Check the last range starting at or before p. Registered ranges are not
-  // expected to overlap; if they do, a miss here only means a staged copy.
-  auto it = ranges.upper_bound(p);
-  if (it == ranges.begin()) return false;
-  --it;
-  const uintptr_t offset = p - it->first;
-  // Whole-range containment only: a source that runs past the end of its
-  // range, even into an adjacent registered range, is not reported.
-  return offset < it->second.n_bytes && n_bytes <= it->second.n_bytes - offset;
+  if (const auto* ranges = findRanges(ctx)) {
+    if (const auto* entry = findContaining(*ranges, p)) {
+      return n_bytes <= entry->second.n_bytes - (p - entry->first);
+    }
+  }
+  return sycl::get_pointer_type(ptr, ctx) == sycl::usm::alloc::host;
+}
+
+bool isUsmHostMemory(
+    const void* ptr, size_t n_bytes, const sycl::context& ctx) {
+  const auto p = reinterpret_cast<uintptr_t>(ptr);
+  std::shared_lock<std::shared_mutex> g(registeredMutex());
+  if (const auto* ranges = findRanges(ctx)) {
+    if (const auto* entry = findContaining(*ranges, p)) {
+      return entry->second.usm_host &&
+             n_bytes <= entry->second.n_bytes - (p - entry->first);
+    }
+  }
+  return sycl::get_pointer_type(ptr, ctx) == sycl::usm::alloc::host;
 }
 
 }  // namespace xpu

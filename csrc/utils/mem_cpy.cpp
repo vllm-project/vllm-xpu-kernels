@@ -179,16 +179,6 @@ static at::DeviceIndex infer_xpu_device_from_ptr(const void* device_ptr) {
   return -1;
 }
 
-// Pinned host memory: USM host, or lying wholly inside one range registered
-// with xpu_host_register. A range registered via register_host_memory
-// reports usm::alloc::host, so a span that only starts inside a registered
-// range is checked against the range, not the pointer type.
-static bool isPinnedHost(const void* ptr, size_t n_bytes) {
-  if (isHostRegistered(ptr, 1)) return isHostRegistered(ptr, n_bytes);
-  auto ctx = vllm::xpu::vllmGetQueue(0).get_context();
-  return sycl::get_pointer_type(ptr, ctx) == sycl::usm::alloc::host;
-}
-
 void xpuAsyncMemcpyBatch(
     const uint64_t* src_ptrs,
     const uint64_t* dst_ptrs,
@@ -244,12 +234,14 @@ void xpuAsyncMemcpyBatch(
 
   // Without a snapshot, pinned sources are copied directly.
   if (needs_staging && !snapshot_src) {
+    auto ctx = queue.get_context();
     bool all_pinned = true;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
-      all_pinned = isPinnedHost(
+      all_pinned = isPinnedHostMemory(
           reinterpret_cast<const void*>(src_ptrs[i]),
-          static_cast<size_t>(sizes[i]));
+          static_cast<size_t>(sizes[i]),
+          ctx);
     }
     needs_staging = !all_pinned;
   }
@@ -257,12 +249,14 @@ void xpuAsyncMemcpyBatch(
   // D2H into pinned host memory is asynchronous, in stream order, when every
   // destination is pinned.
   if (dst_is_pageable) {
+    auto ctx = queue.get_context();
     bool all_pinned = true;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
-      all_pinned = isPinnedHost(
+      all_pinned = isPinnedHostMemory(
           reinterpret_cast<const void*>(dst_ptrs[i]),
-          static_cast<size_t>(sizes[i]));
+          static_cast<size_t>(sizes[i]),
+          ctx);
     }
     dst_is_pageable = !all_pinned;
   }
