@@ -50,6 +50,9 @@ CASES = {
     # Too shallow to reach the clamp within a chunk.
     "b2_d128_lb_shallow": ((192, 256), 128, "float32", -0.9, (0.0, 0.0),
                            (64, 128)),
+    # Steeper than FlashKDA's [-5, 0) range: skipped by auto even on BMG.
+    "b2_d128_lb_steep": ((192, 256), 128, "float32", -5.5, (0.0, 0.0),
+                         (64, 128)),
 }
 # The chunked pipeline's chunk size and per-chunk log-decay floor.
 CHUNK_SIZE = 64
@@ -153,6 +156,7 @@ def _run(t):
     result["chunk_ran"] = result["flash_ran"] or any(
         "ChunkKdaFwdO" in event.name for event in prof.events())
     result["lower_bound"] = t["lower_bound"]
+    result["head_dim"] = D
     return result
 
 
@@ -266,7 +270,8 @@ def test_auto_skips_chunk_for_steep_bounded_gates(results_dir):
     bmg = torch.ops._xpu_C.is_bmg(torch.xpu.current_device())
     for case, result in auto.items():
         lb = result["lower_bound"]
-        flash = bmg and lb is not None and lb >= -5.0
+        flash = (bmg and result["head_dim"] in (64, 128) and lb is not None
+                 and lb >= -5.0)
         assert result["flash_ran"] == flash, case
         steep = (not flash and lb is not None
                  and CHUNK_SIZE * -lb > -G_FLOOR)
@@ -274,6 +279,9 @@ def test_auto_skips_chunk_for_steep_bounded_gates(results_dir):
         expected = serial[case] if steep else chunk[case]
         for name in ("out", "final", "ckpt"):
             assert torch.equal(result[name], expected[name]), f"{case}/{name}"
+    assert any(not r["flash_ran"] and r["lower_bound"] is not None
+               and CHUNK_SIZE * -r["lower_bound"] > -G_FLOOR
+               for r in auto.values())
     assert any(r["lower_bound"] == -0.9 and r["chunk_ran"]
                for r in auto.values())
 

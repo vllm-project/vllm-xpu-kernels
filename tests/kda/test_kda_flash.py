@@ -50,11 +50,6 @@ CASES = {
     # Checkpoint rows that are not 16-byte aligned, in bf16.
     "unaligned_checkpoints": dict(lens=(160, 96), offsets=(128, 64),
                                   ckpt_dtype="bfloat16", ckpt_skew=1),
-    # No L2 norm with saturated -5 gate: exercises kr = kn * 2^(Gamma-G)
-    # without intermediate overflow while keeping (I + L) well-conditioned.
-    "no_l2norm_saturated": dict(lens=(64, 32), l2norm=False, scale=0.3,
-                                gate_shift=20.0, qk_scale=0.2,
-                                state="float32", offsets=(0, 0)),
     # Broadcast input (stride(1) == 0) must be cloned instead of building an
     # invalid pitch=0 block-2D surface.
     "broadcast_input": dict(lens=(64, 32), broadcast_q=True, offsets=(0, 0)),
@@ -62,6 +57,11 @@ CASES = {
     # pitch_bytes=128 < skew(16) + 128 = 144, so block-2D needs a dense copy.
     "narrow_skewed_pitch": dict(lens=(48, 32), H=1, D=64, layout="dense_skew16",
                                 offsets=(0, 0)),
+    # No L2 norm with saturated -5 gate: exercises kr = kn * 2^(Gamma-G)
+    # without intermediate overflow while keeping (I + L) well-conditioned.
+    "no_l2norm_saturated": dict(lens=(64, 32), l2norm=False, scale=0.3,
+                                gate_shift=20.0, qk_scale=0.2,
+                                state="float32", offsets=(0, 0)),
 }
 
 # Long enough to span two workspace segments (512 MiB, 808 tiles at 48 heads
@@ -267,12 +267,38 @@ def _auto_backend():
     return os.environ.get("VLLM_XPU_KDA_PREFILL_BACKEND", "auto") == "auto"
 
 
+@pytest.fixture(scope="module")
+def _require_chunk_build():
+    env = dict(os.environ)
+    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = "chunk"
+    env.setdefault("PYTHONPATH", os.getcwd())
+    code = (
+        "import torch, vllm_xpu_kernels._xpu_C\n"
+        "t = torch.zeros(1, 1, 1, 64, dtype=torch.bfloat16, device='xpu')\n"
+        "try:\n"
+        "    torch.ops._xpu_C.kda_prefill(t, t, t, t, t,\n"
+        "        torch.zeros(1, 1, 1, dtype=torch.bfloat16, device='xpu'),\n"
+        "        torch.zeros(1, device='xpu'), None, 1.0, None, True,\n"
+        "        torch.tensor([0, 1], dtype=torch.int32, device='xpu'))\n"
+        "except RuntimeError as e:\n"
+        "    if 'has no chunked KDA prefill' in str(e):\n"
+        "        raise SystemExit(2)\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code],
+                          env=env,
+                          capture_output=True,
+                          text=True)
+    if done.returncode == 2:
+        pytest.skip("this build has no chunked KDA prefill")
+    assert done.returncode == 0, done.stderr
+
+
 @requires_flash
 @pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
 @pytest.mark.parametrize("lower_bound,flash", [(-5.0, True), (-1.0, True),
                                                (-5.5, False), (None, False)])
 @torch.inference_mode()
-def test_auto_backend_selection(lower_bound, flash):
+def test_auto_backend_selection(_require_chunk_build, lower_bound, flash):
     """Bounded gates the 16-token tiles can represent take FlashKDA; a
     steeper bound or the softplus gate never does."""
     import vllm_xpu_kernels._xpu_C  # noqa: F401

@@ -174,12 +174,13 @@ PREFILL_CASES = {
 
 @pytest.mark.parametrize("case", list(PREFILL_CASES))
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("head_dim", [32, 64])
 @pytest.mark.parametrize("lower_bound", [None, -5.0])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
-def test_kda_prefill(case, dtype, lower_bound, state_dtype):
+def test_kda_prefill(case, dtype, head_dim, lower_bound, state_dtype):
     lens, offsets = PREFILL_CASES[case]
-    H, D = 4, 64
+    H, D = 4, head_dim
     T, N = sum(lens), len(lens)
     # A retention-regime logit keeps the bounded gate inside the chunked
     # pipeline's decay range; test_kda_backends.py covers the fallback.
@@ -373,6 +374,7 @@ def test_kda_prefill_unaligned_final_state(with_initial):
 
 @pytest.mark.parametrize("mode", ["decode", "spec", "spec_no_accepted"])
 @pytest.mark.parametrize("layout", ["dense", "packed", "odd"])
+@pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype,state_dtype", [
     (torch.bfloat16, torch.float32),
     (torch.bfloat16, torch.bfloat16),
@@ -381,8 +383,9 @@ def test_kda_prefill_unaligned_final_state(with_initial):
 ])
 @pytest.mark.parametrize("lower_bound", [None, -5.0])
 @torch.inference_mode()
-def test_kda_recurrent(mode, layout, dtype, state_dtype, lower_bound):
-    H, D, num_slots = 4, 128, 16
+def test_kda_recurrent(mode, layout, head_dim, dtype, state_dtype,
+                       lower_bound):
+    H, D, num_slots = 4, head_dim, 16
     if mode == "decode":
         lens = (1, 1, 1, 1)
         # Slot 0 (vLLM's null block) and -1 are padding.
