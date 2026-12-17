@@ -194,6 +194,9 @@ MINI_PYTEST_PARAMS = {
     "test_swap_blocks_batch_h2d_registered_partial": {
         "device": ["xpu:0"],
     },
+    "test_swap_blocks_batch_d2h_registered_partial": {
+        "device": ["xpu:0"],
+    },
     "test_gather_and_maybe_dequant_cache_mla": {
         "block_size": [8],
         "num_blocks": [8],
@@ -1576,10 +1579,11 @@ def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
         "of the D2H copy, so this test cannot tell staged from direct")
 
 
-# Source spans (offset, size) in bytes, given the range size R and a block
+# Host spans (offset, size) in bytes, given the range size R and a block
 # size B, inside a 3R-byte mmap whose middle third [R, 2R) is registered.
 # "direct": every span lies wholly inside the registered range. "staged": at
-# least one span reaches outside it, so the whole batch must be staged.
+# least one span reaches outside it, so the whole batch must be staged (H2D)
+# or copied synchronously (D2H).
 _REG_PARTIAL_CASES = {
     # Whole range, and the first and last block: both edges inclusive.
     "whole": ("direct", lambda R, B: [(R, R)]),
@@ -1681,6 +1685,94 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
             f"{case}: {trials - seen_new} of {trials} trials missed the "
             "preceding D2H copy; a source wholly inside the registered range "
             "was not read in stream order")
+
+
+def _u64(values: list[int]) -> torch.Tensor:
+    return torch.tensor(np.array(values, dtype=np.uint64))
+
+
+def _busy(device: str) -> None:
+    a = torch.randn(4096, 4096, device=device)
+    for _ in range(12):
+        a = torch.mm(a, a)
+
+
+@pytest.mark.parametrize("case", list(_REG_PARTIAL_CASES))
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_d2h_registered_partial(device: str,
+                                                  case: str) -> None:
+    """A D2H batch is asynchronous only if every destination lies inside one
+    xpu_host_register'd range; otherwise it is copied synchronously, so the
+    data is in place when the call returns even with the queue busy.
+    "direct" cases must be asynchronous in at least one trial, which shows
+    the test tells the two paths apart."""
+    torch.xpu.set_device(device)
+    block, reg, trials = 1 << 16, 16 << 16, 8
+    expect, spans_of = _REG_PARTIAL_CASES[case]
+    spans = spans_of(reg, block)
+    total = sum(size for _, size in spans)
+    src = torch.full((total, ), 7, device=device, dtype=torch.uint8)
+    offsets = np.cumsum([0] + [size for _, size in spans])[:-1].tolist()
+
+    with mmap.mmap(-1, 3 * reg) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = host.data_ptr()
+        assert ops.xpu_host_register(base + reg, reg)
+        try:
+            args = (_u64([src.data_ptr() + o for o in offsets]),
+                    _u64([base + off for off, _ in spans]),
+                    _u64([size for _, size in spans]))
+            dst = [host[off:off + size] for off, size in spans]
+            ready_at_return = 0
+            for _ in range(trials):
+                host.fill_(3)
+                _busy(device)
+                ops.swap_blocks_batch(*args)
+                ready_at_return += all(bool(torch.all(d == 7)) for d in dst)
+                torch.xpu.synchronize(device)
+                assert all(bool(torch.all(d == 7)) for d in dst)
+        finally:
+            assert ops.xpu_host_unregister(base + reg)
+            del host, dst
+
+    if expect == "staged":
+        assert ready_at_return == trials, (
+            f"{case}: a destination outside the registered range was "
+            "copied asynchronously")
+    else:
+        assert ready_at_return < trials, (
+            f"{case}: destinations inside the registered range were never "
+            "copied asynchronously")
+
+
+@pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPUs")
+@torch.inference_mode()
+def test_swap_blocks_batch_registered_other_device() -> None:
+    """A range registered for xpu:0 is not pinned for copies on xpu:1, where
+    Level Zero rejects any DMA from it: an H2D copy from it with
+    snapshot_src=False must be staged."""
+    size, trials = 1 << 20, 8
+    with mmap.mmap(-1, size) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        torch.xpu.set_device("xpu:0")
+        assert ops.xpu_host_register(host.data_ptr(), size)
+        try:
+            torch.xpu.set_device("xpu:1")
+            dev = torch.empty(size, device="xpu:1", dtype=torch.uint8)
+            args = (_u64([host.data_ptr()]), _u64([dev.data_ptr()]),
+                    _u64([size]))
+            for _ in range(trials):
+                host.fill_(7)
+                _busy("xpu:1")
+                ops.swap_blocks_batch(*args, snapshot_src=False)
+                host.fill_(5)
+                torch.xpu.synchronize("xpu:1")
+                assert torch.all(dev == 7), "H2D source was not staged"
+        finally:
+            torch.xpu.synchronize("xpu:1")
+            assert ops.xpu_host_unregister(host.data_ptr())
+            del host
 
 
 @pytest.mark.skipif(torch.xpu.device_count() < 2,

@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import mmap
+import os
 
 import pytest
 import torch
 
 from tests import register_ops as ops
+
+DEVICES = [
+    f"xpu:{i}" for i in range(1 if torch.xpu.device_count() == 1 else 2)
+]
 
 # CI/mini scope parameter overrides
 MINI_PYTEST_PARAMS = {
@@ -13,6 +18,9 @@ MINI_PYTEST_PARAMS = {
         "device": ["xpu:0"],
     },
     "test_host_register_mmap_kernel_read": {
+        "device": ["xpu:0"],
+    },
+    "test_host_register_beyond_max_alloc_size": {
         "device": ["xpu:0"],
     },
     "test_host_register_rejects_unaligned": {
@@ -84,10 +92,22 @@ def test_host_register_mmap_roundtrip(device: str) -> None:
             del host
 
 
-@pytest.mark.parametrize("device", ["xpu:0"])
+def _kernel_read_rows(host: torch.Tensor, rows: torch.Tensor,
+                      device: str) -> torch.Tensor:
+    """Read 16 rows of a 2D host tensor with a GPU kernel."""
+    hot = torch.zeros((4, 4, host.shape[1]), dtype=host.dtype, device=device)
+    rows = rows.to(device=device, dtype=torch.int32).view(1, 16)
+    slots = torch.arange(16, dtype=torch.int32, device=device).view(1, 16)
+    torch.ops._C_cache_ops.hisparse_gather_plan(host, hot, rows, slots,
+                                                 torch.ones_like(slots))
+    torch.xpu.synchronize()
+    return hot.view(16, -1).cpu()
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_host_register_mmap_kernel_read(device: str) -> None:
     """Page-aligned registration on a capable device yields USM host memory
-    that GPU kernels can read directly."""
+    that GPU kernels on that device can read directly."""
     host_rows = 16
     row_width = 1024
     total = host_rows * row_width  # 16 KiB, page-aligned
@@ -111,21 +131,58 @@ def test_host_register_mmap_kernel_read(device: str) -> None:
             assert ops.xpu_host_register(host_ptr, total)
             assert ops.xpu_host_unregister(host_ptr)
 
-            hot = torch.zeros((4, 4, row_width),
-                              dtype=torch.uint8,
-                              device=device)
-            idx = torch.arange(host_rows, dtype=torch.int32,
-                               device=device).view(1, host_rows)
-            mask = torch.ones_like(idx)
-            torch.ops._C_cache_ops.hisparse_gather_plan(
-                host, hot, idx, idx, mask)
-            torch.xpu.synchronize()
-            torch.testing.assert_close(hot.view(host_rows, row_width).cpu(),
-                                       host)
+            got = _kernel_read_rows(host, torch.arange(host_rows), device)
+            torch.testing.assert_close(got, host)
         finally:
             torch.xpu.synchronize()
             assert ops.xpu_host_unregister(host_ptr)
             del host
+
+
+@pytest.mark.parametrize("device", ["xpu:0"])
+def test_host_register_beyond_max_alloc_size(device: str) -> None:
+    """A range larger than one register_host_memory call allows is
+    registered in chunks; kernels can read rows past the first chunk."""
+    torch.xpu.set_device(device)
+    row_width = 4096
+    # max_mem_alloc_size never exceeds the device memory.
+    total = (torch.xpu.get_device_properties(device).total_memory //
+             row_width + 1) * row_width
+    page = os.sysconf("SC_PAGE_SIZE")
+    if os.sysconf("SC_AVPHYS_PAGES") * page < 2 * total:
+        pytest.skip("not enough free host memory to pin the range")
+
+    with mmap.mmap(-1, total) as region:
+        host = torch.frombuffer(memoryview(region),
+                                dtype=torch.uint8).view(-1, row_width)
+        rows = torch.arange(host.shape[0] - 16, host.shape[0])
+        host[rows] = torch.randint(0, 256, (16, row_width), dtype=torch.uint8)
+        assert ops.xpu_host_register(host.data_ptr(), total)
+        try:
+            got = _kernel_read_rows(host, rows, device)
+            torch.testing.assert_close(got, host[rows])
+        finally:
+            assert ops.xpu_host_unregister(host.data_ptr())
+            del host
+
+
+@pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPUs")
+def test_host_register_rejects_conflict() -> None:
+    """A registered pointer cannot be registered again with another size or
+    for another device; the original registration is kept."""
+    with mmap.mmap(-1, 8192) as region:
+        buf = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = buf.data_ptr()
+        torch.xpu.set_device("xpu:0")
+        assert ops.xpu_host_register(base, 8192)
+        try:
+            assert not ops.xpu_host_register(base, 4096)
+            torch.xpu.set_device("xpu:1")
+            assert not ops.xpu_host_register(base, 8192)
+        finally:
+            assert ops.xpu_host_unregister(base)
+        assert not ops.xpu_host_unregister(base)
+        del buf
 
 
 @pytest.mark.parametrize("device", ["xpu:0"])

@@ -104,8 +104,9 @@ findContaining(const RangeMap& ranges, uintptr_t p) {
 // The SYCL counterpart of cudaHostRegister: page-locks an existing host
 // allocation and maps it into the current device as USM host memory via
 // register_host_memory, so both DMA transfers and GPU kernels on that device
-// can access it directly. A range is mapped for one device at a time. Both
-// ptr and n_bytes must be page-aligned and the device must have
+// can access it directly. A range is mapped for one device at a time: copies
+// from or to it on any other device fail, and kernels there must not read it.
+// Both ptr and n_bytes must be page-aligned and the device must have
 // aspect::ext_oneapi_register_host_memory.
 // Returns false if unsupported, unaligned, or registration failed.
 bool hostRegister(void* ptr, size_t n_bytes) {
