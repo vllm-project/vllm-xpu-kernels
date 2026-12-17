@@ -386,10 +386,10 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
           const float log_raw =
               log_cum[e] +
               kda_gate::native_log_gate(gv[e] + bias[e], head_a, lower_bound);
-          if (log_raw < g_floor) {
+          if (!(log_raw >= g_floor)) {
             report_decay_saturation(fallback_flags, batch_id);
           }
-          log_cum[e] = sycl::fmax(log_raw, g_floor);
+          log_cum[e] = log_raw < g_floor ? g_floor : log_raw;
           const float decay = sycl::native::exp(log_cum[e]);
           const float inv_decay = sycl::native::recip(decay);
           last_decay[e] = decay;
@@ -563,7 +563,7 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
             // head_dim is a multiple of 4 here, and the row base is a multiple
             // of head_dim, so the vec4 view is always correctly aligned. One
             // 8-byte load per lane replaces four strided 2-byte gathers.
-            using Vec4 = sycl::vec<T, 4>;
+            using Vec4 = VecPack<T, 4>;
             const Vec4* q4 = reinterpret_cast<const Vec4*>(q + base);
             const Vec4* k4 = reinterpret_cast<const Vec4*>(k + base);
             const int vecs_per_lane = keys_per_lane >> 2;
@@ -573,8 +573,8 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
               const Vec4 kv = k4[idx];
               CUTE_UNROLL
               for (int t = 0; t < 4; ++t) {
-                const float qf = static_cast<float>(qv[t]);
-                const float kf = static_cast<float>(kv[t]);
+                const float qf = static_cast<float>(qv.data[t]);
+                const float kf = static_cast<float>(kv.data[t]);
                 q_sum += qf * qf;
                 k_sum += kf * kf;
               }
@@ -631,10 +631,10 @@ CUTE_DEVICE void chunk_kda_prepare_kernel(
         auto emit = [&](int c, float gate, float kv, float qv, T vv) {
           log_cum +=
               kda_gate::native_log_gate(gate + bias, head_a, lower_bound);
-          if (log_cum < g_floor) {
+          if (!(log_cum >= g_floor)) {
             report_decay_saturation(fallback_flags, batch_id);
           }
-          log_cum = sycl::fmax(log_cum, g_floor);
+          log_cum = log_cum < g_floor ? g_floor : log_cum;
           const float decay = sycl::native::exp(log_cum);
           // exp(-log_cum) costs a second transcendental and, worse, does not
           // cancel exactly against `decay`; the reciprocal does both better.
