@@ -153,5 +153,6 @@ void chunk_kda_xe2(
       static_cast<int>(batch_size),
       static_cast<int>(vt),
       static_cast<int>(num_heads),
-      static_cast<int>(head_dim));
+      static_cast<int>(head_dim),
+      static_cast<int>(device.index()));
 }

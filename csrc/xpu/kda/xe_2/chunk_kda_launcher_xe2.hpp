@@ -61,12 +61,10 @@ void chunk_kda_launcher(
     const int batch_size,
     const int total_virtual_seqlen,
     const int num_heads,
-    const int head_dim) {
+    const int head_dim,
+    const int device_index) {
   using Element_non_CV = cutlass::platform::remove_cv_t<T>;
   auto op = XE_DPAS_TT<8, float, Element_non_CV>{};
-
-  const int sm_count =
-      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
 
   // Every stage is decomposed as one work-group per (chunk, head). Sizing the
   // launch from the actual chunk count (rather than a fixed occupancy target)
@@ -218,7 +216,7 @@ void chunk_kda_launcher(
       cute::MMA_Atom<decltype(op)>,
       cute::Layout<WGTileInv>,
       SGLayoutInv>::TiledMMA;
-  if (!vllm::xpu::is_pvc()) {
+  if (vllm::xpu::is_bmg(device_index)) {
     auto mma = MMAInverse{};
     const int wg_size = cute::size(mma);
     sycl::range<3> local(1, 1, wg_size);
@@ -240,6 +238,9 @@ void chunk_kda_launcher(
   } else {
     // PVC hits an accumulator issue with the blocked DPAS inverse, so keep the
     // scalar forward substitution available there.
+    const int sm_count =
+        cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
+            device_index);
     const int wg_size = 64;
     sycl::range<3> local(1, 1, wg_size);
     sycl::range<3> global(1, sm_count * MaxThreadsPerSM / wg_size, 1);
