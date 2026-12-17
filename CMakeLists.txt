@@ -10,6 +10,31 @@ cmake_minimum_required(VERSION 3.26)
 # If you want to only build one target, make sure to install it manually: cmake
 # --build . --target _C cmake --install . --component _C
 project(vllm_extensions LANGUAGES CXX)
+
+# Ninja job pool that caps how many memory-heavy SYCL/CuTe translation units
+# compile at once. A handful of grouped-GEMM TUs (mxfp4 / w4a8 / fp8 / mxfp8 and
+# the fused gate/up instantiations) peak well above the ~8 GB/process the build
+# normally assumes, so running several of them concurrently OOM-kills the
+# compiler even on a 187 GB host (greedy runner TUs peak at up to ~90 GB each).
+# Sources tagged with the JOB_POOL_COMPILE source property (CMake >= 4.4) set to
+# heavy_compile share this pool and so serialize against each other, while all
+# the light TUs keep compiling at full MAX_JOBS parallelism. Override the cap
+# with -DVLLM_HEAVY_COMPILE_JOBS=<n> (only meaningful for the Ninja generator).
+if(NOT DEFINED VLLM_HEAVY_COMPILE_JOBS)
+  set(VLLM_HEAVY_COMPILE_JOBS 4)
+endif()
+# Append to (do not overwrite) any existing JOB_POOLS: setup.py already defines
+# the default `compile` pool via -DCMAKE_JOB_POOLS, and clobbering it leaves
+# Ninja with an "unknown pool name 'compile'" error. The JOB_POOLS global
+# property is initialized from the CMAKE_JOB_POOLS cache variable, so merge both
+# sources before appending our pool.
+get_property(_existing_job_pools GLOBAL PROPERTY JOB_POOLS)
+if(NOT _existing_job_pools AND DEFINED CMAKE_JOB_POOLS)
+  set(_existing_job_pools "${CMAKE_JOB_POOLS}")
+endif()
+list(APPEND _existing_job_pools "heavy_compile=${VLLM_HEAVY_COMPILE_JOBS}")
+set_property(GLOBAL PROPERTY JOB_POOLS ${_existing_job_pools})
+
 # XPU by default, used by setup.py
 set(VLLM_TARGET_DEVICE
     "xpu"
@@ -44,7 +69,7 @@ set(SYCL_SUPPORTED_ARCHS "intel_gpu_pvc;intel_gpu_bmg_g21;intel_gpu_bmg_g31")
 #
 # TODO: we need to align torch version with used in vLLM.
 #
-set(TORCH_SUPPORTED_VERSION_XPU "2.15.0")
+set(TORCH_SUPPORTED_VERSION_XPU "2.16.0")
 
 set(BUILD_SYCL_TLA_KERNELS
     ON
@@ -61,6 +86,10 @@ set(ONEDNN_GIT_TAG
 # ARCHITECTURE OPTIONS
 option(VLLM_XPU_ENABLE_XE2 "Enable XE2 architecture kernels" ON)
 option(VLLM_XPU_ENABLE_XE3P "Enable XE3 architecture kernels" ON)
+# Xe3(p)-only companion libraries (see add_xe3_companion_library). Can be turned
+# OFF independently of VLLM_XPU_ENABLE_XE3P to work around IGC versions that
+# miscompile them. Build-time env: BUILD_QUANT_ASM_XE3=OFF.
+option(BUILD_QUANT_ASM_XE3 "Build the Xe3 companion (asm) libraries" ON)
 
 # KERNEL OPTIONS — each controls whether the corresponding Python extension is
 # built. Override from the command line with -D<NAME>=OFF or via the
@@ -172,6 +201,10 @@ endif()
 # Update cmake's `CMAKE_PREFIX_PATH` with torch location.
 #
 append_cmake_prefix_path("torch" "torch.utils.cmake_prefix_path")
+if(XPU_SYCL_COMPILER STREQUAL "dpclang")
+  # FindPkgConfig searches this prefix for sycl-dpcpp-*.pc.
+  list(PREPEND CMAKE_PREFIX_PATH "${CMPLR_ROOT}")
+endif()
 
 #
 # Import torch cmake configuration.
@@ -237,6 +270,19 @@ message(STATUS "FetchContent base directory: ${FETCHCONTENT_BASE_DIR}")
 set(CMAKE_INSTALL_RPATH "$ORIGIN")
 
 if(VLLM_GPU_LANG STREQUAL "SYCL")
+  # Kernels use the SYCL maximum_registers property and the
+  # -fsycl-targets=intel_gpu_<arch> AOT targets, both need DPC++ >= 2026.2.
+  # Torch's FindSYCLToolkit maps dpclang 7.2.0 to oneAPI 20260200.
+  if(XPU_SYCL_COMPILER STREQUAL "dpclang")
+    if(NOT SYCL_COMPILER_VERSION OR SYCL_COMPILER_VERSION LESS 20260200)
+      message(FATAL_ERROR "dpclang >= 7.2 is required.")
+    endif()
+  elseif(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "2026.2")
+    message(
+      FATAL_ERROR
+        "DPC++ >= 2026.2 is required (found ${CMAKE_CXX_COMPILER_VERSION}).")
+  endif()
+
   #
   # For SYCL we want to use the same flags as CUDA, so we set them here. Note
   # that SYCL does not support all CUDA flags, so some of them will be ignored.
@@ -250,8 +296,8 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
   # VLLM_XPU_AOT_DEVICES and VLLM_XPU_XE2_AOT_DEVICES Example: export
   # VLLM_XPU_AOT_DEVICES="pvc,bmg-g21-a0" export
   # VLLM_XPU_XE2_AOT_DEVICES="pvc,bmg-g31-a0"
-  set(AOT_DEVICES "pvc,bmg,bmg-g21-a0,bmg-g31-a0")
-  set(XE2_AOT_DEVICES "pvc,bmg,bmg-g21-a0,bmg-g31-a0")
+  set(AOT_DEVICES "pvc,bmg")
+  set(XE2_AOT_DEVICES "pvc,bmg")
   # XE3 (Xe3p / CRI) AOT targets. Only used when VLLM_XPU_ENABLE_XE3P is ON;
   # add_xe3_kernel_library links the XE3 kernel lib for these devices.
   set(XE3_AOT_DEVICES "cri,cri-a0")
@@ -273,6 +319,20 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
     set(AOT_DEVICES "${AOT_DEVICES},${XE3_AOT_DEVICES}")
   endif()
 
+  # SPIR-V extensions passed to llvm-spirv. resolve_sycl_aot_flags() forwards
+  # them once per -fsycl-targets entry (-Xspirv-translator=<target>), since the
+  # implicit form cannot be used with more than one target.
+  set(SYCL_SPIRV_EXT_FLAGS
+      "-spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate"
+  )
+
+  # Resolve AOT compile and link flags for the combined AOT_DEVICES list:
+  # supported Intel GPUs map to -fsycl-targets=intel_gpu_<arch>,..., anything
+  # else (e.g. stepping-specific names) falls back to spir64_gen.
+  resolve_sycl_aot_flags(
+    "${AOT_DEVICES}" COMPILE_FLAGS_OUT AOT_SYCL_COMPILE_FLAGS LINK_FLAGS_OUT
+    AOT_SYCL_LINK_FLAGS)
+
   # ============= COMPILE OPTIONS ==================
   set(SYCL_FLAGS "")
   set(SYCL_KERNEL_OPTIONS)
@@ -282,12 +342,11 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
   list(APPEND SYCL_FLAGS "-lze_loader")
   list(APPEND SYCL_FLAGS "-Wno-unused-command-line-argument")
 
-  set(SYCL_COMPILE_FLAGS ${SYCL_FLAGS})
-  set(SYCL_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS} "-O3" "-DNDEBUG")
-  if(AOT_DEVICES)
-    set(SYCL_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS} -fsycl-targets=spir64_gen)
-  endif()
-  # Final build option be like: icpx -fsycl -fsycl-target=spir64_gen
+  # Target-agnostic base compile flags shared with arch-specific sub-libraries
+  # (XE2/XE3/companion) so each target adds its own -fsycl-targets=... cleanly.
+  set(SYCL_COMPILE_FLAGS_BASE ${SYCL_FLAGS} "-O3" "-DNDEBUG")
+  set(SYCL_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS_BASE} ${AOT_SYCL_COMPILE_FLAGS})
+  # Final build option be like: icpx -fsycl -fsycl-targets=intel_gpu_cri
   # ${SYCL_KERNEL_OPTIONS} -fsycl-host-compiler=gcc
   # -fsycl-host-compiler-options='${CMAKE_HOST_FLAGS}' kernel.cpp -o kernel.o
   set(VLLM_GPU_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS})
@@ -298,27 +357,17 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
   # For l0 ops like getMemoryInfo
   list(APPEND SYCL_LINK_FLAGS "-lze_loader")
   list(APPEND SYCL_LINK_FLAGS "-Wno-unused-command-line-argument")
+  # Target-agnostic base device link flags; each target appends its own resolved
+  # AOT flags from resolve_sycl_aot_flags().
   set(SYCL_DEVICE_LINK_FLAGS ${SYCL_LINK_FLAGS})
   set(SYCL_DEVICE_LINK_FLAGS
       ${SYCL_DEVICE_LINK_FLAGS} -fsycl-max-parallel-link-jobs=16
       -flink-huge-device-code)
-  set(SYCL_DEVICE_LINK_FLAGS
-      ${SYCL_DEVICE_LINK_FLAGS}
-      "-Xspirv-translator;-spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate"
-  )
-  if(AOT_DEVICES)
-    list(APPEND SYCL_DEVICE_LINK_FLAGS -fsycl-targets=spir64_gen
-         -Xsycl-target-backend=spir64_gen)
-  endif()
 
-  # Final link option be like: icpx -fsycl -fsycl-target=spir64_gen
-  # ${SYCL_DEVICE_LINK_FLAGS} -Xsycl-target-backend=spir64_gen
-  # '${SYCL_OFFLINE_COMPILER_FLAGS}' kernel.o -o device-code.o
-  set(FINAL_LINK_OPTIONS "")
-  list(APPEND FINAL_LINK_OPTIONS ${SYCL_DEVICE_LINK_FLAGS})
-  if(AOT_DEVICES)
-    list(APPEND FINAL_LINK_OPTIONS "-device ${AOT_DEVICES}")
-  endif()
+  # Final link option be like: icpx -fsycl -fsycl-targets=...
+  # ${SYCL_DEVICE_LINK_FLAGS} -Xspirv-translator=<target> '-spirv-ext=...'
+  # [-Xsycl-target-backend=spir64_gen '-device ...'] kernel.o -o device-code.o
+  set(FINAL_LINK_OPTIONS ${SYCL_DEVICE_LINK_FLAGS} ${AOT_SYCL_LINK_FLAGS})
 
   set(VLLM_GPU_LINK_FLAGS ${FINAL_LINK_OPTIONS})
 
@@ -337,7 +386,7 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
   # Set CUTLASS_REVISION. Used for FetchContent. Also fixes some bogus messages
   # when building.
   set(CUTLASS_REVISION
-      "7b56b936b87f799f80dde60c2fd8d11c1128cebb"
+      "7b112378bc05c5155a61f71156de3aa08bc153f9"
       CACHE STRING "CUTLASS revision to use")
 
   if(DEFINED ENV{VLLM_CUTLASS_SRC_DIR})
@@ -389,7 +438,13 @@ if(VLLM_GPU_LANG STREQUAL "SYCL")
       OFF
       CACHE BOOL "DISABLE CUDA")
 
+  # SYCL-TLA checks for Clang >= 19, not the DPC++ release number.
+  block(PROPAGATE cutlass-sycl_SOURCE_DIR)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "DPClang")
+    set(CMAKE_CXX_COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION_INTERNAL}")
+  endif()
   FetchContent_MakeAvailable(cutlass-sycl)
+  endblock()
   set(CUTLASS_INCLUDE_DIR
       ${cutlass-sycl_SOURCE_DIR}/include
       CACHE PATH "CUTLASS Header Library")
@@ -425,7 +480,8 @@ if(BUILD_SYCL_TLA_KERNELS)
       ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
       ${CUTLASS_APP_INCLUDE_DIR})
 
-  set(SYCL_TLA_KERNELS_COMPILE_FLAGS ${VLLM_GPU_COMPILE_FLAGS})
+  # Per-library AOT targets are appended in add_xe{2,3}_kernel_library.
+  set(SYCL_TLA_KERNELS_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS_BASE})
   list(APPEND SYCL_TLA_KERNELS_COMPILE_FLAGS ${VLLM_CUTLASS_FLAGS})
   list(APPEND SYCL_TLA_KERNELS_COMPILE_FLAGS "-fno-sycl-instrument-device-code")
 
@@ -462,29 +518,6 @@ if(BUILD_SYCL_TLA_KERNELS)
     # branch on it (mirrors intel_gpu_cri DPC++ target above).
     list(APPEND SYCL_TLA_KERNELS_COMPILE_FLAGS
          "-D__SYCL_TARGET_INTEL_GPU_CRI__")
-    # The intel_gpu_cri SYCL architecture enumerator only exists on CRI-enabled
-    # oneAPI toolchains. Detect it so is_xe3p_arch() (csrc/utils.h) can
-    # reference it when available and fall back to intel_gpu_nvl_p otherwise.
-    get_filename_component(_icpx_bindir "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    set(_sycl_arch_def
-        "${_icpx_bindir}/../include/sycl/ext/oneapi/experimental/device_architecture.def"
-    )
-    if(EXISTS "${_sycl_arch_def}")
-      file(STRINGS "${_sycl_arch_def}" _cri_arch_lines
-           REGEX "intel_gpu_cri[^_]")
-      if(_cri_arch_lines)
-        message(STATUS "Toolchain supports intel_gpu_cri architecture")
-        list(APPEND SYCL_TLA_COMPILE_OPTIONS -DVLLM_XPU_HAS_INTEL_GPU_CRI)
-      else()
-        message(
-          STATUS
-            "Toolchain lacks intel_gpu_cri; is_xe3p_arch() will use intel_gpu_nvl_p only"
-        )
-      endif()
-    endif()
-    # Xe3p can use 512-GRF per thread on newer toolchains, but pin to 256-GRF
-    # for now so the XE3 kernels build consistently across oneAPI releases.
-    set(VLLM_XPU_XE3P_GRF_SIZE 256)
     if(MOE_KERNELS_ENABLED)
       add_subdirectory(csrc/xpu/grouped_gemm/xe_3)
       list(APPEND GROUPED_GEMM_LIB_NAME "grouped_gemm_xe_3")
@@ -578,12 +611,82 @@ endif()
 #
 
 #
+# Xe3(p)-only companion libraries.
+#
+# An extension is AOT compiled for every device in AOT_DEVICES, so it cannot
+# carry an Xe3-only instruction -- ocloc rejects it for the Xe2 targets. Such
+# sources are compiled a second time into a companion library built for Xe3
+# alone; a dispatcher picks the copy to call at runtime.
+#
+# add_xe3_companion_library(<target> <guard_variable> <source> [<define>...])
+#
+function(add_xe3_companion_library target guard source)
+  if(NOT VLLM_XPU_ENABLE_XE3P
+     OR NOT BUILD_QUANT_ASM_XE3
+     OR NOT ${guard})
+    return()
+  endif()
+  message(STATUS "Enabling ${target} library (Xe3-only companion).")
+
+  add_library(${target} SHARED "${source}")
+  set_property(TARGET ${target} PROPERTY CXX_STANDARD 20)
+  # Unlike VLLM_GPU_COMPILE_FLAGS / VLLM_GPU_LINK_FLAGS, which may also carry
+  # Xe2 devices such as bmg/pvc in a combined build, these libraries must only
+  # compile and AOT-link for Xe3 devices (cri/nvl).
+  set(_xe3_devices "")
+  if(AOT_DEVICES)
+    set(_xe3_devices "${XE3_AOT_DEVICES}")
+  endif()
+  resolve_sycl_aot_flags("${_xe3_devices}" COMPILE_FLAGS_OUT _xe3_compile_flags
+                         LINK_FLAGS_OUT _xe3_link_flags)
+  set(_compile_flags ${VLLM_GPU_COMPILE_FLAGS})
+  list(FILTER _compile_flags EXCLUDE REGEX "^-fsycl-targets=")
+  target_compile_options(${target} PRIVATE ${_compile_flags}
+                                           ${_xe3_compile_flags} -fPIC)
+  # Keep the fast path on regardless of how VLLM_GPU_COMPILE_FLAGS is built.
+  target_compile_definitions(${target} PRIVATE ${ARGN})
+  target_include_directories(${target} PRIVATE csrc ${VLLM_XPU_INCLUDE_DIR})
+  target_link_libraries(${target} PRIVATE torch ${TORCH_LIBRARIES})
+
+  target_link_options(${target} PRIVATE ${SYCL_DEVICE_LINK_FLAGS}
+                      ${_xe3_link_flags})
+
+  # Ship alongside the extensions; global rpath is already $ORIGIN.
+  set_target_properties(${target} PROPERTIES LIBRARY_OUTPUT_DIRECTORY
+                                             "${CMAKE_BINARY_DIR}/")
+  install(TARGETS ${target} LIBRARY DESTINATION vllm_xpu_kernels
+                                    COMPONENT ${target})
+endfunction()
+
+# link_xe3_companion(<extension> <target> <available_define>)
+function(link_xe3_companion extension target available_define)
+  if(NOT VLLM_XPU_ENABLE_XE3P)
+    return()
+  endif()
+  if(TARGET ${target})
+    target_link_libraries(${extension} PRIVATE ${target})
+    target_compile_definitions(${extension} PRIVATE ${available_define}=1)
+  else()
+    message(STATUS "${target} disabled; ${extension} keeps the portable "
+                   "implementation for every device.")
+  endif()
+endfunction()
+
+add_xe3_companion_library(quant_asm_xe_3 BASIC_KERNELS_ENABLED
+                          "csrc/quant_asm_entry.cpp" VLLM_XPU_ENABLE_XE3=1)
+
+add_xe3_companion_library(
+  inv_rope_asm_xe_3 XPU_SPECIFIC_KERNELS_ENABLED
+  "csrc/xpu/inv_rope_asm_entry.cpp" VLLM_XPU_SYCL_FCVT_ENABLED=1)
+
+#
 # _C extension
 #
 if(BASIC_KERNELS_ENABLED)
   message(STATUS "Enabling C extension.")
   set(VLLM_EXT_SRC
       "csrc/cache.cpp"
+      "csrc/hisparse.cpp"
       "csrc/layernorm.cpp"
       "csrc/layernorm_quant.cpp"
       "csrc/activation.cpp"
@@ -592,6 +695,8 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/torch_bindings.cpp"
       "csrc/quantization/fp8/fp8_quant.cpp"
       "csrc/quantization/fp4/mxfp4_quant.cpp"
+      "csrc/quant_dispatch.cpp"
+      "csrc/quantization/fused_kernels/fused_gelu_mxfp8_quant.cpp"
       "csrc/quantization/fused_kernels/fused_silu_mul_block_quant.cpp"
       "csrc/quantization/fused_kernels/fused_silu_mul_mxfp4_quant.cpp"
       "csrc/xpu_view.cpp"
@@ -623,6 +728,11 @@ if(BASIC_KERNELS_ENABLED)
     USE_SABI
     3
     WITH_SOABI)
+
+  target_compile_definitions(_C PRIVATE VLLM_FP8_QUANT_DISABLE_ASM=1
+                                        VLLM_MXFP4_QUANT_DISABLE_ASM=1)
+
+  link_xe3_companion(_C quant_asm_xe_3 VLLM_QUANT_ASM_AVAILABLE)
 
 endif()
 
@@ -682,14 +792,18 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
       "csrc/xpu/sycl/deepseek_qnorm_rope_kv_insert.cpp"
       "csrc/xpu/sycl/deepseek_inv_rope_bf16.cpp"
       "csrc/xpu/sycl/deepseek_inv_rope_fp8_quant.cpp"
+      "csrc/xpu/inv_rope_dispatch.cpp"
       "csrc/xpu/sycl/deepseek_fused_indexer_q_rope_fp8.cpp"
       "csrc/xpu/sycl/deepseek_fused_indexer_q_rope_mxfp4.cpp"
       "csrc/xpu/sycl/fused_input_norm.cpp"
       "csrc/xpu/sycl/fused_kv_compress_norm_rope_insert_sparse_attn.cpp"
+      "csrc/xpu/sycl/fused_rope_norm_store_kv_fp8.cpp"
       "csrc/xpu/sycl/multimodal_rope.cpp"
       "csrc/xpu/sycl/apply_rotary_emb.cpp"
+      "csrc/xpu/qwen4_exp/qwen4_exp_ops.cpp"
       "csrc/xpu/rand/exponential.cpp"
-      "csrc/xpu/utils.cpp")
+      "csrc/xpu/utils.cpp"
+      "csrc/xpu/vmm.cpp")
   if(MOE_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_XPU_SRC
          "csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp"
@@ -745,6 +859,8 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
     USE_SABI
     3
     WITH_SOABI)
+
+  link_xe3_companion(_xpu_C inv_rope_asm_xe_3 VLLM_INV_ROPE_ASM_AVAILABLE)
 endif()
 
 #

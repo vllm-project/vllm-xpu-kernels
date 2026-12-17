@@ -6,10 +6,12 @@
 #include <string>
 
 #include "dispatch_utils.h"
+#include "quantization/fp8/fp8_quant_asm.h"
 #include "quantization/fp8/quant_utils.h"
 #include "quantization/utils.h"
 #include "utils.h"
 #include "utils/mem_cpy.h"
+#include "quant_ns.h"
 #include "sycl_launch.h"
 
 // FP8 E4M3 scale divisor for Intel GPU
@@ -27,6 +29,7 @@ constexpr int kDsMlaRopeOffset = kDsMlaScalesOffset + kDsMlaNumTiles * 4;
 constexpr int kDsMlaEntryBytes = kDsMlaRopeOffset + kDsMlaPeDim * 2;
 
 namespace vllm {
+inline namespace VLLM_QUANT_KERNEL_NS {
 
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
 class reshape_and_cache_kernel {
@@ -293,7 +296,8 @@ class reshape_and_cache_flash_kernel {
         k_scale_(k_scale),
         v_scale_(v_scale) {}
 
-  void operator()(const sycl::nd_item<1>& item) const {
+  void operator()
+      [[sycl::reqd_sub_group_size(32)]] (const sycl::nd_item<1>& item) const {
     int64_t group_idx = item.get_group(0);
     int64_t local_idx = item.get_local_id(0);
     int local_range = item.get_local_range(0);
@@ -315,11 +319,22 @@ class reshape_and_cache_flash_kernel {
         value_cache_ + block_idx * block_stride_ + block_offset * page_stride_;
 
     constexpr int VEC_SIZE = (sizeof(scalar_t) == 2) ? 8 : 4;
+#ifdef VLLM_FP8_QUANT_ASM_ENABLED
+    // The Xe3p fcvt path multiplies, so it needs the inverted scale.
+    float k_scale_val =
+        (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : 1.0f / *k_scale_;
+    float v_scale_val =
+        (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : 1.0f / *v_scale_;
+
+    fp8::CopyWithInvScaleOpAsm<cache_t, scalar_t, kv_dt> k_op{k_scale_val};
+    fp8::CopyWithInvScaleOpAsm<cache_t, scalar_t, kv_dt> v_op{v_scale_val};
+#else
     float k_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : *k_scale_;
     float v_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : *v_scale_;
 
     fp8::CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_scale_val};
     fp8::CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_scale_val};
+#endif
     vectorize_with_alignment<VEC_SIZE>(
         key_src, key_dst, n, local_idx, local_range, k_op);
     vectorize_with_alignment<VEC_SIZE>(
@@ -559,6 +574,142 @@ class gather_cache_kernel {
   const int32_t* __restrict__ seq_starts;  // Optional: starting offsets per
 };
 
+class dequantize_and_gather_k_cache_kernel {
+ public:
+  static constexpr int kSubgroupSize = 32;
+  static constexpr int kRowsPerGroup = 2;
+  // DeepseekV4 K-cache token layout: 448 FP8 values quantized in blocks of 64
+  // (7 UE8M0 scale bytes stored in an 8-byte group), followed by 64 raw BF16
+  // values, for 448 + 64 * 2 = 576 bytes per token.
+  static constexpr int kFp8Dim = 448;
+  static constexpr int kQuantBlockSize = 64;
+  static constexpr int kTokenDataBytes = 576;
+  static constexpr int kTokenScaleBytes = 8;
+  // Trailing raw BF16 values and the resulting dequantized head dim.
+  static constexpr int kTailDim =
+      (kTokenDataBytes - kFp8Dim) / sizeof(at::BFloat16);
+  static constexpr int kHeadDim = kFp8Dim + kTailDim;
+  // Each step dequantizes 8 values: an 8-byte load and a 16-byte store.
+  static constexpr int kVecSize = 8;
+  static constexpr int kNumFp8Vecs = kFp8Dim / kVecSize;
+
+  dequantize_and_gather_k_cache_kernel(
+      at::BFloat16* __restrict__ out,
+      const uint8_t* __restrict__ k_cache,
+      const int32_t* __restrict__ seq_lens,
+      const int32_t* __restrict__ gather_lens,
+      const int32_t* __restrict__ block_table,
+      int64_t out_stride0,
+      int64_t out_stride1,
+      int64_t cache_block_stride,
+      int64_t block_table_stride,
+      int32_t cache_block_size,
+      int32_t offset,
+      int32_t max_rows)
+      : out_(out),
+        k_cache_(k_cache),
+        seq_lens_(seq_lens),
+        gather_lens_(gather_lens),
+        block_table_(block_table),
+        out_stride0_(out_stride0),
+        out_stride1_(out_stride1),
+        cache_block_stride_(cache_block_stride),
+        block_table_stride_(block_table_stride),
+        cache_block_size_(cache_block_size),
+        offset_(offset),
+        max_rows_(max_rows) {}
+
+  void operator() [[sycl::reqd_sub_group_size(kSubgroupSize)]] (
+      const sycl::nd_item<2>& item) const {
+    const int row_tile = static_cast<int>(item.get_group(0));
+    const int batch_idx = static_cast<int>(item.get_group(1));
+    const int subgroup_idx = static_cast<int>(item.get_local_id(0));
+    const int lane = static_cast<int>(item.get_local_id(1));
+
+    const int seq_len = seq_lens_[batch_idx];
+    const int gather_len =
+        gather_lens_ == nullptr ? seq_len : gather_lens_[batch_idx];
+    const int out_row = row_tile * kRowsPerGroup + subgroup_idx;
+    // The grid is rounded up to kRowsPerGroup rows, so also guard against the
+    // output/block_table capacity.
+    if (out_row >= gather_len || out_row >= max_rows_) {
+      return;
+    }
+
+    const int start_pos = seq_len - gather_len;
+    const int pos = start_pos + out_row;
+    const int block_in_seq = pos / cache_block_size_;
+    const int pos_in_block = pos % cache_block_size_;
+
+    const int64_t block_table_batch_offset =
+        static_cast<int64_t>(batch_idx) * block_table_stride_;
+    const int64_t physical_block_idx =
+        block_table_[block_table_batch_offset + block_in_seq];
+
+    const uint8_t* cache_block_ptr =
+        k_cache_ + physical_block_idx * cache_block_stride_;
+    const uint8_t* token_data_ptr =
+        cache_block_ptr + static_cast<int64_t>(pos_in_block) * kTokenDataBytes;
+    const uint8_t* token_scale_ptr =
+        cache_block_ptr +
+        static_cast<int64_t>(cache_block_size_) * kTokenDataBytes +
+        static_cast<int64_t>(pos_in_block) * kTokenScaleBytes;
+
+    at::BFloat16* out_row_ptr =
+        out_ + static_cast<int64_t>(batch_idx) * out_stride0_ +
+        static_cast<int64_t>(offset_ + out_row) * out_stride1_;
+
+    // Load all scale bytes at once; they share one 8-byte group.
+    const uint64_t scale_bits =
+        *reinterpret_cast<const uint64_t*>(token_scale_ptr);
+
+    // kQuantBlockSize is a multiple of kVecSize, so each vector stays inside
+    // one quant block and shares a single scale.
+    constexpr int kVecsPerQuantBlock = kQuantBlockSize / kVecSize;
+    for (int vec_idx = lane; vec_idx < kNumFp8Vecs; vec_idx += kSubgroupSize) {
+      // A UE8M0 byte is the IEEE-754 biased exponent of 2^(byte-127).
+      const uint32_t exponent_bits = static_cast<uint32_t>(
+          (scale_bits >> ((vec_idx / kVecsPerQuantBlock) * 8)) & 0xFFu);
+      const float scale = sycl::bit_cast<float>(exponent_bits << 23);
+
+      const vec_n_t<uint8_t, kVecSize> src =
+          *reinterpret_cast<const vec_n_t<uint8_t, kVecSize>*>(
+              token_data_ptr + vec_idx * kVecSize);
+
+      vec_n_t<at::BFloat16, kVecSize> dst;
+#pragma unroll
+      for (int i = 0; i < kVecSize; ++i) {
+        const at::Float8_e4m3fn fp8_val =
+            sycl::bit_cast<at::Float8_e4m3fn>(src.val[i]);
+        dst.val[i] =
+            static_cast<at::BFloat16>(static_cast<float>(fp8_val) * scale);
+      }
+      *reinterpret_cast<vec_n_t<at::BFloat16, kVecSize>*>(
+          out_row_ptr + vec_idx * kVecSize) = dst;
+    }
+
+    // Tail BF16 payload [448:512]: 64 values == 32 words, one per work-item.
+    const uint32_t* tail_src =
+        reinterpret_cast<const uint32_t*>(token_data_ptr + kFp8Dim);
+    uint32_t* tail_dst = reinterpret_cast<uint32_t*>(out_row_ptr + kFp8Dim);
+    tail_dst[lane] = tail_src[lane];
+  }
+
+ private:
+  at::BFloat16* __restrict__ out_;
+  const uint8_t* __restrict__ k_cache_;
+  const int32_t* __restrict__ seq_lens_;
+  const int32_t* __restrict__ gather_lens_;
+  const int32_t* __restrict__ block_table_;
+  int64_t out_stride0_;
+  int64_t out_stride1_;
+  int64_t cache_block_stride_;
+  int64_t block_table_stride_;
+  int32_t cache_block_size_;
+  int32_t offset_;
+  int32_t max_rows_;
+};
+
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
 class indexer_k_quant_and_cache_kernel {
  public:
@@ -569,7 +720,7 @@ class indexer_k_quant_and_cache_kernel {
       const int head_dim,
       const int quant_block_size,
       const int cache_block_size,
-      const int cache_stride,
+      const int64_t cache_block_stride,
       bool use_ue8m0)
       : k_(k),
         kv_cache_(kv_cache),
@@ -577,7 +728,7 @@ class indexer_k_quant_and_cache_kernel {
         head_dim_(head_dim),
         quant_block_size_(quant_block_size),
         cache_block_size_(cache_block_size),
-        cache_stride_(cache_stride),
+        cache_block_stride_(cache_block_stride),
         use_ue8m0_(use_ue8m0) {}
 
   void operator()(const sycl::nd_item<2>& item_id) const {
@@ -614,9 +765,12 @@ class indexer_k_quant_and_cache_kernel {
     if (use_ue8m0_) {
       scale = sycl::exp2(sycl::ceil(sycl::log2(scale)));
     }
-    // Put scale in the back of quanted values for the sake of data contiuity
-    const int64_t dst_offset = block_idx * cache_block_size_ * cache_stride_ +
-                               block_offset * head_dim_ + head_dim_idx;
+    // Put scale in the back of quanted values for the sake of data contiuity.
+    // Blocks may be strided (e.g. a per-layer view into a KV pool shared by
+    // several layers), so address blocks with the cache's block stride.
+    const int64_t block_base = block_idx * cache_block_stride_;
+    const int64_t dst_offset =
+        block_base + block_offset * head_dim_ + head_dim_idx;
 
     fp8::CopyWithScaleOp<cache_t, scalar_t, kv_dt> op{scale};
     for (int i = 0; i < VEC_SIZE; i++) {
@@ -625,10 +779,9 @@ class indexer_k_quant_and_cache_kernel {
 
     if (local_y == 0) {
       const int64_t dst_scale_idx =
-          block_idx * cache_block_size_ * cache_stride_ +
-          cache_block_size_ * head_dim_ +
+          block_base + cache_block_size_ * head_dim_ +
           (block_offset * head_dim_ + head_dim_idx) * 4 / quant_block_size_;
-      reinterpret_cast<float*>(kv_cache_)[dst_scale_idx / 4] = scale;
+      *reinterpret_cast<float*>(kv_cache_ + dst_scale_idx) = scale;
     }
   }
 
@@ -639,7 +792,7 @@ class indexer_k_quant_and_cache_kernel {
   const int64_t head_dim_;
   const int64_t quant_block_size_;
   const int64_t cache_block_size_;
-  const int64_t cache_stride_;
+  const int64_t cache_block_stride_;  // in cache_t (byte) elements
   const bool use_ue8m0_;
 };
 
@@ -1063,29 +1216,39 @@ class cp_gather_and_upconvert_fp8_kv_cache_kernel {
   const int64_t dst_entry_stride_;
 };
 
+}  // namespace VLLM_QUANT_KERNEL_NS
 }  // namespace vllm
 
-// KV_T is the stored data type of kv-cache.
-// CACHE_T is the data type of key and value tensors.
-// KV_DTYPE is the real data type of kv-cache.
-#define CALL_RESHAPE_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)        \
-  vllm::xpu::sycl_kernel_submit(                               \
-      queue,                                                   \
-      sycl::nd_range<1>(grid * block, block),                  \
-      vllm::reshape_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>( \
-          reinterpret_cast<KV_T*>(key.data_ptr()),             \
-          reinterpret_cast<KV_T*>(value.data_ptr()),           \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),    \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),  \
-          slot_mapping.data_ptr<int64_t>(),                    \
-          key_stride,                                          \
-          value_stride,                                        \
-          num_heads,                                           \
-          head_size,                                           \
-          block_size,                                          \
-          x,                                                   \
-          reinterpret_cast<const float*>(k_scale.data_ptr()),  \
-          reinterpret_cast<const float*>(v_scale.data_ptr())));
+// Only reshape_and_cache_flash has an Xe3p asm quant path and is routed through
+// the runtime dispatcher (quant_dispatch.cpp). It is emitted under
+// VLLM_QUANT_NS so the fallback build (_C) and the asm build
+// (libquant_asm_xe_3.so) export distinct symbols. The remaining cache ops have
+// no asm path: they stay in the global namespace and are compiled ONLY into _C
+// (guarded out of the asm build to avoid duplicate global symbols when _C links
+// libquant_asm_xe_3.so).
+
+#ifndef VLLM_QUANT_ASM_BUILD
+   // KV_T is the stored data type of kv-cache.
+  // CACHE_T is the data type of key and value tensors.
+  // KV_DTYPE is the real data type of kv-cache.
+  #define CALL_RESHAPE_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)        \
+    vllm::xpu::sycl_kernel_submit(                               \
+        queue,                                                   \
+        sycl::nd_range<1>(grid * block, block),                  \
+        vllm::reshape_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>( \
+            reinterpret_cast<KV_T*>(key.data_ptr()),             \
+            reinterpret_cast<KV_T*>(value.data_ptr()),           \
+            reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),    \
+            reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),  \
+            slot_mapping.data_ptr<int64_t>(),                    \
+            key_stride,                                          \
+            value_stride,                                        \
+            num_heads,                                           \
+            head_size,                                           \
+            block_size,                                          \
+            x,                                                   \
+            reinterpret_cast<const float*>(k_scale.data_ptr()),  \
+            reinterpret_cast<const float*>(v_scale.data_ptr())));
 
 void reshape_and_cache(
     torch::Tensor& key,
@@ -1113,6 +1276,11 @@ void reshape_and_cache(
   DISPATCH_BY_KV_CACHE_DTYPE(
       key.scalar_type(), kv_cache_dtype, CALL_RESHAPE_AND_CACHE);
 }
+#endif  // VLLM_QUANT_ASM_BUILD
+
+// reshape_and_cache_flash: the only cache op with an Xe3p asm quant path.
+// Emitted under VLLM_QUANT_NS in both the fallback (_C) and asm builds.
+namespace VLLM_QUANT_NS {
 
 #define CALL_RESHAPE_AND_CACHE_FLASH_STRIDED(KV_T, CACHE_T, KV_DTYPE)        \
   vllm::xpu::sycl_kernel_submit(                                             \
@@ -1208,49 +1376,53 @@ void reshape_and_cache_flash(
   }
 }
 
-// KV_T is the data type of key and value tensors.
-// CACHE_T is the stored data type of kv-cache.
-// KV_DTYPE is the real data type of kv-cache.
-#define CALL_CONCAT_AND_CACHE_MLA_IDX(KV_T, CACHE_T, KV_DTYPE, INDEX_T)    \
-  vllm::xpu::sycl_kernel_submit(                                           \
-      queue,                                                               \
-      sycl::nd_range<1>(grid * block, block),                              \
-      vllm::concat_and_cache_mla_kernel<KV_T, CACHE_T, KV_DTYPE, INDEX_T>( \
-          reinterpret_cast<KV_T*>(kv_c.data_ptr()),                        \
-          reinterpret_cast<KV_T*>(k_pe.data_ptr()),                        \
-          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                 \
-          slot_mapping.data_ptr<int64_t>(),                                \
-          block_stride,                                                    \
-          entry_stride,                                                    \
-          kv_c_stride,                                                     \
-          k_pe_stride,                                                     \
-          kv_lora_rank,                                                    \
-          pe_dim,                                                          \
-          block_size,                                                      \
-          reinterpret_cast<const float*>(scale.data_ptr()),                \
-          skip_scale));
+}  // namespace VLLM_QUANT_NS
 
-#define CALL_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE)           \
-  if (use_int32_index) {                                             \
-    CALL_CONCAT_AND_CACHE_MLA_IDX(KV_T, CACHE_T, KV_DTYPE, int);     \
-  } else {                                                           \
-    CALL_CONCAT_AND_CACHE_MLA_IDX(KV_T, CACHE_T, KV_DTYPE, int64_t); \
-  }
+#ifndef VLLM_QUANT_ASM_BUILD
 
-#define CALL_CONCAT_AND_CACHE_DS_MLA(KV_T)                           \
-  vllm::xpu::sycl_kernel_submit(                                     \
-      queue,                                                         \
-      sycl::nd_range<2>(grid * block, block),                        \
-      vllm::concat_and_cache_ds_mla_kernel<KV_T, kDsMlaTileThreads>( \
-          reinterpret_cast<const KV_T*>(kv_c.data_ptr()),            \
-          reinterpret_cast<const KV_T*>(k_pe.data_ptr()),            \
-          reinterpret_cast<uint8_t*>(kv_cache.data_ptr()),           \
-          slot_mapping.data_ptr<int64_t>(),                          \
-          block_stride,                                              \
-          entry_stride,                                              \
-          kv_c_stride,                                               \
-          k_pe_stride,                                               \
-          block_size));
+  // KV_T is the data type of key and value tensors.
+  // CACHE_T is the stored data type of kv-cache.
+  // KV_DTYPE is the real data type of kv-cache.
+  #define CALL_CONCAT_AND_CACHE_MLA_IDX(KV_T, CACHE_T, KV_DTYPE, INDEX_T)    \
+    vllm::xpu::sycl_kernel_submit(                                           \
+        queue,                                                               \
+        sycl::nd_range<1>(grid * block, block),                              \
+        vllm::concat_and_cache_mla_kernel<KV_T, CACHE_T, KV_DTYPE, INDEX_T>( \
+            reinterpret_cast<KV_T*>(kv_c.data_ptr()),                        \
+            reinterpret_cast<KV_T*>(k_pe.data_ptr()),                        \
+            reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                 \
+            slot_mapping.data_ptr<int64_t>(),                                \
+            block_stride,                                                    \
+            entry_stride,                                                    \
+            kv_c_stride,                                                     \
+            k_pe_stride,                                                     \
+            kv_lora_rank,                                                    \
+            pe_dim,                                                          \
+            block_size,                                                      \
+            reinterpret_cast<const float*>(scale.data_ptr()),                \
+            skip_scale));
+
+  #define CALL_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE)           \
+    if (use_int32_index) {                                             \
+      CALL_CONCAT_AND_CACHE_MLA_IDX(KV_T, CACHE_T, KV_DTYPE, int);     \
+    } else {                                                           \
+      CALL_CONCAT_AND_CACHE_MLA_IDX(KV_T, CACHE_T, KV_DTYPE, int64_t); \
+    }
+
+  #define CALL_CONCAT_AND_CACHE_DS_MLA(KV_T)                           \
+    vllm::xpu::sycl_kernel_submit(                                     \
+        queue,                                                         \
+        sycl::nd_range<2>(grid * block, block),                        \
+        vllm::concat_and_cache_ds_mla_kernel<KV_T, kDsMlaTileThreads>( \
+            reinterpret_cast<const KV_T*>(kv_c.data_ptr()),            \
+            reinterpret_cast<const KV_T*>(k_pe.data_ptr()),            \
+            reinterpret_cast<uint8_t*>(kv_cache.data_ptr()),           \
+            slot_mapping.data_ptr<int64_t>(),                          \
+            block_stride,                                              \
+            entry_stride,                                              \
+            kv_c_stride,                                               \
+            k_pe_stride,                                               \
+            block_size));
 
 void concat_and_cache_mla(
     torch::Tensor& kv_c,          // [num_tokens, kv_lora_rank]
@@ -1347,24 +1519,24 @@ void concat_and_cache_mla(
       kv_c.scalar_type(), kv_cache_dtype, CALL_CONCAT_AND_CACHE_MLA);
 }
 
-#define CALL_CP_GATHER_AND_UPCONVERT_FP8_KV_CACHE(DST_T)          \
-  vllm::xpu::sycl_kernel_submit(                                  \
-      queue,                                                      \
-      sycl::nd_range<1>(grid * block, block),                     \
-      vllm::cp_gather_and_upconvert_fp8_kv_cache_kernel<          \
-          DST_T,                                                  \
-          kUpconvertThreads>(                                     \
-          reinterpret_cast<const uint8_t*>(src_cache.data_ptr()), \
-          reinterpret_cast<DST_T*>(dst.data_ptr()),               \
-          block_table.data_ptr<int32_t>(),                        \
-          workspace_starts.data_ptr<int32_t>(),                   \
-          seq_starts_ptr,                                         \
-          static_cast<int32_t>(batch_size),                       \
-          block_size,                                             \
-          block_table_stride,                                     \
-          cache_block_stride,                                     \
-          cache_entry_stride,                                     \
-          dst_entry_stride));
+  #define CALL_CP_GATHER_AND_UPCONVERT_FP8_KV_CACHE(DST_T)          \
+    vllm::xpu::sycl_kernel_submit(                                  \
+        queue,                                                      \
+        sycl::nd_range<1>(grid * block, block),                     \
+        vllm::cp_gather_and_upconvert_fp8_kv_cache_kernel<          \
+            DST_T,                                                  \
+            kUpconvertThreads>(                                     \
+            reinterpret_cast<const uint8_t*>(src_cache.data_ptr()), \
+            reinterpret_cast<DST_T*>(dst.data_ptr()),               \
+            block_table.data_ptr<int32_t>(),                        \
+            workspace_starts.data_ptr<int32_t>(),                   \
+            seq_starts_ptr,                                         \
+            static_cast<int32_t>(batch_size),                       \
+            block_size,                                             \
+            block_table_stride,                                     \
+            cache_block_stride,                                     \
+            cache_entry_stride,                                     \
+            dst_entry_stride));
 
 void cp_gather_and_upconvert_fp8_kv_cache(
     torch::Tensor const& src_cache,         // [num_blocks, block_size, 656]
@@ -1435,23 +1607,179 @@ void cp_gather_and_upconvert_fp8_kv_cache(
   CALL_CP_GATHER_AND_UPCONVERT_FP8_KV_CACHE(sycl::ext::oneapi::bfloat16);
 }
 
-// Macro to dispatch the kernel based on the data type.
-#define CALL_GATHER_CACHE(CPY_DTYPE)                          \
-  vllm::xpu::sycl_kernel_submit(                              \
-      queue,                                                  \
-      sycl::nd_range<2>(grid * block, block),                 \
-      vllm::gather_cache_kernel<CPY_DTYPE>(                   \
-          reinterpret_cast<CPY_DTYPE*>(src_cache.data_ptr()), \
-          reinterpret_cast<CPY_DTYPE*>(dst.data_ptr()),       \
-          block_table.data_ptr<int32_t>(),                    \
-          cu_seq_lens.data_ptr<int32_t>(),                    \
-          block_size,                                         \
-          entry_size,                                         \
-          block_table_stride,                                 \
-          cache_block_stride,                                 \
-          cache_entry_stride,                                 \
-          dst_entry_stride,                                   \
-          seq_starts_ptr));
+void dequantize_and_gather_k_cache(
+    torch::Tensor& out,
+    torch::Tensor const& k_cache,
+    torch::Tensor const& seq_lens,
+    const std::optional<torch::Tensor>& gather_lens,
+    torch::Tensor const& block_table,
+    int64_t block_size,
+    int64_t offset) {
+  CHECK_DEVICE(out);
+  CHECK_CONTIGUOUS(seq_lens);
+  if (gather_lens.has_value()) {
+    CHECK_CONTIGUOUS(gather_lens.value());
+  }
+
+  TORCH_CHECK(
+      out.scalar_type() == at::ScalarType::BFloat16, "out must be bfloat16");
+  TORCH_CHECK(
+      k_cache.scalar_type() == at::ScalarType::Byte, "k_cache must be uint8");
+  TORCH_CHECK(
+      seq_lens.scalar_type() == at::ScalarType::Int, "seq_lens must be int32");
+  TORCH_CHECK(
+      block_table.scalar_type() == at::ScalarType::Int,
+      "block_table must be int32");
+  if (gather_lens.has_value()) {
+    TORCH_CHECK(
+        gather_lens.value().scalar_type() == at::ScalarType::Int,
+        "gather_lens must be int32");
+  }
+
+  TORCH_CHECK(out.dim() == 3, "out must be [batch, tokens, head_dim]");
+  TORCH_CHECK(k_cache.dim() == 2, "k_cache must be [num_blocks, block_bytes]");
+  TORCH_CHECK(seq_lens.dim() == 1, "seq_lens must be 1D");
+  TORCH_CHECK(block_table.dim() == 2, "block_table must be 2D");
+  if (gather_lens.has_value()) {
+    TORCH_CHECK(gather_lens.value().dim() == 1, "gather_lens must be 1D");
+    TORCH_CHECK(
+        gather_lens.value().size(0) == seq_lens.size(0),
+        "gather_lens batch must match seq_lens");
+  }
+
+  TORCH_CHECK(
+      out.device() == k_cache.device(),
+      "out and k_cache must be on the same device");
+  TORCH_CHECK(
+      out.device() == seq_lens.device(),
+      "out and seq_lens must be on the same device");
+  TORCH_CHECK(
+      out.device() == block_table.device(),
+      "out and block_table must be on the same device");
+  if (gather_lens.has_value()) {
+    TORCH_CHECK(
+        out.device() == gather_lens.value().device(),
+        "out and gather_lens must be on the same device");
+  }
+
+  TORCH_CHECK(out.size(0) == seq_lens.size(0), "out batch must match seq_lens");
+  TORCH_CHECK(
+      block_table.size(0) == seq_lens.size(0),
+      "block_table batch must match seq_lens");
+  constexpr int64_t head_dim =
+      vllm::dequantize_and_gather_k_cache_kernel::kHeadDim;
+  TORCH_CHECK(out.size(2) == head_dim, "out head dim must be ", head_dim);
+  TORCH_CHECK(block_size > 0, "block_size must be > 0");
+  TORCH_CHECK(offset >= 0, "offset must be >= 0");
+  TORCH_CHECK(offset < out.size(1), "offset must be < out token dimension");
+  TORCH_CHECK(
+      block_table.size(1) > 0,
+      "block_table must have at least one block per sequence");
+
+  const int64_t min_block_bytes =
+      block_size *
+      (vllm::dequantize_and_gather_k_cache_kernel::kTokenDataBytes +
+       vllm::dequantize_and_gather_k_cache_kernel::kTokenScaleBytes);
+  TORCH_CHECK(
+      k_cache.stride(1) == 1,
+      "k_cache must be byte-addressable contiguous on the last dimension");
+  TORCH_CHECK(
+      block_table.stride(1) == 1,
+      "block_table last dim must be contiguous (stride==1)");
+  TORCH_CHECK(
+      k_cache.size(1) >= min_block_bytes,
+      "k_cache block_bytes is too small for DeepseekV4 layout. required >= ",
+      min_block_bytes,
+      ", got ",
+      k_cache.size(1));
+
+  // The kernel dequantizes with kVecSize-wide loads from k_cache and
+  // kVecSize-wide stores into out, so both must stay naturally aligned for
+  // every token row.
+  constexpr int64_t vec_size =
+      vllm::dequantize_and_gather_k_cache_kernel::kVecSize;
+  constexpr int64_t cache_vec_bytes = vec_size * sizeof(uint8_t);
+  constexpr int64_t out_vec_bytes = vec_size * sizeof(at::BFloat16);
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(k_cache.data_ptr()) % cache_vec_bytes == 0 &&
+          k_cache.stride(0) % cache_vec_bytes == 0,
+      "k_cache must be ",
+      cache_vec_bytes,
+      "-byte aligned with a row stride that is a multiple of ",
+      cache_vec_bytes,
+      " bytes");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(out.data_ptr()) % out_vec_bytes == 0 &&
+          out.stride(0) % vec_size == 0 && out.stride(1) % vec_size == 0,
+      "out must be ",
+      out_vec_bytes,
+      "-byte aligned with strides that are multiples of ",
+      vec_size,
+      " elements");
+  TORCH_CHECK(
+      out.stride(2) == 1, "out must be contiguous in the head dimension");
+
+  const int64_t num_reqs = seq_lens.size(0);
+  if (num_reqs == 0) return;
+  const int64_t max_token_hint =
+      std::min<int64_t>(block_table.size(1) * block_size, out.size(1) - offset);
+  constexpr int rows_per_group =
+      vllm::dequantize_and_gather_k_cache_kernel::kRowsPerGroup;
+  constexpr int subgroup_size =
+      vllm::dequantize_and_gather_k_cache_kernel::kSubgroupSize;
+  const int64_t row_tiles =
+      (max_token_hint + rows_per_group - 1) / rows_per_group;
+
+  const int32_t block_size_i32 = static_cast<int32_t>(block_size);
+  const int32_t offset_i32 = static_cast<int32_t>(offset);
+  const int32_t* gather_lens_ptr = gather_lens.has_value()
+                                       ? gather_lens.value().data_ptr<int32_t>()
+                                       : nullptr;
+  const int64_t out_stride0 = out.stride(0);
+  const int64_t out_stride1 = out.stride(1);
+  const int64_t cache_block_stride = k_cache.stride(0);
+  const int64_t block_table_stride = block_table.stride(0);
+
+  sycl::range<2> grid(row_tiles, num_reqs);
+  sycl::range<2> block(rows_per_group, subgroup_size);
+  const at::DeviceGuard device_guard(out.device());
+  auto& queue = vllm::xpu::vllmGetQueue();
+
+  vllm::xpu::sycl_kernel_submit(
+      queue,
+      sycl::nd_range<2>(grid * block, block),
+      vllm::dequantize_and_gather_k_cache_kernel(
+          out.data_ptr<at::BFloat16>(),
+          k_cache.data_ptr<uint8_t>(),
+          seq_lens.data_ptr<int32_t>(),
+          gather_lens_ptr,
+          block_table.data_ptr<int32_t>(),
+          out_stride0,
+          out_stride1,
+          cache_block_stride,
+          block_table_stride,
+          block_size_i32,
+          offset_i32,
+          static_cast<int32_t>(max_token_hint)));
+}
+
+  // Macro to dispatch the kernel based on the data type.
+  #define CALL_GATHER_CACHE(CPY_DTYPE)                          \
+    vllm::xpu::sycl_kernel_submit(                              \
+        queue,                                                  \
+        sycl::nd_range<2>(grid * block, block),                 \
+        vllm::gather_cache_kernel<CPY_DTYPE>(                   \
+            reinterpret_cast<CPY_DTYPE*>(src_cache.data_ptr()), \
+            reinterpret_cast<CPY_DTYPE*>(dst.data_ptr()),       \
+            block_table.data_ptr<int32_t>(),                    \
+            cu_seq_lens.data_ptr<int32_t>(),                    \
+            block_size,                                         \
+            entry_size,                                         \
+            block_table_stride,                                 \
+            cache_block_stride,                                 \
+            cache_entry_stride,                                 \
+            dst_entry_stride,                                   \
+            seq_starts_ptr));
 
 // Gather sequences from the cache into the destination tensor.
 //  - cu_seq_lens contains the cumulative sequence lengths for each batch
@@ -1797,30 +2125,32 @@ void cp_gather_cache(
     launch_cp_gather_cache<false, false>(params);
 }
 
-// Macro to dispatch the gather_and_maybe_dequant_cache kernel.
-// SCALAR_T is the data type of the destination tensor.
-// CACHE_T is the stored data type of kv-cache.
-// KV_DTYPE is the real data type of kv-cache.
-#define CALL_GATHER_AND_MAYBE_DEQUANT_CACHE(SCALAR_T, CACHE_T, KV_DTYPE)      \
-  vllm::xpu::sycl_kernel_submit(                                              \
-      queue,                                                                  \
-      sycl::nd_range<1>(grid * block, block),                                 \
-      vllm::                                                                  \
-          gather_and_maybe_dequant_cache_kernel<SCALAR_T, CACHE_T, KV_DTYPE>( \
-              reinterpret_cast<CACHE_T*>(src_cache.data_ptr()),               \
-              reinterpret_cast<SCALAR_T*>(dst.data_ptr()),                    \
-              block_table.data_ptr<int32_t>(),                                \
-              cu_seq_lens.data_ptr<int32_t>(),                                \
-              token_to_seq.data_ptr<int32_t>(),                               \
-              num_tokens_i32,                                                 \
-              block_size,                                                     \
-              entry_size,                                                     \
-              block_table_stride,                                             \
-              cache_block_stride,                                             \
-              cache_entry_stride,                                             \
-              dst_entry_stride,                                               \
-              reinterpret_cast<const float*>(scale.data_ptr()),               \
-              seq_starts_ptr));
+  // Macro to dispatch the gather_and_maybe_dequant_cache kernel.
+  // SCALAR_T is the data type of the destination tensor.
+  // CACHE_T is the stored data type of kv-cache.
+  // KV_DTYPE is the real data type of kv-cache.
+  #define CALL_GATHER_AND_MAYBE_DEQUANT_CACHE(SCALAR_T, CACHE_T, KV_DTYPE) \
+    vllm::xpu::sycl_kernel_submit(                                         \
+        queue,                                                             \
+        sycl::nd_range<1>(grid * block, block),                            \
+        vllm::gather_and_maybe_dequant_cache_kernel<                       \
+            SCALAR_T,                                                      \
+            CACHE_T,                                                       \
+            KV_DTYPE>(                                                     \
+            reinterpret_cast<CACHE_T*>(src_cache.data_ptr()),              \
+            reinterpret_cast<SCALAR_T*>(dst.data_ptr()),                   \
+            block_table.data_ptr<int32_t>(),                               \
+            cu_seq_lens.data_ptr<int32_t>(),                               \
+            token_to_seq.data_ptr<int32_t>(),                              \
+            num_tokens_i32,                                                \
+            block_size,                                                    \
+            entry_size,                                                    \
+            block_table_stride,                                            \
+            cache_block_stride,                                            \
+            cache_entry_stride,                                            \
+            dst_entry_stride,                                              \
+            reinterpret_cast<const float*>(scale.data_ptr()),              \
+            seq_starts_ptr));
 
 // Gather sequences from the cache into the destination tensor, with
 // optional FP8 dequantization.
@@ -2015,7 +2345,8 @@ void swap_blocks(
 void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
     const torch::Tensor& dst_ptrs,
-    const torch::Tensor& sizes) {
+    const torch::Tensor& sizes,
+    bool snapshot_src) {
   TORCH_CHECK(src_ptrs.device().is_cpu(), "src_ptrs must be on CPU");
   TORCH_CHECK(dst_ptrs.device().is_cpu(), "dst_ptrs must be on CPU");
   TORCH_CHECK(sizes.device().is_cpu(), "sizes must be on CPU");
@@ -2033,7 +2364,8 @@ void swap_blocks_batch(
       src_ptrs.data_ptr<uint64_t>(),
       dst_ptrs.data_ptr<uint64_t>(),
       sizes.data_ptr<uint64_t>(),
-      n);
+      n,
+      snapshot_src);
 }
 
 namespace vllm {
@@ -2093,15 +2425,15 @@ class convert_fp8_kernel {
 
 }  // namespace vllm
 
-#define CALL_CONVERT_FP8(Tout, Tin, KV_DTYPE)        \
-  vllm::xpu::sycl_kernel_submit(                     \
-      queue,                                         \
-      sycl::nd_range<1>(grid * block, block),        \
-      vllm::convert_fp8_kernel<Tout, Tin, KV_DTYPE>( \
-          reinterpret_cast<Tin*>(src.data_ptr()),    \
-          reinterpret_cast<Tout*>(dst.data_ptr()),   \
-          scale,                                     \
-          block_stride));
+  #define CALL_CONVERT_FP8(Tout, Tin, KV_DTYPE)        \
+    vllm::xpu::sycl_kernel_submit(                     \
+        queue,                                         \
+        sycl::nd_range<1>(grid * block, block),        \
+        vllm::convert_fp8_kernel<Tout, Tin, KV_DTYPE>( \
+            reinterpret_cast<Tin*>(src.data_ptr()),    \
+            reinterpret_cast<Tout*>(dst.data_ptr()),   \
+            scale,                                     \
+            block_stride));
 
 // Only for testing.
 /**
@@ -2187,19 +2519,19 @@ void convert_fp8(
     TORCH_CHECK(false, "Unsupported data type: ", kv_cache_dtype);
   }
 }
-#define CALL_INDEXER_K_QUANT_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)        \
-  vllm::xpu::sycl_kernel_submit(                                       \
-      queue,                                                           \
-      sycl::nd_range<2>(grid * block, block),                          \
-      vllm::indexer_k_quant_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>( \
-          reinterpret_cast<KV_T*>(k.data_ptr()),                       \
-          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),             \
-          slot_mapping.data_ptr<int64_t>(),                            \
-          head_dim,                                                    \
-          quant_block_size,                                            \
-          cache_block_size,                                            \
-          cache_stride,                                                \
-          use_ue8m0));
+  #define CALL_INDEXER_K_QUANT_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)        \
+    vllm::xpu::sycl_kernel_submit(                                       \
+        queue,                                                           \
+        sycl::nd_range<2>(grid * block, block),                          \
+        vllm::indexer_k_quant_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>( \
+            reinterpret_cast<KV_T*>(k.data_ptr()),                       \
+            reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),             \
+            slot_mapping.data_ptr<int64_t>(),                            \
+            head_dim,                                                    \
+            quant_block_size,                                            \
+            cache_block_size,                                            \
+            cache_block_stride,                                          \
+            use_ue8m0));
 
 void indexer_k_quant_and_cache(
     torch::Tensor& k,             // [num_tokens, head_dim]
@@ -2211,6 +2543,8 @@ void indexer_k_quant_and_cache(
   int head_dim = k.size(1);
   int cache_block_size = kv_cache.size(1);
   int cache_stride = kv_cache.size(2);
+  // Blocks may be strided, e.g. in a KV pool shared by several layers.
+  int64_t cache_block_stride = kv_cache.stride(0);
   bool use_ue8m0 = scale_fmt == "ue8m0";
 
   TORCH_CHECK(
@@ -2222,6 +2556,13 @@ void indexer_k_quant_and_cache(
   TORCH_CHECK(
       head_dim % quant_block_size == 0,
       "head_dim must be divisible by quant_block_size");
+  TORCH_CHECK(
+      kv_cache.stride(2) == 1 && kv_cache.stride(1) == cache_stride,
+      "kv_cache blocks must be contiguous");
+  TORCH_CHECK(
+      cache_block_stride >=
+          static_cast<int64_t>(cache_block_size) * cache_stride,
+      "kv_cache block stride must cover one block");
 
   constexpr int vec_size = 4;
   sycl::range<2> grid(
@@ -2237,36 +2578,36 @@ void indexer_k_quant_and_cache(
       k.scalar_type(), kv_cache_dtype, CALL_INDEXER_K_QUANT_AND_CACHE);
 }
 
-// Dispatch macro: submit a single SYCL kernel with the given BLOCK_Y_SIZE.
-// The local work-group is (BLOCK_Y_SIZE, 8)
-#define CALL_CP_GATHER_INDEXER_K_QUANT_CACHE(BLOCK_Y_SIZE)              \
-  do {                                                                  \
-    sycl::range<2> global(                                              \
-        ((num_tokens + (BLOCK_Y_SIZE) - 1) / (BLOCK_Y_SIZE)),           \
-        ((head_dim + 8 * vec_size - 1) / (8 * vec_size)));              \
-    sycl::range<2> local((BLOCK_Y_SIZE), 8);                            \
-    queue.submit([&](sycl::handler& cgh) {                              \
-      sycl::local_accessor<int, 1> batch_idx(                           \
-          sycl::range<1>((BLOCK_Y_SIZE)), cgh);                         \
-      cgh.parallel_for(                                                 \
-          sycl::nd_range<2>(global * local, local),                     \
-          vllm::cp_gather_indexer_k_quant_cache_kernel<(BLOCK_Y_SIZE)>( \
-              reinterpret_cast<const char*>(kv_cache.data_ptr()),       \
-              reinterpret_cast<char*>(dst_k.data_ptr()),                \
-              reinterpret_cast<char*>(dst_scale.data_ptr()),            \
-              block_table.data_ptr<int32_t>(),                          \
-              cu_seq_lens.data_ptr<int32_t>(),                          \
-              batch_idx,                                                \
-              batch_size,                                               \
-              dst_k.stride(0),                                          \
-              head_dim,                                                 \
-              kv_cache.stride(0),                                       \
-              kv_cache.size(1),                                         \
-              static_cast<int>(block_table.size(1)),                    \
-              num_tokens,                                               \
-              quant_block_size));                                       \
-    });                                                                 \
-  } while (0)
+  // Dispatch macro: submit a single SYCL kernel with the given BLOCK_Y_SIZE.
+  // The local work-group is (BLOCK_Y_SIZE, 8)
+  #define CALL_CP_GATHER_INDEXER_K_QUANT_CACHE(BLOCK_Y_SIZE)              \
+    do {                                                                  \
+      sycl::range<2> global(                                              \
+          ((num_tokens + (BLOCK_Y_SIZE) - 1) / (BLOCK_Y_SIZE)),           \
+          ((head_dim + 8 * vec_size - 1) / (8 * vec_size)));              \
+      sycl::range<2> local((BLOCK_Y_SIZE), 8);                            \
+      queue.submit([&](sycl::handler& cgh) {                              \
+        sycl::local_accessor<int, 1> batch_idx(                           \
+            sycl::range<1>((BLOCK_Y_SIZE)), cgh);                         \
+        cgh.parallel_for(                                                 \
+            sycl::nd_range<2>(global * local, local),                     \
+            vllm::cp_gather_indexer_k_quant_cache_kernel<(BLOCK_Y_SIZE)>( \
+                reinterpret_cast<const char*>(kv_cache.data_ptr()),       \
+                reinterpret_cast<char*>(dst_k.data_ptr()),                \
+                reinterpret_cast<char*>(dst_scale.data_ptr()),            \
+                block_table.data_ptr<int32_t>(),                          \
+                cu_seq_lens.data_ptr<int32_t>(),                          \
+                batch_idx,                                                \
+                batch_size,                                               \
+                dst_k.stride(0),                                          \
+                head_dim,                                                 \
+                kv_cache.stride(0),                                       \
+                kv_cache.size(1),                                         \
+                static_cast<int>(block_table.size(1)),                    \
+                num_tokens,                                               \
+                quant_block_size));                                       \
+      });                                                                 \
+    } while (0)
 
 void cp_gather_indexer_k_quant_cache(
     const torch::Tensor& kv_cache,  // [num_blocks, block_size, cache_stride]
@@ -2316,3 +2657,5 @@ void cp_gather_indexer_k_quant_cache(
     CALL_CP_GATHER_INDEXER_K_QUANT_CACHE(32);
   }
 }
+
+#endif  // VLLM_QUANT_ASM_BUILD (all non-flash cache ops: _C-only)

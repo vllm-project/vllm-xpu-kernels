@@ -35,7 +35,9 @@ void cutlass_chunk_prefill_interface(
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
     std::optional<const at::Tensor>& is_prefill,
-    std::optional<const at::Tensor>& dynamic_causal) {
+    std::optional<const at::Tensor>& dynamic_causal,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   const bool force_xe3p = vllm::xpu::force_xe3p_kernel();
   if (!force_xe3p && (vllm::xpu::is_xe2_arch() || vllm::xpu::is_xe3_arch())) {
 #ifdef VLLM_XPU_ENABLE_XE2
@@ -64,13 +66,18 @@ void cutlass_chunk_prefill_interface(
         is_sink,
         softmax_lse,
         is_prefill,
-        dynamic_causal);
+        dynamic_causal,
+        bidir_range,
+        bidir_clamp);
 #else
     TORCH_CHECK(false, "XE2 cutlass kernel is not enabled in this build.");
 #endif
   }
 #ifdef VLLM_XPU_ENABLE_XE3P
   else if (force_xe3p || vllm::xpu::is_xe3p_arch()) {
+    TORCH_CHECK(
+        !bidir_range.has_value(),
+        "bidir_range is only supported by the XE2 chunk prefill kernel");
     TORCH_CHECK(
         !dynamic_causal.has_value(),
         "dynamic_causal is not supported by the XE3P attention kernel");

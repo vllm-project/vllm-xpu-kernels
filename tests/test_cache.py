@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import mmap
 import random
+from typing import Optional
 
 import numpy as np
 import pytest
@@ -181,6 +183,15 @@ MINI_PYTEST_PARAMS = {
         "device": ["xpu:0"],
     },
     "test_swap_blocks_batch_h2d_mutation_race": {
+        "device": ["xpu:0"],
+    },
+    "test_swap_blocks_batch_h2d_pinned_no_snapshot": {
+        "device": ["xpu:0"],
+    },
+    "test_swap_blocks_batch_h2d_registered_no_snapshot": {
+        "device": ["xpu:0"],
+    },
+    "test_swap_blocks_batch_h2d_registered_partial": {
         "device": ["xpu:0"],
     },
     "test_gather_and_maybe_dequant_cache_mla": {
@@ -442,6 +453,34 @@ def test_reshape_and_cache_flash(
         torch.testing.assert_close(value_cache_compact, cloned_value_cache)
 
 
+@pytest.mark.parametrize("dtype,kv_cache_dtype", [
+    (torch.half, "float16"),
+    (torch.bfloat16, "bfloat16"),
+])
+@torch.inference_mode()
+def test_reshape_and_cache_flash_unquantized_dtype_name(
+        dtype: torch.dtype, kv_cache_dtype: str) -> None:
+    """vLLM passes `--kv-cache-dtype bfloat16` (or float16) to the op as is;
+    it is the same unquantized write as "auto", as on CUDA."""
+    torch.set_default_device("xpu")
+    num_tokens, num_heads, head_size, block_size, num_blocks = 42, 8, 128, 16, 8
+    key, value = torch.randn(2, num_tokens, num_heads, head_size, dtype=dtype)
+    slot_mapping = torch.randperm(block_size * num_blocks)[:num_tokens]
+    scale = torch.ones((), dtype=torch.float32)
+    key_cache = torch.zeros(num_blocks,
+                            block_size,
+                            num_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.zeros_like(key_cache)
+    reshape_and_cache_flash(key, value, key_cache, value_cache, slot_mapping,
+                            kv_cache_dtype, scale, scale)
+    assert torch.equal(key_cache.view(-1, num_heads, head_size)[slot_mapping],
+                       key)
+    assert torch.equal(
+        value_cache.view(-1, num_heads, head_size)[slot_mapping], value)
+
+
 def _create_mla_cache(
     num_blocks: int,
     block_size: int,
@@ -559,6 +598,201 @@ def test_concat_and_cache_mla(
     else:
         torch.testing.assert_close(kv_cache, ref_kv_cache)
 
+def _reference_dequantize_and_gather_k_cache(
+    k_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: Optional[torch.Tensor],
+    block_table: torch.Tensor,
+    out_tokens: int,
+    offset: int,
+    head_dim: int,
+    fp8_dim: int,
+    quant_block: int,
+    scale_dim: int,
+) -> torch.Tensor:
+    bf16_dim = head_dim - fp8_dim
+    num_quant_blocks = fp8_dim // quant_block
+    token_data_bytes = fp8_dim + bf16_dim * 2
+
+    batch_size = seq_lens.numel()
+    expected = torch.zeros((batch_size, out_tokens, head_dim),
+                           dtype=torch.bfloat16)
+    k_cache_cpu = k_cache.cpu()
+    seq_lens_list = seq_lens.cpu().tolist()
+    gather_lens_list = (None if gather_lens is None else
+                        gather_lens.cpu().tolist())
+    block_table_cpu = block_table.cpu()
+
+    block_size = k_cache.size(1) // (token_data_bytes + scale_dim)
+    token_region_bytes = block_size * token_data_bytes
+
+    for batch_idx, seq_len in enumerate(seq_lens_list):
+        gather_len = seq_len if gather_lens_list is None else gather_lens_list[
+            batch_idx]
+        start_pos = seq_len - gather_len
+        for out_idx in range(gather_len):
+            pos = start_pos + out_idx
+            block_in_seq = pos // block_size
+            pos_in_block = pos % block_size
+            physical_block_idx = int(block_table_cpu[batch_idx, block_in_seq])
+
+            row_base = physical_block_idx * k_cache.size(1)
+            token_base = row_base + pos_in_block * token_data_bytes
+            scale_base = (row_base + token_region_bytes +
+                          pos_in_block * scale_dim)
+
+            token_bytes = k_cache_cpu.view(-1)[token_base:token_base +
+                                               token_data_bytes]
+            fp8_vals = token_bytes[:fp8_dim].view(torch.float8_e4m3fn).to(
+                torch.float32)
+            tail_vals = token_bytes[fp8_dim:].view(torch.uint16).view(
+                torch.bfloat16)
+
+            scale_bytes = k_cache_cpu.view(-1)[scale_base:scale_base +
+                                               scale_dim]
+            scale_exponents = (
+                scale_bytes[:num_quant_blocks].to(torch.int32) - 127)
+            scales = torch.pow(2.0, scale_exponents.to(torch.float32))
+
+            out_row = expected[batch_idx, offset + out_idx]
+            for qblock_idx in range(num_quant_blocks):
+                start = qblock_idx * quant_block
+                end = start + quant_block
+                out_row[start:end] = (
+                    fp8_vals[start:end] * scales[qblock_idx]).to(torch.bfloat16)
+            out_row[fp8_dim:] = tail_vals
+
+    return expected
+
+@pytest.mark.parametrize("block_size", [16, 64])
+@pytest.mark.parametrize("max_seq_len", [192])
+@pytest.mark.parametrize("batch_size", [4])
+@pytest.mark.parametrize("offset", [0, 11])
+@pytest.mark.parametrize("use_explicit_gather_lens", [False, True])
+@pytest.mark.parametrize("head_dim", [512])
+@pytest.mark.parametrize("fp8_dim", [448])
+@pytest.mark.parametrize("quant_block", [64])
+@pytest.mark.parametrize("scale_dim", [8])
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_dequantize_and_gather_k_cache(block_size, max_seq_len, batch_size,
+                                       offset, use_explicit_gather_lens,
+                                       head_dim, fp8_dim, quant_block,
+                                       scale_dim, device):
+    bf16_dim = head_dim - fp8_dim
+    num_quant_blocks = fp8_dim // quant_block
+    token_data_bytes = fp8_dim + bf16_dim * 2
+    block_bytes = block_size * (token_data_bytes + scale_dim)
+
+    max_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
+    num_blocks = max(64, batch_size * max_blocks_per_seq * 2)
+
+    fp8_vals = torch.randn((num_blocks, block_size, fp8_dim),
+                           dtype=torch.float32,
+                           device=device).to(torch.float8_e4m3fn)
+    tail_vals = torch.randn((num_blocks, block_size, bf16_dim),
+                            dtype=torch.bfloat16,
+                            device=device)
+    # A UE8M0 scale byte is a biased exponent: scale = 2^(byte - 127).
+    # The producer computes exponent = ceil(log2(max(amax, 1e-4) / 448)), so
+    # the amax floor pins the smallest realistic exponent at -22. Sample
+    # 2^-22 .. 2^8, which spans the production range without overflowing the
+    # bfloat16 output (448 * 2^8 is far below the bfloat16 maximum).
+    scale_exponents = torch.randint(-22,
+                                    9,
+                                    (num_blocks, block_size, num_quant_blocks),
+                                    dtype=torch.int32,
+                                    device=device)
+    scale_bytes = (scale_exponents + 127).to(torch.uint8)
+    pad_scale = torch.zeros((num_blocks, block_size, scale_dim -
+                             num_quant_blocks),
+                            dtype=torch.uint8,
+                            device=device)
+    scale_storage = torch.cat([scale_bytes, pad_scale], dim=-1)
+
+    token_storage = torch.cat([
+        fp8_vals.view(torch.uint8),
+        tail_vals.view(torch.uint16).view(torch.uint8),
+    ],
+                              dim=-1)
+
+    k_cache = torch.empty((num_blocks, block_bytes),
+                          dtype=torch.uint8,
+                          device=device)
+    k_cache[:, :block_size * token_data_bytes] = token_storage.reshape(
+        num_blocks, block_size * token_data_bytes)
+    k_cache[:, block_size * token_data_bytes:] = scale_storage.reshape(
+        num_blocks, block_size * scale_dim)
+
+    seq_lens = torch.randint(1,
+                             max_seq_len + 1, (batch_size, ),
+                             dtype=torch.int32,
+                             device=device)
+
+    gather_lens = None
+    if use_explicit_gather_lens:
+        gather_lens_cpu = [random.randint(1, int(seq_len))
+                           for seq_len in seq_lens.cpu().tolist()]
+        gather_lens = torch.tensor(gather_lens_cpu,
+                                   dtype=torch.int32,
+                                   device=device)
+
+    block_table = torch.empty((batch_size, max_blocks_per_seq),
+                              dtype=torch.int32,
+                              device=device)
+    for batch_idx in range(batch_size):
+        block_table[batch_idx] = torch.randperm(num_blocks,
+                                                device=device,
+                                                dtype=torch.int32)[
+                                                    :max_blocks_per_seq]
+
+    max_gather_len = int((gather_lens if gather_lens is not None else seq_lens)
+                         .max()
+                         .item())
+    out = torch.zeros((batch_size, offset + max_gather_len, head_dim),
+                      dtype=torch.bfloat16,
+                      device=device)
+
+    expected = _reference_dequantize_and_gather_k_cache(
+        k_cache,
+        seq_lens,
+        gather_lens,
+        block_table,
+        out.size(1),
+        offset,
+        head_dim,
+        fp8_dim,
+        quant_block,
+        scale_dim,
+    ).to(device)
+
+    opcheck(
+        torch.ops._C_cache_ops.dequantize_and_gather_k_cache,
+        (out, k_cache, seq_lens, gather_lens, block_table, block_size, offset),
+    )
+
+    ops.dequantize_and_gather_k_cache(out, k_cache, seq_lens, gather_lens,
+                                      block_table, block_size, offset)
+    torch.testing.assert_close(out, expected)
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_dequantize_and_gather_k_cache_out_capacity(device):
+    # seq_len exceeds the output token capacity; the rounded-up launch must
+    # not write past out.size(1).
+    block_size = 16
+    block_bytes = block_size * (576 + 8)
+    k_cache = torch.zeros((4, block_bytes), dtype=torch.uint8, device=device)
+    seq_lens = torch.tensor([2], dtype=torch.int32, device=device)
+    block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    # The zero cache dequantizes to zeros; the rows after out keep a sentinel.
+    buf = torch.full((1, 3, 512), 7.0, dtype=torch.bfloat16, device=device)
+    out = buf[:, :1]
+
+    ops.dequantize_and_gather_k_cache(out, k_cache, seq_lens, None,
+                                      block_table, block_size, 0)
+    assert torch.all(out == 0)
+    assert torch.all(buf[:, 1:] == 7.0)
 
 @torch.inference_mode()
 def test_concat_and_cache_mla_large_cache() -> None:
@@ -1224,6 +1458,229 @@ def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
             dst_val[0][db].cpu(),
             msg=f"Value block {sb}→{db} corrupted by post-call mutation",
         )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
+    """With snapshot_src=False, H2D from pinned memory reads the source in
+    stream order: it must see a non-blocking D2H copy into the same pinned
+    buffer that was queued just before it."""
+    torch.xpu.set_device(device)
+
+    n_blocks = 32
+    block_elems = 1 << 12
+    mm = 2048
+    trials = 8
+    poison, value = -7.0, 3.0
+
+    src = torch.empty(n_blocks * block_elems,
+                      device=device,
+                      dtype=torch.float32)
+    host = torch.full(src.shape, poison, dtype=src.dtype, pin_memory=True)
+    assert host.is_pinned()
+    dst = torch.empty_like(src)
+    stride_bytes = block_elems * src.element_size()
+    block_mapping = [(i, i) for i in range(n_blocks)]
+    sp, dp, sz = _build_batch_args(host.view(n_blocks, block_elems),
+                                   dst.view(n_blocks, block_elems),
+                                   block_mapping, stride_bytes)
+
+    a = torch.randn(mm, mm, device=device, dtype=torch.float32)
+    b = torch.randn(mm, mm, device=device, dtype=torch.float32)
+
+    for t in range(trials):
+        host.fill_(poison)
+        dst.fill_(poison)
+        torch.xpu.synchronize(device)
+        # Keep the stream busy so the D2H copy is still pending when
+        # swap_blocks_batch is called.
+        c = a
+        for _ in range(6):
+            c = torch.mm(c, b)
+        src.fill_(value + t)
+        host.copy_(src, non_blocking=True)
+        ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+        torch.xpu.synchronize(device)
+        assert torch.all(dst == value + t), (
+            f"trial {t}: H2D copy did not see the preceding D2H copy")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
+    """Host memory registered with xpu_host_register is reported by SYCL as
+    usm::alloc::unknown, not USM host. With snapshot_src=False it must still
+    be copied directly, in stream order: the H2D copy must see a D2H copy
+    into the same registered range that was queued just before it. The order
+    comes from the in-order queue, not from timing.
+
+    Negative control: with snapshot_src=True the source is snapshotted at
+    call time, while the D2H copy still waits behind other work, so the
+    poison arrives. That shows the test tells the two paths apart."""
+    torch.xpu.set_device(device)
+
+    n_blocks = 32
+    block_elems = 1 << 12
+    block_bytes = block_elems * 4
+    total = n_blocks * block_bytes
+    mm = 2048
+    trials = 8
+    poison, value = -7.0, 3.0
+
+    src = torch.empty(n_blocks * block_elems,
+                      device=device,
+                      dtype=torch.float32)
+    dst = torch.empty_like(src)
+    a = torch.randn(mm, mm, device=device, dtype=torch.float32)
+    b = torch.randn(mm, mm, device=device, dtype=torch.float32)
+    mapping = [(i, i) for i in range(n_blocks)]
+
+    seen = {False: [], True: []}
+    with mmap.mmap(-1, total) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.float32)
+        assert ops.xpu_host_register(host.data_ptr(), total)
+        try:
+            d2h = _build_batch_args(src.view(n_blocks, block_elems),
+                                    host.view(n_blocks, block_elems),
+                                    mapping, block_bytes)
+            h2d = _build_batch_args(host.view(n_blocks, block_elems),
+                                    dst.view(n_blocks, block_elems),
+                                    mapping, block_bytes)
+            for snapshot in (False, True):
+                for t in range(trials):
+                    host.fill_(poison)
+                    dst.fill_(0.0)
+                    torch.xpu.synchronize(device)
+                    # Keep the stream busy so the D2H copy is still pending
+                    # when swap_blocks_batch is called.
+                    c = a
+                    for _ in range(6):
+                        c = torch.mm(c, b)
+                    src.fill_(value + t)
+                    ops.swap_blocks_batch(*d2h)
+                    ops.swap_blocks_batch(*h2d, snapshot_src=snapshot)
+                    torch.xpu.synchronize(device)
+                    got = ("value" if torch.all(dst == value + t) else
+                           "poison" if torch.all(dst == poison) else "mixed")
+                    seen[snapshot].append(got)
+        finally:
+            assert ops.xpu_host_unregister(host.data_ptr())
+            del host
+
+    assert seen[False] == ["value"] * trials, (
+        f"snapshot_src=False: {seen[False]}; the registered source was not "
+        "read in stream order")
+    assert "poison" in seen[True], (
+        f"snapshot_src=True: {seen[True]}; the staged copy never ran ahead "
+        "of the D2H copy, so this test cannot tell staged from direct")
+
+
+# Source spans (offset, size) in bytes, given the range size R and a block
+# size B, inside a 3R-byte mmap whose middle third [R, 2R) is registered.
+# "direct": every span lies wholly inside the registered range. "staged": at
+# least one span reaches outside it, so the whole batch must be staged.
+_REG_PARTIAL_CASES = {
+    # Whole range, and the first and last block: both edges inclusive.
+    "whole": ("direct", lambda R, B: [(R, R)]),
+    "edges": ("direct", lambda R, B: [(R, B), (2 * R - B, B)]),
+    # Starts inside, ends one byte past the end of the range.
+    "past_end": ("staged", lambda R, B: [(2 * R - B, B + 1)]),
+    # Starts one byte before the range, ends inside.
+    "before_start": ("staged", lambda R, B: [(R - 1, B)]),
+    # Covers the range and one byte on each side.
+    "superset": ("staged", lambda R, B: [(R - 1, R + 2)]),
+    # One partly covered source stages the whole batch.
+    "mixed_batch": ("staged",
+                    lambda R, B: [(R, B), (R + B, B), (2 * R - B, B + 1)]),
+    # Control: pageable, never registered.
+    "unregistered": ("staged", lambda R, B: [(0, B)]),
+}
+
+
+@pytest.mark.parametrize("case", list(_REG_PARTIAL_CASES))
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_h2d_registered_partial(device: str,
+                                                  case: str) -> None:
+    """With snapshot_src=False, a source counts as registered only if all of
+    it lies inside one xpu_host_register'd range. A source only partly
+    covered must be staged (snapshot at call time), and so must the rest of
+    its batch.
+
+    Staged vs direct is read from the data, with the copy queued behind
+    other work. "direct": a D2H copy into the same spans, queued just before
+    the call, must be what arrives in every trial (stream order; a snapshot
+    at call time would hold the old bytes). "staged": the CPU rewrites the
+    source right after the call, which the staged path allows, and every
+    trial must deliver the old bytes."""
+    torch.xpu.set_device(device)
+
+    block = 1 << 16
+    n_blocks = 16
+    reg = n_blocks * block  # R: page-aligned, multiple of the page size
+    mm = 4096
+    trials = 8
+    old, new = 3, 7
+    expect, spans_of = _REG_PARTIAL_CASES[case]
+
+    a = torch.randn(mm, mm, device=device, dtype=torch.float32)
+    b = torch.randn(mm, mm, device=device, dtype=torch.float32)
+
+    with mmap.mmap(-1, 3 * reg) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = host.data_ptr()
+        assert ops.xpu_host_register(base + reg, reg)
+        try:
+            spans = spans_of(reg, block)
+            total = sum(size for _, size in spans)
+            dst = torch.empty(total, device=device, dtype=torch.uint8)
+            src_ptrs, dst_ptrs, offset = [], [], 0
+            for off, size in spans:
+                src_ptrs.append(base + off)
+                dst_ptrs.append(dst.data_ptr() + offset)
+                offset += size
+            sp = torch.tensor(np.array(src_ptrs, dtype=np.uint64))
+            dp = torch.tensor(np.array(dst_ptrs, dtype=np.uint64))
+            sz = torch.tensor(
+                np.array([size for _, size in spans], dtype=np.uint64))
+            # Producer for "direct": the device writes `new` into the spans.
+            prod = torch.full((total, ), new, device=device, dtype=torch.uint8)
+            prod_ptrs = [prod.data_ptr() + d - dst.data_ptr() for d in dst_ptrs]
+            produce = (torch.tensor(np.array(prod_ptrs, dtype=np.uint64)), sp,
+                       sz)
+
+            seen_new = seen_old = 0
+            for _ in range(trials):
+                host.fill_(old)
+                dst.fill_(0)
+                torch.xpu.synchronize(device)
+                c = a
+                for _ in range(12):
+                    c = torch.mm(c, b)
+                if expect == "direct":
+                    ops.swap_blocks_batch(*produce)
+                    ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+                else:
+                    ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+                    host.fill_(new)
+                torch.xpu.synchronize(device)
+                seen_new += bool(torch.all(dst == new))
+                seen_old += bool(torch.all(dst == old))
+        finally:
+            assert ops.xpu_host_unregister(base + reg)
+            del host
+
+    if expect == "staged":
+        assert seen_old == trials, (
+            f"{case}: {trials - seen_old} of {trials} trials were not "
+            "staged; a source outside the registered range was read in "
+            "stream order")
+    else:
+        assert seen_new == trials, (
+            f"{case}: {trials - seen_new} of {trials} trials missed the "
+            "preceding D2H copy; a source wholly inside the registered range "
+            "was not read in stream order")
 
 
 @pytest.mark.skipif(torch.xpu.device_count() < 2,

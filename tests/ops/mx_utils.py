@@ -16,6 +16,12 @@ EBITS_F32, MBITS_F32 = 8, 23
 F32_EXP_BIAS = _n_ones(EBITS_F32 - 1)
 
 
+def e8m0_bits(scales_f32: Tensor) -> Tensor:
+    """e8m0 bytes (fp32 exponent fields) of power-of-two float32 scales."""
+    return ((scales_f32.contiguous().view(torch.int32) >> 23) & 0xFF).to(
+        torch.uint8)
+
+
 # copy-pasted from
 # https://github.com/pytorch/ao/blob/29488018d99af7f7339f06353c6b5bbeae8a1493/torchao/prototype/custom_fp_utils.py#L147
 def _floatx_unpacked_to_f32(x: Tensor, ebits: int, mbits: int) -> Tensor:

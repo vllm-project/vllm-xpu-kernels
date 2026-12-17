@@ -60,6 +60,7 @@ endfunction()
 function(fmha_forward_configure FILENAME_SUFFIX)
   set(GEN_KERNEL_SRCS) # output
   set(ENABLED_POLICIES) # track enabled policies
+  set(ENABLED_FP8_POLICIES) # track enabled full-fp8 policies (head128/256)
   set(L_BOOLS "false" "true")
   set(BOOL_FLAG_false "f")
   set(BOOL_FLAG_true "t")
@@ -248,22 +249,37 @@ function(fmha_forward_configure FILENAME_SUFFIX)
     # Track enabled policies
     list(APPEND ENABLED_POLICIES "${IMPL_POLICY}")
 
-    set(FILE_SUFFIX "${IMPL_POLICY}_")
-    set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISPAGED}}")
-    set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISCAUSAL}}")
-    set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISSINK}}")
-    set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISLOCAL}}")
-    set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISLSE}}")
-    configure_file(${FILENAME_SUFFIX}.cpp.in
-                   "${FILENAME_SUFFIX}_${FILE_SUFFIX}.cpp")
-    list(APPEND GEN_KERNEL_SRCS
-         "${CMAKE_CURRENT_BINARY_DIR}/${FILENAME_SUFFIX}_${FILE_SUFFIX}.cpp")
+    # Full-fp8 chunk_prefill is supported for head128 and head256 (non-b16).
+    set(_fp8_modes "false")
+    if(IMPL_POLICY STREQUAL "chunk_policy_head128" OR IMPL_POLICY STREQUAL
+                                                      "chunk_policy_head256")
+      set(_fp8_modes "false" "true")
+      list(APPEND ENABLED_FP8_POLICIES "${IMPL_POLICY}")
+    endif()
+
+    foreach(IMPL_FULL_FP8 ${_fp8_modes})
+      set(FILE_SUFFIX "${IMPL_POLICY}")
+      if(IMPL_FULL_FP8)
+        set(FILE_SUFFIX "${FILE_SUFFIX}_fp8")
+      endif()
+      set(FILE_SUFFIX "${FILE_SUFFIX}_")
+      set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISPAGED}}")
+      set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISCAUSAL}}")
+      set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISSINK}}")
+      set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISLOCAL}}")
+      set(FILE_SUFFIX "${FILE_SUFFIX}${BOOL_FLAG_${IMPL_KISLSE}}")
+      configure_file(${FILENAME_SUFFIX}.cpp.in
+                     "${FILENAME_SUFFIX}_${FILE_SUFFIX}.cpp")
+      list(APPEND GEN_KERNEL_SRCS
+           "${CMAKE_CURRENT_BINARY_DIR}/${FILENAME_SUFFIX}_${FILE_SUFFIX}.cpp")
+    endforeach()
   endforeach()
 
   # =============================================================================
   # Generate extern template header
   # =============================================================================
   list(REMOVE_DUPLICATES ENABLED_POLICIES)
+  list(REMOVE_DUPLICATES ENABLED_FP8_POLICIES)
 
   # Build the X-macro policy list content
   set(CHUNK_POLICY_LIST_ENTRIES "")
@@ -280,6 +296,23 @@ function(fmha_forward_configure FILENAME_SUFFIX)
     endif()
     math(EXPR _idx "${_idx} + 1")
   endforeach()
+
+  set(CHUNK_FP8_POLICY_LIST_ENTRIES "")
+  list(LENGTH ENABLED_FP8_POLICIES _num_fp8_policies)
+  if(_num_fp8_policies GREATER 0)
+    math(EXPR _last_fp8_idx "${_num_fp8_policies} - 1")
+    set(_idx 0)
+    foreach(_pol ${ENABLED_FP8_POLICIES})
+      if(_idx EQUAL _last_fp8_idx)
+        set(CHUNK_FP8_POLICY_LIST_ENTRIES
+            "${CHUNK_FP8_POLICY_LIST_ENTRIES}  X(${_pol})\n")
+      else()
+        set(CHUNK_FP8_POLICY_LIST_ENTRIES
+            "${CHUNK_FP8_POLICY_LIST_ENTRIES}  X(${_pol}) \\\n")
+      endif()
+      math(EXPR _idx "${_idx} + 1")
+    endforeach()
+  endif()
 
   configure_file(
     "${CMAKE_CURRENT_LIST_DIR}/chunk_prefill_extern.hpp.in"

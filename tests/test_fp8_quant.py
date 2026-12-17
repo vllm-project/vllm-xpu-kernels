@@ -171,6 +171,21 @@ def assert_close_percentage(a: torch.Tensor,
             f"(allowed {mismatch_threshold * 100:.2f}%)")
 
 
+def assert_fp8_within_ulp(a: torch.Tensor, b: torch.Tensor, max_ulp: int = 1):
+    """Assert two fp8 tensors differ by at most `max_ulp` fp8 steps."""
+
+    def ordinal(t):
+        bits = t.view(torch.uint8).to(torch.int16)
+        mag = bits & 0x7F
+        return torch.where(bits >= 0x80, -mag, mag)
+
+    diff = (ordinal(a) - ordinal(b)).abs()
+    worst = diff.max().item() if diff.numel() else 0
+    if worst > max_ulp:
+        raise AssertionError(
+            f"fp8 values differ by up to {worst} ulp (allowed {max_ulp})")
+
+
 def seed_everything(seed):
     if seed is not None:
         random.seed(seed)
@@ -263,8 +278,14 @@ def test_dynamic_per_tensor_fp8_quant(
     ops_out, ops_scale = scaled_fp8_quant(x, fp8_dtype=fp8_dtype)
 
     torch.testing.assert_close(ref_scale, ops_scale)
-    torch.testing.assert_close(ref_out.to(dtype=torch.float32),
-                               ops_out.to(dtype=torch.float32))
+    # The asm path converts float -> half -> fp8, whose double rounding leaves
+    # ~1% of elements 1 ulp off (more on tiny tensors).
+    assert_close_percentage(
+        ref_out.to(dtype=torch.float32),
+        ops_out.to(dtype=torch.float32),
+        mismatch_threshold=0.02,
+    )  # 2% mismatch allowed
+    assert_fp8_within_ulp(ref_out, ops_out)
 
 
 @pytest.mark.parametrize("fp8_dtype", FP8_DTYPES)
@@ -299,6 +320,98 @@ def test_dynamic_per_tensor_fp8_quant_scale_inf(
     assert torch.isinf(ops_scale).all()
 
 
+@pytest.mark.parametrize("fp8_dtype", FP8_DTYPES)
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_dynamic_per_tensor_fp8_quant_all_zero(
+    fp8_dtype: torch.dtype,
+    dtype: torch.dtype,
+) -> None:
+    # A zero scale must quantize zeros to 0, not the fp8 max (0 * inf = NaN).
+    x = torch.zeros(7, 1024, dtype=dtype, device="xpu")
+    ops_out, _ = scaled_fp8_quant(x, fp8_dtype=fp8_dtype)
+    assert torch.count_nonzero(ops_out.view(torch.uint8)) == 0
+
+
+@pytest.mark.parametrize("num_tokens", [7, 4096])
+@pytest.mark.parametrize("hidden_size", [67, 2048])
+@pytest.mark.parametrize("strided", ["input", "output", "both"])
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_dynamic_per_tensor_fp8_quant_strided(
+    num_tokens: int,
+    hidden_size: int,
+    strided: str,
+    dtype: torch.dtype,
+) -> None:
+    seed_everything(0)
+    fp8_dtype = torch.float8_e4m3fn
+    pad = 64
+    x_full = torch.rand(num_tokens,
+                        hidden_size + pad,
+                        dtype=dtype,
+                        device="xpu")
+    x = x_full[:, :hidden_size]
+    ref_out, ref_scale = ref_dynamic_per_tensor_fp8_quant(x.contiguous(),
+                                                          fp8_dtype)
+
+    x_k = x_full[:, :hidden_size]
+    if strided == "output":
+        x_k = x_k.contiguous()
+    output = None
+    if strided in ("output", "both"):
+        output = torch.empty(num_tokens,
+                             hidden_size + pad,
+                             dtype=fp8_dtype,
+                             device="xpu")[:, :hidden_size]
+    ops_out, ops_scale = scaled_fp8_quant(x_k,
+                                          output=output,
+                                          fp8_dtype=fp8_dtype)
+
+    torch.testing.assert_close(ref_scale, ops_scale)
+    assert_fp8_within_ulp(ref_out, ops_out)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 4096])
+@pytest.mark.parametrize("hidden_size", [5, 2048])
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_dynamic_fp8_quant_all_zero(num_tokens: int, hidden_size: int,
+                                    dtype: torch.dtype) -> None:
+    fp8_dtype = torch.float8_e4m3fn
+    x = torch.zeros(num_tokens, hidden_size, dtype=dtype, device="xpu")
+
+    out, scale = scaled_fp8_quant(x, fp8_dtype=fp8_dtype)
+    # All-zero rows clamp to the minimum scaling factor (not 0), matching the
+    # per-token path, so 1 / scale stays finite.
+    min_scaling_factor = 1.0 / (torch.finfo(fp8_dtype).max * 512.0)
+    torch.testing.assert_close(scale.float().reshape(()),
+                               torch.tensor(min_scaling_factor, device="xpu"))
+    assert torch.equal(out.float(), torch.zeros_like(x, dtype=torch.float))
+
+    out, scales = scaled_fp8_quant(x,
+                                   use_per_token_if_dynamic=True,
+                                   fp8_dtype=fp8_dtype)
+    _, ref_scales = ref_dynamic_per_token_quant(x, fp8_dtype)
+    torch.testing.assert_close(ref_scales, scales)
+    assert torch.equal(out.float(), torch.zeros_like(x, dtype=torch.float))
+
+
+@pytest.mark.parametrize("shape", [(0, 2048), (0, 0), (4, 0)])
+@torch.inference_mode()
+def test_dynamic_fp8_quant_empty(shape: tuple[int, int]) -> None:
+    fp8_dtype = torch.float8_e4m3fn
+    x = torch.empty(shape, dtype=torch.bfloat16, device="xpu")
+    out = torch.empty(shape, dtype=fp8_dtype, device="xpu")
+
+    scale = torch.full((1, ), 123.0, device="xpu")
+    torch.ops._C.dynamic_scaled_fp8_quant(out, x, scale)
+    assert scale.item() == 0.0
+
+    scales = torch.empty((shape[0], 1), device="xpu")
+    torch.ops._C.dynamic_per_token_scaled_fp8_quant(out, x, scales, None)
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -329,11 +442,13 @@ def test_dynamic_per_token_fp8_quant(
                                            fp8_dtype=fp8_dtype)
 
     torch.testing.assert_close(ref_scales, ops_scales)
+    # See test_dynamic_per_tensor_fp8_quant for the asm rounding tolerance.
     assert_close_percentage(
         ref_out.to(dtype=torch.float32),
         ops_out.to(dtype=torch.float32),
-        mismatch_threshold=0.005,
-    )  # 0.5% mismatch allowed
+        mismatch_threshold=0.02,
+    )  # 2% mismatch allowed
+    assert_fp8_within_ulp(ref_out, ops_out)
 
 
 @pytest.mark.parametrize("num_tokens_block_quant", NUM_TOKENS_BLOCK_QUANT)
@@ -384,6 +499,46 @@ def test_per_block_fp8_quant(
         if tma_aligned_scale:
             assert ops_scales.stride()[-1] == get_tma_aligned_size(
                 num_tokens_block_quant, 4)
+
+
+# Regression test: groups wider than one 32-lane sub-group in the vectorized
+# kernel (e.g. fp32 group 256 at one chunk per lane needs 64 lanes) must still
+# reduce across the whole group. 8192 tokens saturates the device.
+@pytest.mark.parametrize("num_tokens", [3, 8192])
+@pytest.mark.parametrize("dtype", [torch.float, torch.bfloat16])
+@pytest.mark.parametrize("group_size", [256, 512])
+@pytest.mark.parametrize("fp8_dtype", FP8_DTYPES)
+@torch.inference_mode()
+def test_per_token_group_quant_fp8_wide_group(num_tokens: int,
+                                              dtype: torch.dtype,
+                                              group_size: int,
+                                              fp8_dtype: torch.dtype) -> None:
+    seed_everything(0)
+    hidden = 1024
+    x = torch.randn(num_tokens, hidden, dtype=dtype, device="xpu") * 4
+    # Put each group's absmax in its last element so a partial reduction
+    # gives a wrong scale.
+    x.view(num_tokens, -1, group_size)[..., -1] = 64.0
+
+    fp8_max = torch.finfo(fp8_dtype).max
+    xg = x.float().view(num_tokens, -1, group_size)
+    ref_scales = (xg.abs().amax(dim=-1).clamp(min=1e-10) / fp8_max)
+    ref_out = (xg / ref_scales.unsqueeze(-1)).clamp(
+        -fp8_max, fp8_max).to(fp8_dtype).view(num_tokens, hidden)
+
+    ops_out, ops_scales = per_token_group_quant_fp8(x,
+                                                    group_size=group_size,
+                                                    dtype=fp8_dtype,
+                                                    use_ue8m0=False)
+
+    torch.testing.assert_close(ops_scales.float(),
+                               ref_scales,
+                               atol=0,
+                               rtol=1e-5)
+    # fp32 -> e5m2 may round a few ties differently from torch.
+    assert_close_percentage(ops_out.float(),
+                            ref_out.float(),
+                            mismatch_threshold=0.01)
 
 
 @pytest.mark.parametrize("num_tokens_block_quant", NUM_TOKENS_BLOCK_QUANT)
@@ -540,6 +695,38 @@ def test_static_fp8_quant_1d_scale(
                                ops_out.float(),
                                rtol=0.12,
                                atol=0.0)
+
+
+@pytest.mark.parametrize("num_tokens, hidden_size", [(1, 32), (64, 2560)])
+@pytest.mark.parametrize("column_major", [False, True])
+@torch.inference_mode()
+def test_per_token_group_quant_mxfp8_e8m0_scales(num_tokens: int,
+                                                 hidden_size: int,
+                                                 column_major: bool) -> None:
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens,
+                    hidden_size,
+                    dtype=torch.bfloat16,
+                    device="xpu")
+
+    def run(scale_dtype):
+        q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        shape = (num_tokens, hidden_size // 32)
+        if column_major:
+            s = torch.empty(shape[::-1],
+                            dtype=scale_dtype,
+                            device="xpu").t()
+        else:
+            s = torch.empty(shape, dtype=scale_dtype, device="xpu")
+        torch.ops._C.per_token_group_fp8_quant(x, q, s, 32, 1e-10, -448.0,
+                                               448.0, True, False, False)
+        return q, s
+
+    ref_q, ref_s = run(torch.float32)
+    q, s = run(torch.float8_e8m0fnu)
+    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(s.view(torch.uint8),
+                       ref_s.to(torch.float8_e8m0fnu).view(torch.uint8))
 
 
 if __name__ == "__main__":

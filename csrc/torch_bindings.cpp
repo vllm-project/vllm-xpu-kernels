@@ -126,6 +126,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "silu_and_mul_quant(Tensor! result, Tensor input, Tensor scale) -> ()");
   ops.impl("silu_and_mul_quant", torch::kXPU, &silu_and_mul_quant);
 
+  // silu_and_mul_quant over the leading valid_token_counts[0] rows only.
+  ops.def(
+      "masked_silu_and_mul_quant(Tensor! result, Tensor input, Tensor scale, "
+      "Tensor valid_token_counts) -> ()");
+  ops.impl(
+      "masked_silu_and_mul_quant", torch::kXPU, &masked_silu_and_mul_quant);
+
   // Fused SiLU + Mul + per-block dynamic quantization (FP8 or INT8).
   ops.def(
       "silu_and_mul_per_block_quant("
@@ -136,17 +143,46 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor? scale_ub=None, "
       "bool is_scale_transposed=False, "
       "bool scale_ue8m0=False, "
-      "Tensor? expert_scale_desc=None) -> ()");
+      "Tensor? expert_scale_desc=None, "
+      "float? swiglu_limit=None) -> ()");
   ops.impl(
       "silu_and_mul_per_block_quant",
       torch::kXPU,
       &silu_and_mul_per_block_quant);
 
+  // silu_and_mul_per_block_quant over the leading valid_token_counts[0] rows
+  // only.
+  ops.def(
+      "masked_silu_and_mul_per_block_quant("
+      "Tensor! out, "
+      "Tensor input, "
+      "Tensor! scales, "
+      "int group_size, "
+      "Tensor valid_token_counts, "
+      "Tensor? scale_ub=None, "
+      "bool is_scale_transposed=False, "
+      "bool scale_ue8m0=False, "
+      "float? swiglu_limit=None) -> ()");
+  ops.impl(
+      "masked_silu_and_mul_per_block_quant",
+      torch::kXPU,
+      &masked_silu_and_mul_per_block_quant);
+
   ops.def(
       "silu_and_mul_mxfp4_quant("
       "Tensor! out, Tensor input, Tensor! scales, "
-      "int group_size, float eps=1e-10) -> ()");
+      "int group_size, float eps=1e-10, float? swiglu_limit=None) -> ()");
   ops.impl("silu_and_mul_mxfp4_quant", torch::kXPU, &silu_and_mul_mxfp4_quant);
+
+  ops.def(
+      "sigmoid_and_mul_per_block_quant("
+      "Tensor! out, Tensor input, Tensor gate, Tensor! scales, "
+      "int group_size=32, bool is_scale_transposed=False, "
+      "bool scale_ue8m0=True) -> ()");
+  ops.impl(
+      "sigmoid_and_mul_per_block_quant",
+      torch::kXPU,
+      &sigmoid_and_mul_per_block_quant);
 
   ops.def("mul_and_silu(Tensor! out, Tensor input) -> ()");
   ops.impl("mul_and_silu", torch::kXPU, &mul_and_silu);
@@ -161,6 +197,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "situ_and_mul(Tensor! out, Tensor input, float beta=1.0, float "
       "linear_beta=-1.0) -> ()");
   ops.impl("situ_and_mul", torch::kXPU, &situ_and_mul);
+
+  // Dense GELU + MXFP8 quantization; group_size must be 32.
+  ops.def(
+      "fused_gelu_mxfp8_quant("
+      "Tensor! out, Tensor input, Tensor! scales, "
+      "int group_size, str approximate='none', "
+      "bool is_scale_transposed=False) -> ()");
+  ops.impl("fused_gelu_mxfp8_quant", torch::kXPU, &fused_gelu_mxfp8_quant);
 
   ops.def("fatrelu_and_mul(Tensor! out, Tensor! input, float threshold) -> ()");
   ops.impl("fatrelu_and_mul", torch::kXPU, &fatrelu_and_mul);
@@ -232,6 +276,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl(
       "per_token_group_quant_mxfp4", torch::kXPU, &per_token_group_quant_mxfp4);
 
+  // As above, but folds silu_and_mul over a [M, 2N] gate/up input into the
+  // quantiser so the bf16 activation is never materialised.
+  ops.def(
+      "silu_and_mul_per_token_group_quant_mxfp4(Tensor input, Tensor! "
+      "output_q, Tensor! output_s, int group_size, float eps, "
+      "Tensor? expert_scale_desc=None, float? swiglu_limit=None) -> ()");
+  ops.impl(
+      "silu_and_mul_per_token_group_quant_mxfp4",
+      torch::kXPU,
+      &silu_and_mul_per_token_group_quant_mxfp4);
+
   // swigluoai_and_mul
   ops.def(
       "swigluoai_and_mul(Tensor! out, Tensor input, float alpha=1.702, float "
@@ -248,6 +303,20 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "swiglustep_and_mul(Tensor! out, Tensor input, float limit=7.0) "
       "-> ()");
   ops.impl("swiglustep_and_mul", torch::kXPU, &swiglustep_and_mul);
+
+  // MoE activation over each expert's valid token prefix only;
+  ops.def(
+      "masked_moe_activation(Tensor! out, Tensor input, "
+      "Tensor valid_token_counts, str activation, float clamp_limit=0.0, "
+      "float alpha=1.0, float beta=0.0, float situ_beta=1.0, "
+      "float situ_linear_beta=-1.0) -> ()");
+  ops.impl("masked_moe_activation", torch::kXPU, &masked_moe_activation);
+
+  // silu_and_mul_with_clamp
+  ops.def(
+      "silu_and_mul_with_clamp(Tensor! out, Tensor input, float limit, "
+      "float alpha=1.0, float beta=0.0) -> ()");
+  ops.impl("silu_and_mul_with_clamp", torch::kXPU, &silu_and_mul_with_clamp);
 
   ops.def(
       "get_xpu_view_from_cpu_tensor(Tensor cpu_tensor) -> "
@@ -363,6 +432,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "cp_gather_and_upconvert_fp8_kv_cache",
       torch::kXPU,
       &cp_gather_and_upconvert_fp8_kv_cache);
+  cache_ops.def(
+      "dequantize_and_gather_k_cache(Tensor! out,"
+      "                              Tensor k_cache,"
+      "                              Tensor seq_lens,"
+      "                              Tensor? gather_lens,"
+      "                              Tensor block_table,"
+      "                              int block_size,"
+      "                              int offset) -> ()");
+  cache_ops.impl(
+      "dequantize_and_gather_k_cache",
+      torch::kXPU,
+      &dequantize_and_gather_k_cache);
 
   // Convert between FP8 and FP16/BF16/FP32 formats with scaling
   cache_ops.def(
@@ -380,8 +461,43 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
   // The target XPU device is auto-inferred from the device pointer.
   cache_ops.def(
       "swap_blocks_batch(Tensor src_ptrs, Tensor dst_ptrs,"
-      "                  Tensor sizes) -> ()");
+      "                  Tensor sizes, bool snapshot_src=True) -> ()");
   cache_ops.impl("swap_blocks_batch", torch::kCPU, &swap_blocks_batch);
+
+  // HiSparse decode hot-buffer ops; schemas match vLLM's CUDA kernels.
+  cache_ops.def(
+      "hisparse_resolve_residency(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor hot_block_table, Tensor global_indices, Tensor! hot_indices, "
+      "Tensor! device_global_indices, Tensor! lru_slots, "
+      "Tensor? request_state_indices, int region_stride, "
+      "int max_union_rows, Tensor(a!)? stats=None, "
+      "Tensor(b!)? attention_indices=None, int attention_block_stride=0, "
+      "Tensor? request_ids=None, Tensor? source_block_table=None, "
+      "int source_block_size=0, Tensor(c!)? valid_counts=None, "
+      "Tensor(d!)? swap_host_physical_rows=None, "
+      "Tensor(e!)? swap_device_physical_rows=None, "
+      "Tensor(f!)? swap_counts=None, Tensor? resident_block_table=None, "
+      "int resident_block_size=0, Tensor? num_valid_rows=None) -> ()");
+  cache_ops.impl(
+      "hisparse_resolve_residency", torch::kXPU, &hisparse_resolve_residency);
+  cache_ops.def(
+      "hisparse_invalidate_written_slots(Tensor device_global_indices_ptrs, "
+      "Tensor request_state_indices, Tensor req_id_per_token, "
+      "Tensor written_slots, int num_state_rows, int region_stride) -> ()");
+  cache_ops.impl(
+      "hisparse_invalidate_written_slots",
+      torch::kXPU,
+      &hisparse_invalidate_written_slots);
+  cache_ops.def(
+      "hisparse_gather_plan(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor global_indices, Tensor hot_indices, Tensor miss_mask) -> ()");
+  cache_ops.impl("hisparse_gather_plan", torch::kXPU, &hisparse_gather_plan);
+  cache_ops.def(
+      "hisparse_gather_compact(Tensor host_cache, Tensor! hot_cache, "
+      "Tensor miss_global_indices, Tensor miss_hot_indices, "
+      "Tensor miss_counts) -> ()");
+  cache_ops.impl(
+      "hisparse_gather_compact", torch::kXPU, &hisparse_gather_compact);
   cache_ops.def(
       "indexer_k_quant_and_cache(Tensor k, Tensor! kv_cache,"
       "Tensor slot_mapping, int quant_block_size, str scale_fmt) -> ()");

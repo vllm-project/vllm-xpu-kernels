@@ -98,4 +98,17 @@ __attribute__((visibility("hidden"))) void policy_dispatch_impl(
     CutlassQKType& cuQKType,
     const chunk_prefill_args_t& args);
 
+// Full-fp8 (fp8 Q/K/V); defined in chunk_prefill_fp8.hpp.
+template <
+    typename chunk_policy,
+    bool Paged,
+    bool Causal,
+    bool Local,
+    bool Sink,
+    bool SoftmaxLSE>
+__attribute__((visibility("hidden"))) void fp8_policy_dispatch_impl(
+    sycl::queue& queue,
+    CutlassQKType& cuQKType,
+    const chunk_prefill_args_t& args);
+
 }  // namespace vllm::xpu::xe3

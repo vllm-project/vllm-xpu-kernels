@@ -35,7 +35,7 @@
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/bfloat16.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #include "utils.h"
 
@@ -676,7 +676,8 @@ void launch_mhc_pre_stage1_vector(
       sycl::ext::oneapi::experimental::work_group_scratch_size(smem_size),
   };
   compat::experimental::kernel_properties kernel_props{
-      sycl::ext::oneapi::experimental::sub_group_size<16>};
+      sycl::ext::oneapi::experimental::sub_group_size<16>,
+      sycl::ext::intel::experimental::maximum_registers<256>};
   compat::experimental::launch_policy policy{
       sycl_grid, sycl_block, launch_props, kernel_props};
   compat::experimental::launch<
@@ -882,7 +883,7 @@ void launch_mhc_pre_splitk_gemm(
   };
   compat::experimental::kernel_properties kernel_props{
       sycl::ext::oneapi::experimental::sub_group_size<16>,
-      sycl::ext::intel::experimental::grf_size<256>};
+      sycl::ext::intel::experimental::maximum_registers<256>};
   compat::experimental::launch_policy policy{
       sycl_grid, sycl_block, launch_props, kernel_props};
   compat::experimental::launch<

@@ -44,8 +44,8 @@ Kernels are written in SYCL/DPC++ and leverage [oneDNN](https://github.com/oneap
 ## Requirements
 
 - **Python**: 3.12
-- **PyTorch**: 2.15.0+xpu (from `https://download.pytorch.org/whl/xpu`)
-- **Intel OMIX**: 0.4, including the oneAPI 2026.1 DPC++ compiler
+- **PyTorch**: 2.16.0+xpu (from `https://download.pytorch.org/whl/test/xpu`)
+- **Intel OMIX**: 0.5, including the oneAPI 2026.2 DPC++ compiler
   ([installation guide](https://dgpu-docs.intel.com/installation-guides/installing-omix.html))
 - **CMake**: ≥ 3.26
 - **Ninja** build system
@@ -142,7 +142,7 @@ pip install -r requirements.txt
 **Development install** (editable, source in current directory):
 
 ```bash
-pip install --extra-index-url=https://download.pytorch.org/whl/xpu -e . -v
+pip install --extra-index-url=https://download.pytorch.org/whl/test/xpu -e . -v
 # Faster: skip build isolation if dependencies are already present
 pip install --no-build-isolation -e . -v
 ```
@@ -150,7 +150,7 @@ pip install --no-build-isolation -e . -v
 **Standard install** (to site-packages):
 
 ```bash
-pip install --extra-index-url=https://download.pytorch.org/whl/xpu .
+pip install --extra-index-url=https://download.pytorch.org/whl/test/xpu .
 # or
 pip install --no-build-isolation .
 ```
@@ -158,7 +158,7 @@ pip install --no-build-isolation .
 **Build a wheel** (output goes to `dist/`):
 
 ```bash
-pip wheel --extra-index-url=https://download.pytorch.org/whl/xpu --wheel-dir dist .
+pip wheel --extra-index-url=https://download.pytorch.org/whl/test/xpu --wheel-dir dist .
 # or
 pip wheel --no-build-isolation --wheel-dir dist .
 ```
@@ -173,6 +173,21 @@ Compiler caching defaults to `VLLM_COMPILER_CACHE=auto`, which prefers
 `sccache`, then `ccache`, when available on `PATH`. Set
 `VLLM_COMPILER_CACHE=ccache` or `sccache` to require that tool, or `none` to
 disable compiler caching.
+
+**Building with open-source DPC++ (`dpclang`)**:
+
+To build with the open-source `dpclang`/`dpclang++` compiler instead of oneAPI
+`icx`/`icpx`, ensure `dpclang` and `dpclang++` are on `PATH` (or under
+`CMPLR_ROOT`/`SYCL_ROOT`) and `pkg-config` is installed, then set
+`XPU_SYCL_COMPILER=dpclang`:
+
+```bash
+XPU_SYCL_COMPILER=dpclang python setup.py install
+# or
+XPU_SYCL_COMPILER=dpclang pip install --no-build-isolation -e . -v
+```
+
+`XPU_SYCL_COMPILER` defaults to `icx`.
 
 Per-commit wheel CI uses ccache with a persistent, runner-local Docker volume
 (`wheel-ccache`) and a 50 GB cache limit. Scheduled nightly wheels and manual

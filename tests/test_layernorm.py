@@ -90,6 +90,32 @@ def test_rms_norm(
                 (out, x, weight, layer.variance_epsilon))
 
 
+# fused_add_rms_norm keeps the summed vectors in registers (one or two per
+# work-item) once input and residual are at least 24 MiB each.
+@pytest.mark.parametrize("shape", [(8192, 2048), (4096, 4096), (2048, 8192)])
+@pytest.mark.parametrize("has_weight", HAS_WEIGHT)
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_fused_add_rms_norm_large(
+    shape: tuple[int, int],
+    has_weight: bool,
+    dtype: torch.dtype,
+) -> None:
+    torch.set_default_device("xpu")
+    num_tokens, hidden_size = shape
+    layer = RMSNorm(hidden_size, has_weight=has_weight).to(dtype=dtype)
+    if has_weight:
+        layer.weight.data.normal_(mean=1.0, std=0.1)
+    scale = 1 / (2 * hidden_size)
+    x = torch.randn(num_tokens, hidden_size, dtype=dtype) * scale
+    residual = torch.randn_like(x) * scale
+
+    ref_out = layer.forward_native(x, residual)
+    out = layer(x, residual)
+    torch.testing.assert_close(out[0], ref_out[0], atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out[1], ref_out[1], atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 @pytest.mark.parametrize("num_q_heads", NUM_Q_HEADS)

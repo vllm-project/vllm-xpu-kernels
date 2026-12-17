@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <memory>
 #include <ATen/ATen.h>
@@ -87,16 +89,10 @@ static inline bool is_xe3_arch(at::DeviceIndex device_index = -1) {
          arch == syclex::architecture::intel_gpu_wcl;
 }
 
-// Individual Xe3p parts. intel_gpu_cri only exists on CRI-enabled oneAPI
-// toolchains, so is_cri() reports false when the toolchain lacks it.
+// Individual Xe3p parts.
 static inline bool is_cri(at::DeviceIndex device_index = -1) {
-#ifdef VLLM_XPU_HAS_INTEL_GPU_CRI
   return get_device_architecture(device_index) ==
          syclex::architecture::intel_gpu_cri;
-#else
-  (void)device_index;
-  return false;
-#endif
 }
 
 static inline bool is_nvl_p(at::DeviceIndex device_index = -1) {
@@ -105,17 +101,28 @@ static inline bool is_nvl_p(at::DeviceIndex device_index = -1) {
 }
 
 // Xe3p (CRI / Nova Lake P) architecture check used to dispatch the XE3
-// attention kernels. The intel_gpu_cri architecture enumerator only exists on
-// CRI-enabled oneAPI toolchains, so it is referenced only when the build system
-// detects it (VLLM_XPU_HAS_INTEL_GPU_CRI). intel_gpu_nvl_p is available on the
-// baseline toolchain, so the check still compiles without CRI support.
+// attention kernels.
 static inline bool is_xe3p_arch(at::DeviceIndex device_index = -1) {
   auto arch = get_device_architecture(device_index);
-  return
-#ifdef VLLM_XPU_HAS_INTEL_GPU_CRI
-      arch == syclex::architecture::intel_gpu_cri ||
-#endif
-      arch == syclex::architecture::intel_gpu_nvl_p;
+  return arch == syclex::architecture::intel_gpu_cri ||
+         arch == syclex::architecture::intel_gpu_nvl_p;
+}
+
+// is_xe3p_arch cached per device, for host dispatch on every op call: the
+// device architecture never changes.
+static inline bool is_xe3p_arch_cached(at::DeviceIndex device_index = -1) {
+  if (device_index == -1) device_index = c10::xpu::current_device();
+  constexpr int kMaxDevices = 64;
+  // 0 = unknown, 1 = not Xe3p, 2 = Xe3p.
+  static std::array<std::atomic<int8_t>, kMaxDevices> cache{};
+  if (device_index < 0 || device_index >= kMaxDevices)
+    return is_xe3p_arch(device_index);
+  int8_t state = cache[device_index].load(std::memory_order_relaxed);
+  if (state == 0) {
+    state = is_xe3p_arch(device_index) ? 2 : 1;
+    cache[device_index].store(state, std::memory_order_relaxed);
+  }
+  return state == 2;
 }
 
 static inline std::optional<std::string> getEnv(const char* name) {

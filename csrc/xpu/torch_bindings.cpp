@@ -4,6 +4,7 @@
   #include "xpu/grouped_gemm/grouped_gemm_interface.h"
   #include "xpu/grouped_gemm/moe_shared_fused_interface.h"
 #endif
+#include "xpu/qwen4_exp/qwen4_exp_ops.h"
 #include "xpu/lora/lora_ops.h"
 
 #include <torch/library.h>
@@ -64,12 +65,60 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
 #ifdef VLLM_MOE_ENABLED
   xpu_ops.def(
       "cutlass_grouped_gemm_interface(Tensor ptr_A, Tensor? ptr_A_scale, "
-      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor ptr_D, "
-      "Tensor rows_per_expert, int N, int K, int num_experts) -> Tensor");
+      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor(a!) "
+      "ptr_D, Tensor rows_per_expert, int N, int K, int num_experts, str "
+      "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
+      "Tensor(b!)? expert_plan=None, bool expert_plan_ready=False) -> "
+      "Tensor(a)");
   xpu_ops.impl(
       "cutlass_grouped_gemm_interface",
       torch::kXPU,
       &cutlass_grouped_gemm_interface);
+
+  // The MoE down projection (w2): same signature, its own kernels.
+  xpu_ops.def(
+      "cutlass_grouped_gemm_w2_interface(Tensor ptr_A, Tensor? ptr_A_scale, "
+      "Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, Tensor(a!) "
+      "ptr_D, Tensor rows_per_expert, int N, int K, int num_experts, str "
+      "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
+      "Tensor(b!)? expert_plan=None, bool expert_plan_ready=False) -> "
+      "Tensor(a)");
+  xpu_ops.impl(
+      "cutlass_grouped_gemm_w2_interface",
+      torch::kXPU,
+      &cutlass_grouped_gemm_w2_interface);
+
+  // K atoms per prepack group of the Xe3P grouped GEMM weights of a dtype, 0
+  // when the kernel reads them unpacked (or Xe3P is not built).
+  xpu_ops.def("xe3_grouped_gemm_b_prepack_group(str dtype) -> int");
+  xpu_ops.impl(
+      "xe3_grouped_gemm_b_prepack_group", &xe3_grouped_gemm_b_prepack_group);
+
+  // Fused gate/up: grouped gemm1 (w13 = gate+up, 2*inter-wide) with the
+  // gate/up activation folded into the epilogue; writes the activated
+  // inter-wide output. Xe3P only; `activation` is the MoEActivationKind enum
+  // (0 silu, 1 gelu, 2 gelu_tanh, 3 swigluoai, 4 relu2_no_mul, 5 swiglustep).
+  xpu_ops.def(
+      "cutlass_grouped_gemm_gate_up_interface(Tensor ptr_A, Tensor? "
+      "ptr_A_scale, Tensor ptr_B, Tensor? ptr_B_scale, Tensor? ptr_bias, "
+      "Tensor(a!) ptr_D, Tensor rows_per_expert, int inter, int K, int "
+      "num_experts, int activation, float clamp_limit=0.0, str "
+      "scheduler=\"default\", int num_tokens=0, bool b_prepacked=False, "
+      "Tensor(b!)? ptr_D_scale=None, int routed_rows=0) -> Tensor(a)");
+  xpu_ops.impl(
+      "cutlass_grouped_gemm_gate_up_interface",
+      torch::kXPU,
+      &cutlass_grouped_gemm_gate_up_interface);
+
+  // Comma-separated "dtype:activation:clamp" list of the fused gate/up kernels
+  // this build compiled (empty on non-Xe3P builds). dtype is the recipe
+  // string, activation the MoEActivationKind int, clamp 0|1. The Python fused
+  // path uses it to fall back to the non-fused kernel for triples not in the
+  // whitelist.
+  xpu_ops.def("cutlass_grouped_gemm_gate_up_supported() -> str");
+  xpu_ops.impl(
+      "cutlass_grouped_gemm_gate_up_supported",
+      &cutlass_grouped_gemm_gate_up_supported_interface);
 
   #ifdef VLLM_XPU_ENABLE_XE2
   // Fused routed + shared-expert MoE for small-M decode (fp16/bf16 activations,
@@ -106,6 +155,20 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "fused_kv_compress_norm_rope_insert_sparse_attn",
       torch::kXPU,
       &fused_kv_compress_norm_rope_insert_sparse_attn);
+  // Fused QK-Norm + RoPE + KV-Cache-Write + FP8 Q Quantization.
+  // Returns q_scale: [num_tokens, num_q_heads] (per-token-per-head).
+  xpu_ops.def(
+      "fused_rope_norm_store_kv_fp8(Tensor qkv, Tensor cos_sin_cache, "
+      "Tensor positions, Tensor! key_cache, Tensor! value_cache, "
+      "Tensor slot_mapping, "
+      "Tensor! out_q, int num_q_heads, int num_kv_heads, int head_dim, "
+      "Tensor k_scale, Tensor v_scale, Tensor? q_norm_weight, "
+      "Tensor? k_norm_weight, int qk_norm_policy, bool use_fp8) "
+      "-> Tensor");
+  xpu_ops.impl(
+      "fused_rope_norm_store_kv_fp8",
+      torch::kXPU,
+      &fused_rope_norm_store_kv_fp8);
 
   // Multi-modal Rotary Embedding (M-RoPE) — used by e.g. Qwen2-VL.
   // positions has shape [num_mrope_sections, num_tokens]; mrope_section is
@@ -152,12 +215,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
   xpu_ops.impl("deepseek_inv_rope_bf16", torch::kXPU, &deepseek_inv_rope_bf16);
 
   // DeepSeek-V4 fused inverse RoPE + FP8 quantization: inv GPT-J rotation +
-  // per-128-block UE8M0 FP8 E4M3 quantization + group-major layout transform.
+  // block-scaled FP8 E4M3 quantization + group-major layout transform.
+  // use_mxfp8=False: per-128-block UE8M0 scales as float32.
+  // use_mxfp8=True:  per-32-block raw E8M0 scales (float8_e8m0fnu).
   xpu_ops.def(
       "deepseek_inv_rope_fp8_quant(Tensor attn_output, Tensor positions,"
       "                            Tensor cos_sin_cache, int n_groups,"
       "                            int heads_per_group, int nope_dim,"
-      "                            int rope_dim) -> (Tensor, Tensor)");
+      "                            int rope_dim, bool use_mxfp8=False)"
+      "                            -> (Tensor, Tensor)");
   xpu_ops.impl(
       "deepseek_inv_rope_fp8_quant", torch::kXPU, &deepseek_inv_rope_fp8_quant);
 
@@ -239,7 +305,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "int num_prefills, int num_decodes, int num_spec_decodes, Tensor? "
       "has_initial_state, Tensor non_spec_query_start_loc, Tensor? "
       "non_spec_token_indx, Tensor non_spec_state_indices_tensor,"
-      "int num_actual_tokens, int tp_size, bool reorder_input) -> Tensor[]");
+      "int num_actual_tokens, int tp_size, bool reorder_input, "
+      "Tensor? checkpoint_offsets=None, Tensor? checkpoint_state_indices=None) "
+      "-> Tensor[]");
   xpu_ops.impl("causal_conv1d_non_spec", torch::kXPU, &causal_conv1d_non_spec);
 
   xpu_ops.def(
@@ -274,7 +342,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "int num_prefills, int num_decodes, int num_spec_decodes, Tensor? "
       "has_initial_state, Tensor non_spec_query_start_loc, Tensor? "
       "non_spec_token_indx, Tensor non_spec_state_indices_tensor,"
-      "int num_actual_tokens, int tp_size) -> ()");
+      "int num_actual_tokens, int tp_size, "
+      "Tensor? checkpoint_offsets=None, Tensor? checkpoint_state_indices=None) "
+      "-> ()");
   xpu_ops.impl(
       "gated_delta_rule_non_spec", torch::kXPU, &gated_delta_rule_non_spec);
 
@@ -290,7 +360,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "Tensor? non_spec_state_indices_tensor, Tensor? spec_query_start_loc, "
       "Tensor? spec_token_indx, Tensor? spec_state_indices_tensor, Tensor? "
       "num_accepted_tokens, int num_actual_tokens, int "
-      "tp_size, bool reorder_input) -> ()");
+      "tp_size, bool reorder_input, "
+      "Tensor? checkpoint_offsets=None, Tensor? checkpoint_state_indices=None) "
+      "-> ()");
   xpu_ops.impl("gdn_attention", torch::kXPU, &gdn_attention);
 #endif
 
@@ -378,6 +450,93 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "Tensor num_sampled_tokens, int max_num_kept, int max_compact_support, "
       "int rows_per_request) -> (Tensor, Tensor, Tensor)");
   xpu_ops.impl("compact_sampling_mask", torch::kXPU, &compact_sampling_mask);
+
+  xpu_ops.def(
+      "qwen4_exp_ple_ngram_ids(Tensor input_ids, Tensor query_start_loc, "
+      "Tensor ngram_context, Tensor layer_multipliers, "
+      "Tensor ngram_heads_vocab_sizes, Tensor ngram_heads_offsets, "
+      "int eos_token_id, int heads_per_ngram) -> Tensor");
+  xpu_ops.impl(
+      "qwen4_exp_ple_ngram_ids", torch::kXPU, &qwen4_exp_ple_ngram_ids);
+
+  xpu_ops.def(
+      "qwen4_exp_ple_conv(Tensor inputs, Tensor! output, "
+      "Tensor! conv_state, Tensor conv_weights, Tensor state_indices, "
+      "str mode, int dilation, Tensor? query_start_loc, "
+      "Tensor? num_accepted_tokens, Tensor? has_initial_states, "
+      "int spec_query_len, Tensor? token_indices) -> ()");
+  xpu_ops.impl("qwen4_exp_ple_conv", torch::kXPU, &qwen4_exp_ple_conv);
+
+  xpu_ops.def(
+      "qwen4_exp_qsa_visible_blocks(Tensor query_positions, "
+      "Tensor sequence_lengths, Tensor token_to_request, "
+      "int compress_ratio) -> Tensor");
+  xpu_ops.impl(
+      "qwen4_exp_qsa_visible_blocks",
+      torch::kXPU,
+      &qwen4_exp_qsa_visible_blocks);
+
+  xpu_ops.def(
+      "qwen4_exp_qsa_expand_block_indices(Tensor block_indices, "
+      "Tensor query_positions, Tensor sequence_lengths, "
+      "Tensor token_to_request, int compress_ratio, int token_topk) "
+      "-> Tensor");
+  xpu_ops.impl(
+      "qwen4_exp_qsa_expand_block_indices",
+      torch::kXPU,
+      &qwen4_exp_qsa_expand_block_indices);
+
+  xpu_ops.def(
+      "qwen4_exp_qsa_store_cache_rows(Tensor! cache, "
+      "Tensor slot_mapping, Tensor rows) -> ()");
+  xpu_ops.impl(
+      "qwen4_exp_qsa_store_cache_rows",
+      torch::kXPU,
+      &qwen4_exp_qsa_store_cache_rows);
+
+  xpu_ops.def(
+      "qwen4_exp_qsa_compress_groups(Tensor raw_keys, "
+      "Tensor raw_positions, Tensor compressor_state_cache, "
+      "Tensor compressor_state_block_table, Tensor token_to_request, "
+      "Tensor query_start_loc, Tensor logical_positions, "
+      "Tensor compressed_slots, int compress_ratio, Tensor? rope_cache) "
+      "-> (Tensor, Tensor)");
+  xpu_ops.impl(
+      "qwen4_exp_qsa_compress_groups",
+      torch::kXPU,
+      &qwen4_exp_qsa_compress_groups);
+  // Virtual memory management on PyTorch's SYCL context, mirroring cuMem*:
+  // reserve an address range, then map physical memory into it on demand.
+  xpu_ops.def(
+      "vmm_granularity(int device_index, bool exportable=False) -> int");
+  xpu_ops.impl("vmm_granularity", &vmm_granularity);
+  xpu_ops.def("vmm_reserve(int size) -> int");
+  xpu_ops.impl("vmm_reserve", &vmm_reserve);
+  xpu_ops.def("vmm_free_reserved(int ptr, int size) -> ()");
+  xpu_ops.impl("vmm_free_reserved", &vmm_free_reserved);
+  xpu_ops.def(
+      "vmm_create(int size, int device_index, bool exportable=False) -> int");
+  xpu_ops.impl("vmm_create", &vmm_create);
+  xpu_ops.def("vmm_export_fd(int handle) -> int");
+  xpu_ops.impl("vmm_export_fd", &vmm_export_fd);
+  xpu_ops.def("vmm_import_fd(int fd, int size, int device_index) -> int");
+  xpu_ops.impl("vmm_import_fd", &vmm_import_fd);
+  xpu_ops.def("vmm_map(int ptr, int size, int handle) -> ()");
+  xpu_ops.impl("vmm_map", &vmm_map);
+  xpu_ops.def("vmm_set_access(int ptr, int size, int device_index) -> ()");
+  xpu_ops.impl("vmm_set_access", &vmm_set_access);
+  xpu_ops.def("vmm_unmap(int ptr, int size) -> ()");
+  xpu_ops.impl("vmm_unmap", &vmm_unmap);
+  xpu_ops.def("vmm_release(int handle) -> ()");
+  xpu_ops.impl("vmm_release", &vmm_release);
+  xpu_ops.def(
+      "vmm_tensor_from_ptr(int ptr, int num_bytes, int device_index) -> "
+      "Tensor");
+  xpu_ops.impl("vmm_tensor_from_ptr", &vmm_tensor_from_ptr);
+  xpu_ops.def(
+      "vmm_owning_tensor(int ptr, int size, int device_index, int handle) -> "
+      "Tensor");
+  xpu_ops.impl("vmm_owning_tensor", &vmm_owning_tensor);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

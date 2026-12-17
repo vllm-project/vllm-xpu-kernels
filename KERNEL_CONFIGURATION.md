@@ -128,7 +128,11 @@ Config files are located in `csrc/xpu/attn/kernel_configs/`.
 - `headsize` — head dimension: `64`, `96`, `128`, `192`, `256`, or `512`
 - `paged` — whether paged KV cache is used
 - `causal` — whether causal masking is applied
-- `local` — whether sliding window attention is used
+- `local` — whether sliding window attention is used. On XE2 the local kernels
+  also serve `bidir_range` (bidirectional ranges such as the image tokens of
+  multimodal prefix-LMs), including causal layers, which run as a local mask
+  with an unbounded window. Such models need the `local=true` tuple of their
+  head size.
 - `sink` — whether StreamingLLM attention sinks are used
 - `lse` — whether log-sum-exp is output. Paged and non-paged kernels require
   `local=false`, `sink=false`.
@@ -166,7 +170,11 @@ are combined with the triangular mask for causal sequences.
 - `headsize` — head dimension: `64`, `96`, `128`, `192`, `256`, or `512`
 - `pagesize` — KV cache block size: `16`, `32`, `64`, or `128`
 - `causal` — whether causal masking is used (almost always `true` for decode)
-- `local` — whether sliding window attention is used
+- `local` — whether sliding window attention is used. On XE2 the local kernels
+  also serve `bidir_range` (bidirectional ranges such as the image tokens of
+  multimodal prefix-LMs), including causal layers, which run as a local mask
+  with an unbounded window. Such models need the `local=true` tuple of their
+  head size.
 - `sink` — whether StreamingLLM attention sinks are used
 
 ---

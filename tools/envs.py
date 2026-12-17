@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     VLLM_TARGET_DEVICE: str = "xpu"
     MAX_JOBS: Optional[str] = None
     VLLM_COMPILER_CACHE: str = "auto"
+    XPU_SYCL_COMPILER: str = "icx"
     VLLM_USE_PRECOMPILED: bool = False
     VLLM_TEST_USE_PRECOMPILED_NIGHTLY_WHEEL: bool = False
     VERBOSE: bool = False
@@ -105,6 +106,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_COMPILER_CACHE":
     lambda: os.getenv("VLLM_COMPILER_CACHE", "auto"),
 
+    # SYCL compiler family: "icx" (oneAPI, default) or "dpclang" (open-source
+    # DPC++ / intel/llvm). Matches PyTorch's XPU_SYCL_COMPILER.
+    "XPU_SYCL_COMPILER":
+    lambda: os.getenv("XPU_SYCL_COMPILER", "icx").strip().lower(),
+
     # If set, vllm-xpu-kernels will use precompiled binaries (*.so)
     "VLLM_USE_PRECOMPILED":
     lambda: os.environ.get("VLLM_USE_PRECOMPILED", "").strip().lower() in
@@ -135,6 +141,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     lambda: os.getenv("VLLM_XPU_ENABLE_XE2", "ON"),
     "VLLM_XPU_ENABLE_XE3P":
     lambda: os.getenv("VLLM_XPU_ENABLE_XE3P", "ON"),
+    # Build the Xe3(p)-only companion libraries (inline-asm fast paths that are
+    # selected at runtime on Xe3p devices only)
+    "BUILD_QUANT_ASM_XE3":
+    lambda: os.getenv("BUILD_QUANT_ASM_XE3", "ON"),
 
     # Individual kernel extension toggles
     "BASIC_KERNELS_ENABLED":
