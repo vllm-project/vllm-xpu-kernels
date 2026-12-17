@@ -547,7 +547,8 @@ if _is_enabled("BUILD_SYCL_TLA_KERNELS"):
         if _is_enabled("GDN_KERNELS_ENABLED"):
             additional_libraries["gdn_attn_kernels_xe_2"] = (
                 "/csrc/xpu/gdn_attn/xe_2")
-        if _is_enabled("KDA_KERNELS_ENABLED"):
+        if (_is_enabled("KDA_KERNELS_ENABLED")
+                and _is_enabled("XPU_SPECIFIC_KERNELS_ENABLED")):
             additional_libraries["kda_kernels_xe_2"] = "/csrc/xpu/kda/xe_2"
         if _is_enabled("MQA_LOGITS_KERNELS_ENABLED"):
             additional_libraries["mqa_logits_kernels_xe_2"] = (
