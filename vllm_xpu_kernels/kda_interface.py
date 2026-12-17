@@ -296,11 +296,22 @@ _current_stream = getattr(torch._C, "_xpu_getCurrentStream", None)
 
 
 def _arange_int32(n: int, device: torch.device) -> torch.Tensor:
-    key = (_current_stream(device.index), n)
+    if _current_stream is not None:
+        stream_key = _current_stream(device.index)
+    elif device.type == "xpu":
+        stream_key = torch.xpu.current_stream(device)
+    else:
+        stream_key = None
+    key = (stream_key, n)
     t = _ARANGES.get(key)
     if t is None:
         t = torch.arange(n, dtype=_I32, device=device)
-        if not _is_capturing():
+        if device.type == "xpu":
+            with torch.xpu.device(device):
+                capturing = _is_capturing()
+        else:
+            capturing = _is_capturing()
+        if not capturing:
             _ARANGES[key] = t
     return t
 

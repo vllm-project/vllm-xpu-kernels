@@ -753,11 +753,10 @@ def test_packed_decode_in_a_graph(ref, monkeypatch, cached):
     monkeypatch.setattr(kda, "_ARANGES", {})
     B = 5
     args, ref_out, ref_state = _packed_decode_case(ref, B, seed=3)
-    if not cached:
-        # Keep the warmup from caching the bounds before the capture.
-        monkeypatch.setattr(kda, "_is_capturing", lambda: True)
 
     def run(mixed_qkv, raw_g, raw_beta, indices):
+        if not cached and torch.xpu.is_current_stream_capturing():
+            kda._ARANGES.clear()
         return kda.fused_recurrent_kda_packed_decode(mixed_qkv, raw_g,
                                                      raw_beta, *args[3:6],
                                                      state, indices)[0]
