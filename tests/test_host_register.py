@@ -56,10 +56,7 @@ def test_host_register_mmap_roundtrip(device: str) -> None:
         host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
         host_ptr = host.data_ptr()
 
-        if not ops.xpu_host_register(host_ptr, total):
-            del host
-            pytest.skip(
-                "device does not support ext_oneapi_register_host_memory")
+        assert ops.xpu_host_register(host_ptr, total)
         try:
             expected = torch.randint(0, 256, (total, ), dtype=torch.uint8)
             dev = expected.to(device)
