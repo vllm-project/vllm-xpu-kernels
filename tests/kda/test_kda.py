@@ -628,6 +628,27 @@ def test_kda_rejects_overlapping_outputs(bad):
                 1, dtype=torch.int32, device=DEVICE))
 
 
+@pytest.mark.parametrize("bad_lb", [-1e-50, float("-inf"), float("nan"), 0.0])
+@pytest.mark.parametrize("empty", [False, True])
+@torch.inference_mode()
+def test_kda_rejects_invalid_lower_bound(bad_lb, empty):
+    H, D, T = 2, 32, 0 if empty else 2
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, torch.bfloat16)
+    cu = torch.zeros(1 if empty else 2, dtype=torch.int32, device=DEVICE)
+    if not empty:
+        cu[1] = T
+    out = torch.empty_like(q)
+    with pytest.raises(RuntimeError, match="lower_bound"):
+        torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log,
+                                     dt_bias, D**-0.5, bad_lb, True, cu)
+    state = torch.zeros(2, H, D, D, device=DEVICE)
+    indices = torch.zeros(0 if empty else 1, dtype=torch.int32, device=DEVICE)
+    with pytest.raises(RuntimeError, match="lower_bound"):
+        torch.ops._xpu_C.kda_recurrent(out, q, k, v, raw_g, raw_beta, A_log,
+                                       dt_bias, D**-0.5, bad_lb, True, state,
+                                       cu, indices)
+
+
 def _prefill_call(H, D, T, **overrides):
     q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, torch.float32,
                                                      layout="dense")

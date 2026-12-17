@@ -2,6 +2,7 @@
 
 #include <torch/all.h>
 
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
@@ -318,11 +319,13 @@ inline float resolve_lower_bound(const std::optional<double>& lower_bound) {
   if (!lower_bound.has_value()) {
     return kda_gate::no_lower_bound;
   }
+  const float lb = static_cast<float>(*lower_bound);
   TORCH_CHECK(
-      *lower_bound < 0.0,
-      "lower_bound must be negative (or None for the softplus gate), got ",
+      std::isfinite(lb) && lb < 0.0f,
+      "lower_bound must be a finite negative float32 value (or None for the "
+      "softplus gate), got ",
       *lower_bound);
-  return static_cast<float>(*lower_bound);
+  return lb;
 }
 
 struct PrefillLayout {

@@ -85,6 +85,7 @@ void kda_recurrent(
       cu_seqlens,
       ssm_state_indices,
       num_accepted_tokens);
+  const float lb = resolve_lower_bound(lower_bound);
   if (layout.num_seqs == 0 || layout.shape.tokens == 0) {
     return;
   }
@@ -96,7 +97,7 @@ void kda_recurrent(
       raw_beta,
       A_log,
       dt_bias,
-      resolve_lower_bound(lower_bound),
+      lb,
       scale,
       use_qk_l2norm,
       layout.shape};
@@ -144,6 +145,7 @@ void kda_prefill(
       final_state,
       checkpoint_state,
       checkpoint_offsets);
+  const float lb = resolve_lower_bound(lower_bound);
   if (layout.num_seqs == 0) {
     return;
   }
@@ -155,7 +157,7 @@ void kda_prefill(
       raw_beta,
       A_log,
       dt_bias,
-      resolve_lower_bound(lower_bound),
+      lb,
       scale,
       use_qk_l2norm,
       layout.shape};

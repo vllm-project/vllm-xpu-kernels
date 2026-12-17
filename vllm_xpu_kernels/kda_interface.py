@@ -19,6 +19,8 @@ host.
 
 import functools
 import importlib
+import math
+import struct
 from typing import Optional
 
 import torch
@@ -162,6 +164,16 @@ def _check_qkv(op: str, q: torch.Tensor, k: torch.Tensor,
     return T, H, K
 
 
+def _valid_lower_bound(lb: float) -> bool:
+    if not math.isfinite(lb) or not lb < 0:
+        return False
+    try:
+        lb32 = struct.unpack("f", struct.pack("f", lb))[0]
+    except OverflowError:
+        return False
+    return math.isfinite(lb32) and lb32 < 0.0
+
+
 def _check_gate_and_out(op: str, T: int, H: int, K: int, dtype: torch.dtype,
                         raw_g: torch.Tensor, raw_beta: torch.Tensor,
                         lower_bound: Optional[float],
@@ -177,9 +189,10 @@ def _check_gate_and_out(op: str, T: int, H: int, K: int, dtype: torch.dtype,
             op, f"mixed activation dtypes q={dtype}, raw_g={raw_g.dtype}")
     if raw_beta.dtype not in _FLOAT_DTYPES:
         raise KDAUnsupportedError(op, f"raw_beta dtype {raw_beta.dtype}")
-    if lower_bound is not None and not lower_bound < 0:
+    if lower_bound is not None and not _valid_lower_bound(lower_bound):
         raise KDAUnsupportedError(
-            op, f"lower_bound={lower_bound} (must be negative or None)")
+            op, f"lower_bound={lower_bound} (must be finite negative "
+            "float32 or None)")
     if out is not None:
         s = out.stride()
         if len(s) != 4:

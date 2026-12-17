@@ -272,6 +272,12 @@ UNSUPPORTED = {
          for n in ("q", "k", "v", "raw_g", "out")})),
     "positive_lower_bound": ("fused_recurrent_kda", "lower_bound",
                              lambda a: a.update(lower_bound=1.0)),
+    "underflow_lower_bound": ("fused_recurrent_kda", "lower_bound",
+                              lambda a: a.update(lower_bound=-1e-50)),
+    "neg_inf_lower_bound": ("chunk_kda_with_fused_gate", "lower_bound",
+                            lambda a: a.update(lower_bound=float("-inf"))),
+    "nan_lower_bound": ("fused_recurrent_kda", "lower_bound",
+                        lambda a: a.update(lower_bound=float("nan"))),
     "out_dtype": ("chunk_kda_with_fused_gate", "out must have dtype",
                   lambda a: a.update(out=a["out"].float())),
     "recurrent_state_dtype":
