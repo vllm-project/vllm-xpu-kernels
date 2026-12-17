@@ -7,6 +7,8 @@
 re-implements those functions' semantics token by token in fp32.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -844,3 +846,45 @@ def test_kda_out_may_be_v_with_beta_in_the_same_rows(op):
                                rtol=6e-2)
     assert torch.equal(q, q0) and torch.equal(k, k0)
     assert torch.equal(raw_beta, beta0)
+
+
+@pytest.mark.parametrize(
+    "case", ["recurrent", "prefill_serial", "prefill_chunk"])
+@torch.inference_mode()
+def test_kda_softplus_small_tail(case):
+    """Preserve small negative-logit softplus tails where 1 + exp(x) == 1.0f."""
+    H, D, dtype = 2, 64, torch.bfloat16
+    T = 128 if case == "prefill_chunk" else 1
+    q = torch.ones((1, T, H, D), device=DEVICE, dtype=dtype)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    raw_g = torch.full((1, T, H, D), -20.0, device=DEVICE, dtype=dtype)
+    raw_beta = torch.zeros((1, T, H), device=DEVICE, dtype=dtype)
+    a_val = 15.0 if case == "prefill_chunk" else 20.0
+    A_log = torch.full((H, ), a_val, device=DEVICE, dtype=torch.float32)
+    initial_state = torch.ones((1, H, D, D),
+                               device=DEVICE,
+                               dtype=torch.float32)
+    cu = _cu([T])
+    scale = D**-0.5
+
+    if case == "recurrent":
+        state = torch.cat([torch.zeros_like(initial_state), initial_state],
+                          dim=0)
+        indices = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+        out = torch.empty_like(v)
+        torch.ops._xpu_C.kda_recurrent(out, q, k, v, raw_g, raw_beta, A_log,
+                                       None, scale, None, True, state, cu,
+                                       indices, None)
+        final_state = state[1:2]
+    else:
+        out = torch.empty_like(v)
+        final_state = torch.empty_like(initial_state)
+        torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log,
+                                     None, scale, None, True, cu,
+                                     initial_state, final_state, None, None)
+
+    expected_val = math.exp(-T * math.exp(a_val) * math.log1p(math.exp(-20.0)))
+    expected_state = torch.full_like(final_state, expected_val)
+    tol = 2e-2 if case == "prefill_chunk" else 1e-2
+    torch.testing.assert_close(final_state, expected_state, atol=tol, rtol=tol)

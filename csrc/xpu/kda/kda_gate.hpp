@@ -31,14 +31,14 @@ static constexpr float no_lower_bound = 0.0f;
 inline bool use_lower_bound(float lower_bound) { return lower_bound < 0.0f; }
 
 inline float softplus(float x) {
-  return x < 20.0f ? sycl::log(1.0f + sycl::exp(x)) : x;
+  return x < 20.0f ? sycl::log1p(sycl::exp(x)) : x;
 }
 
 // Branch-free so the `prepare` cumsum unrolls cleanly: for x >= 20 the
-// exponential saturates to +inf and log(1 + inf) = inf, which the select then
+// exponential saturates to +inf and log1p(inf) = inf, which the select then
 // discards, so no NaN can escape.
 inline float native_softplus(float x) {
-  const float saturated = sycl::native::log(1.0f + sycl::native::exp(x));
+  const float saturated = sycl::log1p(sycl::native::exp(x));
   return x < 20.0f ? saturated : x;
 }
 
