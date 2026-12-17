@@ -29,11 +29,20 @@ from utils import bootstrap_benchmark_env, ensure_save_path_exists
 bootstrap_benchmark_env(__file__)
 
 import vllm_xpu_kernels._xpu_C  # noqa: F401
+from benchmark.presets import get_hardware_preset
 from tests.utils import parse_args, seed_everything
 from benchmark_gdn_attn import WORKLOADS, Workload, _simple_random_distribute
 # isort: on
 
 DEVICE = "xpu"
+WARMUP = 50
+
+
+def clear_xpu_cache():
+    torch.xpu.empty_cache()
+    torch.xpu.synchronize()
+    gc.collect()
+
 
 # Many short sequences per prefill call, where the per-call handling of
 # `cu_seqlens` weighs more than the attention itself.
@@ -54,9 +63,13 @@ class KdaShape:
 
 MODEL_SHAPES = [
     KdaShape("Kimi-Linear_tp1", 32, 128, tp_size=1),
+    KdaShape("Kimi-Linear_tp2", 32, 128, tp_size=2),
     KdaShape("Kimi-Linear_tp4", 32, 128, tp_size=4),
     KdaShape("Kimi-Linear_tp8", 32, 128, tp_size=8),
     KdaShape("Bounded-gate_tp8", 32, 128, tp_size=8, lower_bound=-5.0),
+    KdaShape("Synthetic_8x32", 8, 32),
+    KdaShape("Synthetic_8x64", 8, 64),
+    KdaShape("Synthetic_8x256", 8, 256),
 ]
 
 
@@ -67,7 +80,7 @@ def _lengths(workload):
         return [workload.num_spec_tokens + 1] * workload.batch_size
     if workload.mode == "prefill":
         return [workload.seqlen] * workload.batch_size
-    num_decodes = int(workload.batch_size * workload.decode_frac)
+    num_decodes = max(1, int(workload.batch_size * workload.decode_frac))
     num_prefills = workload.batch_size - num_decodes
     prefill_tokens = workload.seqlen * num_prefills
     return [1] * num_decodes + _simple_random_distribute(
@@ -75,6 +88,9 @@ def _lengths(workload):
 
 
 def make_inputs(shape, workload, dtype):
+    if shape.num_heads % shape.tp_size != 0:
+        raise ValueError(f"num_heads={shape.num_heads} is not divisible by "
+                         f"tp_size={shape.tp_size}")
     H = shape.num_heads // shape.tp_size
     D = shape.head_dim
     rng_state = random.getstate()
@@ -155,56 +171,88 @@ def benchmark_kda(shape_name, workload_name, dtype_str, provider, iterations):
     shape = next(s for s in MODEL_SHAPES if s.name == shape_name)
     workload = next(w for w in KDA_WORKLOADS if w.name == workload_name)
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}[dtype_str]
+
+    print(f"Running config: shape={shape.name}, workload={workload.name}, "
+          f"dtype={dtype_str}, Provider: {provider}",
+          flush=True)
+    assert iterations > WARMUP, (
+        "Number of iterations should be greater than WARMUP to account "
+        "for warmup")
+
     op, kwargs = make_inputs(shape, workload, dtype)
-    for _ in range(5):
+
+    for _ in range(WARMUP):
         _run(op, kwargs)
     torch.xpu.synchronize()
-    start = torch.xpu.Event(enable_timing=True)
-    end = torch.xpu.Event(enable_timing=True)
-    start.record()
-    for _ in range(iterations):
+
+    start_event = torch.xpu.Event(enable_timing=True)
+    end_event = torch.xpu.Event(enable_timing=True)
+    start_event.record()
+    for _ in range(WARMUP, iterations):
         _run(op, kwargs)
-    end.record()
+    end_event.record()
     torch.xpu.synchronize()
-    ms = start.elapsed_time(end) / iterations
-    bytes_moved = estimate_bytes_moved(op, kwargs)
-    del kwargs
-    torch.xpu.empty_cache()
-    gc.collect()
+    ms = start_event.elapsed_time(end_event) / (iterations - WARMUP)
+
     if provider == "kda":
+        del kwargs
+        clear_xpu_cache()
         return 1000 * ms
     if provider == "kda_memBandwidth":
+        bytes_moved = estimate_bytes_moved(op, kwargs)
+        del kwargs
+        clear_xpu_cache()
         return (bytes_moved / 1e9) / (ms / 1000)
+    if provider == "kda_MBU":
+        hardware_presets = get_hardware_preset(torch.xpu.get_device_name())
+        if hardware_presets is None:
+            del kwargs
+            clear_xpu_cache()
+            return float("nan")
+        peak_bw = hardware_presets["memory_bandwidth_GBs"]
+        bytes_moved = estimate_bytes_moved(op, kwargs)
+        bandwidth = (bytes_moved / 1e9) / (ms / 1000)
+        del kwargs
+        clear_xpu_cache()
+        return (bandwidth / peak_bw) * 100
     raise ValueError(f"Unknown provider {provider}")
 
 
-def get_benchmark(configs, iterations=20):
+def get_benchmark(configs, iterations=200):
 
     @triton.testing.perf_report(
         triton.testing.Benchmark(
             x_names=["shape_name", "workload_name", "dtype_str"],
             x_vals=[tuple(c) for c in configs],
             line_arg="provider",
-            line_vals=["kda", "kda_memBandwidth"],
-            line_names=["KDA(us)", "KDA_memBandwidth(GB/s)"],
-            styles=[("blue", "-"), ("purple", "-")],
+            line_vals=["kda", "kda_memBandwidth", "kda_MBU"],
+            line_names=["KDA(us)", "KDA_memBandwidth(GB/s)", "KDA_MBU (%)"],
+            styles=[("blue", "-"), ("purple", "-"), ("red", "-")],
             ylabel="Latency (us)",
             plot_name="kda-attn",
             args={},
         ))
     def benchmark(shape_name, workload_name, dtype_str, provider):
-        return benchmark_kda(shape_name, workload_name, dtype_str, provider,
-                             iterations)
+        return benchmark_kda(shape_name=shape_name,
+                             workload_name=workload_name,
+                             dtype_str=dtype_str,
+                             provider=provider,
+                             iterations=iterations)
 
     return benchmark
+
+
+def gen_perf_configs(dtype_str="bf16"):
+    return [(shape.name, workload.name, dtype_str)
+            for shape in MODEL_SHAPES for workload in KDA_WORKLOADS]
 
 
 if __name__ == "__main__":
     args = parse_args()
     seed_everything(1234)
     torch.xpu.set_device("xpu:0")
-    configs = [(shape.name, workload.name, "bf16") for shape in MODEL_SHAPES
-               for workload in KDA_WORKLOADS]
-    benchmark = get_benchmark(configs, iterations=30)
+    iterations = 200
+    configs = gen_perf_configs("bf16")
+    benchmark = get_benchmark(configs, iterations=iterations)
     save_path = ensure_save_path_exists(args.save_path)
     benchmark.run(print_data=True, save_path=save_path)
