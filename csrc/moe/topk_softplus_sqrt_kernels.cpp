@@ -361,15 +361,45 @@ struct TopkGatingSoftplusSqrtKernel {
         }
       }
 
+      // When a full sub-group owns one row (32-bit indices), group collectives
+      // avoid butterfly-loop register pressure while preserving lowest-expert
+      // tie-breaking.
+      if constexpr (
+          THREADS_PER_ROW == WARP_SIZE_PARAM && VPT <= 16 &&
+          sizeof(IndType) <= 4) {
+        const float global_max =
+            sycl::reduce_over_group(sg, max_val, sycl::maximum<float>());
+        if constexpr (LDG_PER_THREAD == 1) {
+          static_assert(
+              WARP_SIZE_PARAM <= 32,
+              "group_ballot extract_bits requires sub-group size <= 32");
+          // With LDG_PER_THREAD == 1, lane index increases monotonically with
+          // expert index, so ctz(eq_mask) selects the lowest expert on ties.
+          uint32_t eq_mask = 0;
+          sycl::ext::oneapi::group_ballot(sg, max_val == global_max)
+              .extract_bits(eq_mask);
+          const uint32_t win_lane = eq_mask ? sycl::ctz(eq_mask) : 0u;
+          max_val = global_max;
+          expert = sycl::select_from_group(sg, expert, win_lane);
+        } else {
+          const int win_expert = sycl::reduce_over_group(
+              sg,
+              (max_val == global_max) ? expert : NUM_EXPERTS,
+              sycl::minimum<int>());
+          max_val = global_max;
+          expert = (win_expert < NUM_EXPERTS) ? win_expert : 0;
+        }
+      } else {
 #pragma unroll
-      for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
-        float other_max = shflXorWidth(sg, max_val, mask, THREADS_PER_ROW);
-        int other_expert = shflXorWidth(sg, expert, mask, THREADS_PER_ROW);
+        for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+          float other_max = shflXorWidth(sg, max_val, mask, THREADS_PER_ROW);
+          int other_expert = shflXorWidth(sg, expert, mask, THREADS_PER_ROW);
 
-        if (other_max > max_val ||
-            (other_max == max_val && other_expert < expert)) {
-          max_val = other_max;
-          expert = other_expert;
+          if (other_max > max_val ||
+              (other_max == max_val && other_expert < expert)) {
+            max_val = other_max;
+            expert = other_expert;
+          }
         }
       }
 
@@ -397,14 +427,27 @@ struct TopkGatingSoftplusSqrtKernel {
       }
 
       if (k_idx + 1 < k) {
-        const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
-        const int thread_to_clear_in_group =
-            (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+        if constexpr (THREADS_PER_ROW > 1 && VPT <= 8 && sizeof(IndType) <= 4) {
+#pragma unroll
+          for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
+               ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+              if (col + ii == expert) {
+                row_chunk[ldg * ELTS_PER_LDG + ii] = -10000.f;
+              }
+            }
+          }
+        } else {
+          const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
+          const int thread_to_clear_in_group =
+              (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
 
-        if (thread_group_idx == thread_to_clear_in_group) {
-          const int offset_for_expert = expert % ELTS_PER_LDG;
-          row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] =
-              -10000.f;
+          if (thread_group_idx == thread_to_clear_in_group) {
+            const int offset_for_expert = expert % ELTS_PER_LDG;
+            row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] =
+                -10000.f;
+          }
         }
       }
     }
