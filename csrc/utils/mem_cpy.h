@@ -35,6 +35,18 @@ void xpuAsyncMemcpy(
     const void* hctx,
     bool is_pinned);
 
+// Classification of [ptr, ptr + n_bytes) for a given SYCL queue:
+//   Device:       USM device or shared allocation (not host-only)
+//   PinnedHost:   USM host allocation, or wholly inside one xpu_host_register
+//                 range for the queue's device
+//   PageableHost: any other host memory (unregistered, partly covered, or
+//                 registered only for another device)
+enum class PointerKind { Device, PinnedHost, PageableHost };
+
+// Thread-safe; the answer holds at the time of the call only.
+PointerKind
+classifyPointer(const void* ptr, size_t n_bytes, const sycl::queue& queue);
+
 // True if [ptr, ptr + n_bytes) is USM host memory usable by queue: either
 // lying wholly inside one range registered with xpu_host_register for the
 // queue's device, or (when ptr does not start inside a registered range) a USM

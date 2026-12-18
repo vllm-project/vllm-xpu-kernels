@@ -246,16 +246,26 @@ bool hostUnregister(void* ptr) {
 
 }  // namespace
 
-bool isUsmHostMemory(
-    const void* ptr, size_t n_bytes, const sycl::queue& queue) {
+PointerKind
+classifyPointer(const void* ptr, size_t n_bytes, const sycl::queue& queue) {
   const auto p = reinterpret_cast<uintptr_t>(ptr);
   std::shared_lock<std::shared_mutex> g(registeredMutex());
   if (const auto* entry = findContaining(registeredRanges(), p)) {
-    return entry->second.device == queue.get_device() &&
-           n_bytes <= entry->second.n_bytes - (p - entry->first);
+    const bool ok = entry->second.device == queue.get_device() &&
+                    n_bytes <= entry->second.n_bytes - (p - entry->first);
+    return ok ? PointerKind::PinnedHost : PointerKind::PageableHost;
   }
-  return sycl::get_pointer_type(ptr, queue.get_context()) ==
-         sycl::usm::alloc::host;
+  const auto type = sycl::get_pointer_type(ptr, queue.get_context());
+  if (type == sycl::usm::alloc::device || type == sycl::usm::alloc::shared) {
+    return PointerKind::Device;
+  }
+  return type == sycl::usm::alloc::host ? PointerKind::PinnedHost
+                                        : PointerKind::PageableHost;
+}
+
+bool isUsmHostMemory(
+    const void* ptr, size_t n_bytes, const sycl::queue& queue) {
+  return classifyPointer(ptr, n_bytes, queue) == PointerKind::PinnedHost;
 }
 
 }  // namespace xpu

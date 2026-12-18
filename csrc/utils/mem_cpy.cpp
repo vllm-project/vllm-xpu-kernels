@@ -198,32 +198,32 @@ int64_t xpuMemcpyBatchAsync(
 
   std::optional<at::DeviceGuard> device_guard;
   if (infer_device) {
+    bool has_nonzero = false;
     const void* device_probe = nullptr;
     for (int64_t i = 0; i < n; i++) {
       if (sizes[i] == 0) continue;
+      has_nonzero = true;
       const void* first_src = reinterpret_cast<const void*>(src_ptrs[i]);
       const void* first_dst = reinterpret_cast<const void*>(dst_ptrs[i]);
       auto probe_ctx = vllm::xpu::vllmGetQueue(0).get_context();
-      auto dst_type = sycl::get_pointer_type(first_dst, probe_ctx);
-      device_probe =
-          (dst_type == sycl::usm::alloc::device) ? first_dst : first_src;
+      if (sycl::get_pointer_type(first_dst, probe_ctx) ==
+          sycl::usm::alloc::device) {
+        device_probe = first_dst;
+      } else if (
+          sycl::get_pointer_type(first_src, probe_ctx) ==
+          sycl::usm::alloc::device) {
+        device_probe = first_src;
+      }
       break;
     }
-    if (device_probe == nullptr) return kMemcpySuccess;
-    device_guard.emplace(
-        at::Device(at::kXPU, infer_xpu_device_from_ptr(device_probe)));
+    if (!has_nonzero) return kMemcpySuccess;
+    if (device_probe != nullptr) {
+      device_guard.emplace(
+          at::Device(at::kXPU, infer_xpu_device_from_ptr(device_probe)));
+    }
   }
 
   auto& queue = vllm::xpu::vllmGetQueue();
-  const auto ctx = queue.get_context();
-  auto is_host = [&](uint64_t ptr) {
-    auto type = sycl::get_pointer_type(reinterpret_cast<void*>(ptr), ctx);
-    return type != sycl::usm::alloc::device && type != sycl::usm::alloc::shared;
-  };
-  auto is_pageable = [&](uint64_t ptr, uint64_t size) {
-    return is_host(ptr) &&
-           !isUsmHostMemory(reinterpret_cast<void*>(ptr), size, queue);
-  };
 
   // Host sources read during the call: pageable ones always, since the
   // device cannot write them asynchronously, and all with DURING_API_CALL.
@@ -233,9 +233,13 @@ int64_t xpuMemcpyBatchAsync(
   bool has_sync_dst = false;
   for (int64_t i = 0; i < n; i++) {
     if (sizes[i] == 0) continue;
-    stage_src[i] = snapshot_all ? is_host(src_ptrs[i])
-                                : is_pageable(src_ptrs[i], sizes[i]);
-    sync_dst[i] = is_pageable(dst_ptrs[i], sizes[i]);
+    const auto src_kind = classifyPointer(
+        reinterpret_cast<const void*>(src_ptrs[i]), sizes[i], queue);
+    const auto dst_kind = classifyPointer(
+        reinterpret_cast<const void*>(dst_ptrs[i]), sizes[i], queue);
+    stage_src[i] = snapshot_all ? (src_kind != PointerKind::Device)
+                                : (src_kind == PointerKind::PageableHost);
+    sync_dst[i] = (dst_kind == PointerKind::PageableHost);
     if (stage_src[i]) staging_bytes += sizes[i];
     if (sync_dst[i]) has_sync_dst = true;
   }
