@@ -137,6 +137,8 @@ void MoEGEMMLauncher(
 
   stream.submit([&](sycl::handler& cgh) {
     sycl::local_accessor<int32_t, 1> local_mem(sycl::range<1>(1), cgh);
+    sycl::local_accessor<float, 1> e4m3_lut(
+        sycl::range<1>(TENSOR_B_DTYPE == B_DTYPE::NVFP4 ? 256 : 1), cgh);
     cgh.parallel_for<GemmCuteName<
         ElementA,
         ElementB,
@@ -169,7 +171,8 @@ void MoEGEMMLauncher(
               gemm_n,
               gemm_k,
               atomic_buffer,
-              local_mem);
+              local_mem,
+              e4m3_lut);
         });
   });
 }
@@ -191,8 +194,11 @@ at::Tensor cutlass_grouped_gemm_xe2_impl(
   bool is_weight_fp8 =
       ((B_dtype == at::kFloat8_e4m3fn) || (B_dtype == at::kFloat8_e5m2));
   bool is_B_int4 = (B_dtype == at::kChar) && ptr_scales.has_value();
-  bool is_B_mxfp4 =
-      (B_dtype == at::kFloat4_e2m1fn_x2) && ptr_scales.has_value();
+  bool is_B_nvfp4 =
+      ((B_dtype == at::kFloat4_e2m1fn_x2) || (B_dtype == at::kByte)) &&
+      ptr_scales.has_value() && (ptr_scales->dtype() == at::kFloat8_e4m3fn);
+  bool is_B_mxfp4 = (B_dtype == at::kFloat4_e2m1fn_x2) &&
+                    ptr_scales.has_value() && !is_B_nvfp4;
   // MXFP8: FP8 weights + E8M0 (uint8 / float8_e8m0fnu) block scales, gs=32.
   bool is_B_mxfp8 = false;
   if (is_weight_fp8 && ptr_scales.has_value() && ptr_scales->dim() == 3) {
@@ -228,7 +234,7 @@ at::Tensor cutlass_grouped_gemm_xe2_impl(
   int B_E = ptr_B.size(0);
   int B_K = ptr_B.size(1);
   int B_N = ptr_B.size(2);
-  if (is_B_int4 || is_B_mxfp4) {
+  if (is_B_int4 || is_B_mxfp4 || is_B_nvfp4) {
     B_K = ptr_B.size(2) * 2;
     B_N = ptr_B.size(1);
   }
@@ -281,27 +287,30 @@ at::Tensor cutlass_grouped_gemm_xe2_impl(
       group_size,                                                              \
       static_cast<int*>(atomic_buffer.data_ptr()));
 
-  if (is_B_int4 || is_B_mxfp4) {
-    TORCH_CHECK(ptr_scales.has_value(), "w8a16 grouped gemm must have scales");
+  if (is_B_int4 || is_B_mxfp4 || is_B_nvfp4) {
+    TORCH_CHECK(ptr_scales.has_value(), "w4a16 grouped gemm must have scales");
     TORCH_CHECK(ptr_scales->is_contiguous(), "ptr_scales must be contiguous");
     TORCH_CHECK(
         ptr_scales->dim() == 3,
-        "ptr_scales of int4 must be 3D [num_experts, group_num, N]");
+        "ptr_scales of 4-bit grouped gemm must be 3D [num_experts, N, "
+        "group_num]");
     TORCH_CHECK(
         ptr_scales->size(0) == num_experts,
-        "ptr_scales.size(0) of int4 must match num_experts");
+        "ptr_scales.size(0) must match num_experts");
     TORCH_CHECK(
-        K % ptr_scales->size(2) == 0,
-        "ptr_scales.size(2) of int4 must be divisible by K");
-    TORCH_CHECK(
-        ptr_scales->size(1) == N, "ptr_scales.size(1) of int4 must match N");
+        K % ptr_scales->size(2) == 0, "ptr_scales.size(2) must divide K");
+    TORCH_CHECK(ptr_scales->size(1) == N, "ptr_scales.size(1) must match N");
     int group_num = ptr_scales->size(2);
     group_size = K / group_num;
 
-    TORCH_CHECK(
-        group_size == 32 || group_size == 64 || group_size == 128 ||
-            group_size == 256,
-        "group_size must be 32, 64, 128 or 256");
+    if (is_B_nvfp4) {
+      TORCH_CHECK(group_size == 16, "nvfp4 requires group_size == 16");
+    } else {
+      TORCH_CHECK(
+          group_size == 32 || group_size == 64 || group_size == 128 ||
+              group_size == 256,
+          "group_size must be 32, 64, 128 or 256");
+    }
 
 #define W4A16LauncherCallER(policy)    \
   if (is_B_int4) {                     \
@@ -327,6 +336,30 @@ at::Tensor cutlass_grouped_gemm_xe2_impl(
           scalar_t,                    \
           uint8_t,                     \
           scalar_t);                   \
+    }                                  \
+  } else if (is_B_nvfp4) {             \
+    if (A_dtype == at::kBFloat16) {    \
+      using scalar_t = bfloat16_t;     \
+      MoEGEMMLauncherCallER(           \
+          'R',                         \
+          'C',                         \
+          policy,                      \
+          A_DTYPE::BITS16,             \
+          B_DTYPE::NVFP4,              \
+          scalar_t,                    \
+          uint8_t,                     \
+          uint8_t);                    \
+    } else if (A_dtype == at::kHalf) { \
+      using scalar_t = half_t;         \
+      MoEGEMMLauncherCallER(           \
+          'R',                         \
+          'C',                         \
+          policy,                      \
+          A_DTYPE::BITS16,             \
+          B_DTYPE::NVFP4,              \
+          scalar_t,                    \
+          uint8_t,                     \
+          uint8_t);                    \
     }                                  \
   } else if (is_B_mxfp4) {             \
     if (A_dtype == at::kBFloat16) {    \
@@ -360,8 +393,11 @@ at::Tensor cutlass_grouped_gemm_xe2_impl(
     } else if (A_avg_M <= 8) {
       using policy = w4a16_policy_m_16;
       W4A16LauncherCallER(policy);
-    } else if (A_avg_M <= 128) {
+    } else if (A_avg_M <= (is_B_nvfp4 ? 32 : 128)) {
       using policy = w4a16_policy_m_32;
+      W4A16LauncherCallER(policy);
+    } else if (is_B_nvfp4) {
+      using policy = w4a16_nvfp4_policy;
       W4A16LauncherCallER(policy);
     } else {
       using policy = w4a16_policy;

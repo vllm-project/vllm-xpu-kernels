@@ -86,10 +86,12 @@ CUTE_DEVICE void MoEGEMM(
     const int32_t gemm_n,
     const int32_t gemm_k,
     int32_t* atomic_buffer,
-    const sycl::local_accessor<int32_t, 1>& slm_mem_const) {
+    const sycl::local_accessor<int32_t, 1>& slm_mem_const,
+    const sycl::local_accessor<float, 1>& e4m3_lut_const) {
   constexpr char actual_layout_of_B = LayoutKindB ^ ('R' ^ 'C');
   static constexpr bool is_B_4bits =
-      (TENSOR_B_DTYPE == B_DTYPE::INT4 || TENSOR_B_DTYPE == B_DTYPE::MXFP4);
+      (TENSOR_B_DTYPE == B_DTYPE::INT4 || TENSOR_B_DTYPE == B_DTYPE::MXFP4 ||
+       TENSOR_B_DTYPE == B_DTYPE::NVFP4);
 
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
   auto wg_tile = mma.tile_mnk();
@@ -101,6 +103,7 @@ CUTE_DEVICE void MoEGEMM(
   int group_m_id = (group_id * wg_tile_n) / gemm_n_pad;
   int group_range = item.get_group_range(1);
   int local_id = item.get_local_linear_id();
+  int wg_size = static_cast<int>(item.get_local_range().size());
 
   int pre_rows = 0;
   int pre_tiles = 0;
@@ -108,6 +111,16 @@ CUTE_DEVICE void MoEGEMM(
   int32_t* slm_mem = static_cast<int32_t*>(
       slm_mem_const.template get_multi_ptr<sycl::access::decorated::no>()
           .get());
+  float* e4m3_lut = nullptr;
+  if constexpr (TENSOR_B_DTYPE == B_DTYPE::NVFP4) {
+    e4m3_lut = static_cast<float*>(
+        e4m3_lut_const.template get_multi_ptr<sycl::access::decorated::no>()
+            .get());
+    for (int idx = local_id; idx < 256; idx += wg_size) {
+      e4m3_lut[idx] = e4m3fn_u8_to_f32(static_cast<uint8_t>(idx));
+    }
+    sycl::group_barrier(item.get_group());
+  }
 
   for (int i = 0; i < num_experts; ++i) {
     int gemm_m = rows_per_expert[i];
@@ -159,7 +172,9 @@ CUTE_DEVICE void MoEGEMM(
       if constexpr (TENSOR_B_DTYPE == B_DTYPE::INT4) {
         return make_moe_tensor<int4_t, actual_layout_of_B>(
             reinterpret_cast<int4_t*>(ptr_B_curr_batch), gemm_n, gemm_k);
-      } else if constexpr (TENSOR_B_DTYPE == B_DTYPE::MXFP4) {
+      } else if constexpr (
+          TENSOR_B_DTYPE == B_DTYPE::MXFP4 ||
+          TENSOR_B_DTYPE == B_DTYPE::NVFP4) {
         return make_moe_tensor<float_e2m1_t, actual_layout_of_B>(
             reinterpret_cast<float_e2m1_t*>(ptr_B_curr_batch), gemm_n, gemm_k);
       } else {
@@ -194,8 +209,11 @@ CUTE_DEVICE void MoEGEMM(
       ptr_Bias_curr_batch,              \
       D_tensor,                         \
       tile_coord,                       \
-      mma);
-        if (group_size == 32) {
+      mma,                              \
+      e4m3_lut);
+        if (group_size == 16) {
+          XE_GEMM_4BITS_CALLER(16)
+        } else if (group_size == 32) {
           XE_GEMM_4BITS_CALLER(32)
         } else if (group_size == 64) {
           XE_GEMM_4BITS_CALLER(64)
