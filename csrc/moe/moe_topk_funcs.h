@@ -12,178 +12,90 @@ namespace reduce_topk {
 static constexpr int kWARP_SIZE = 32;
 
 // ---------------------------------------------------------------------------
-// Monotonic bit twiddle for IEEE float, mirrors cub::FloatTraits<float>.
-// Maps float -> uint32 such that unsigned ordering matches float ordering.
+// Warp-wide top-K selection built from 32-bit sub_group reductions only.
+//
+// Every round a lane offers its best remaining candidate (largest value,
+// smallest index on ties). The warp winner is the largest value and, among
+// the lanes holding it, the smallest index (two 32-bit reductions: fmax, then
+// imin). The lane that offered the winner retires that candidate.
+//
+// Candidates are never packed into 64-bit keys. For small per-lane candidate
+// counts (N = 1, 2, 4, 8, 12) a lane pre-sorts its candidates once with a
+// 32-bit register sorting network and only looks at slot 0 each round; larger
+// N scans its candidate array per round. No per-lane array is ever indexed
+// dynamically.
 // ---------------------------------------------------------------------------
-[[intel::device_indirectly_callable]] inline uint32_t
-twiddle_in_float(float v) {
-  uint32_t k = sycl::bit_cast<uint32_t>(v);
-  uint32_t mask = (k & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
-  return k ^ mask;
+
+// Warp-wide (value, smallest index) argmax of one candidate per lane. Returns
+// the winning value/index in every lane.
+[[intel::device_indirectly_callable]] inline void warpArgmax(
+    sycl::sub_group const& sg,
+    float value,
+    int32_t idx,
+    float& maxValue,
+    int32_t& minIdx) {
+  maxValue = sycl::reduce_over_group(sg, value, sycl::maximum<float>());
+  // Lanes that do not hold the maximum OR their index with INT_MAX, which
+  // maps it to INT_MAX; winners keep their index (idx >= 0).
+  uint32_t const not_winner = (value != maxValue) ? 0x7FFFFFFFu : 0u;
+  minIdx = sycl::reduce_over_group(
+      sg,
+      static_cast<int32_t>(static_cast<uint32_t>(idx) | not_winner),
+      sycl::minimum<int>());
 }
-
-[[intel::device_indirectly_callable]] inline float
-twiddle_out_float(uint32_t k) {
-  uint32_t mask = (k & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
-  uint32_t b = k ^ mask;
-  return sycl::bit_cast<float>(b);
-}
-
-// ---------------------------------------------------------------------------
-// TopKRedType: packs (value, index) into a single unsigned integer so that a
-// warp-wide max reduction yields the largest value, breaking ties toward the
-// smaller index. Only the `float` value type is required by the callers in
-// this translation unit (scores are pre-converted to float).
-// ---------------------------------------------------------------------------
-template <typename T_>
-struct TopKRedType {
-  using T = T_;
-  static_assert(
-      std::is_same_v<T, float>, "SYCL reduce_topk only implemented for float");
-
-  using TypeCmp = uint64_t;
-  static constexpr int kMoveBits = 32;
-  static constexpr int kMaxIdx = 65535;
-  TypeCmp compVal;
-
-  [[intel::device_indirectly_callable]] static inline TypeCmp
-  makeCmpVal(T val, int32_t idx = 0) {
-    uint32_t valueBits = twiddle_in_float(val);
-    TypeCmp compactTmp = static_cast<TypeCmp>(valueBits);
-    // Use 65535 minus idx to give higher priority to smaller indices.
-    compactTmp = (compactTmp << kMoveBits) |
-                 (0xFFFFu & static_cast<uint32_t>(kMaxIdx - idx));
-    return compactTmp;
-  }
-
-  [[intel::device_indirectly_callable]] static inline void
-  unpack(T& value, int32_t& index, TypeCmp cmp) {
-    index = kMaxIdx - static_cast<int32_t>(cmp & 0xFFFF);
-    uint32_t valueBits = static_cast<uint32_t>(cmp >> kMoveBits);
-    value = twiddle_out_float(valueBits);
-  }
-
-  TopKRedType() = default;
-
-  [[intel::device_indirectly_callable]] TopKRedType(T val, int32_t idx)
-      : compVal(makeCmpVal(val, idx)) {}
-
-  [[intel::device_indirectly_callable]] operator TypeCmp() const noexcept {
-    return compVal;
-  }
-
-  // Warp-wide max of the packed (value, index). Implemented with two 32-bit
-  // sub_group reductions (max float value, then min index among the winners)
-  // instead of a single 64-bit reduce_over_group: 64-bit sub_group reductions
-  // hang / are unsupported on this Intel GPU runtime, whereas 32-bit float/int
-  // reductions are the proven pattern used elsewhere in this project.
-  [[intel::device_indirectly_callable]] inline TypeCmp
-  reduce(sycl::sub_group const& sg) {
-    float value;
-    int32_t index;
-    unpack(value, index, compVal);
-    float const maxValue =
-        sycl::reduce_over_group(sg, value, sycl::maximum<float>());
-    int32_t const minIndex = sycl::reduce_over_group(
-        sg, value == maxValue ? index : 0x7FFFFFFF, sycl::minimum<int>());
-    return makeCmpVal(maxValue, minIndex);
-  }
-};
-
-// ---------------------------------------------------------------------------
-// Compile-time register sort used to pre-sort each lane's candidate array
-// before the warp reduction (pure register ops, no shuffles). A descending
-// bubble sort on the packed comparison value; N is a small compile-time
-// constant so the loops fully unroll.
-// ---------------------------------------------------------------------------
-template <int N, typename RedType>
-struct Sort {
-  static_assert(N > 0 && N <= 64, "Sort only supports N in range [1, 64]");
-
-  [[intel::device_indirectly_callable]] static void run(RedType* topK) {
-#pragma unroll
-    for (int i = 0; i < N - 1; ++i) {
-#pragma unroll
-      for (int j = 0; j < N - 1; ++j) {
-        if (topK[j].compVal < topK[j + 1].compVal) {
-          auto tmp = topK[j].compVal;
-          topK[j].compVal = topK[j + 1].compVal;
-          topK[j + 1].compVal = tmp;
-        }
-      }
-    }
-  }
-};
-
-template <typename RedType>
-struct Sort<1, RedType> {
-  [[intel::device_indirectly_callable]] static void run(RedType*) {}
-};
 
 // ---------------------------------------------------------------------------
 // reduceTopK: single scalar value per lane -> top-`actualK` across the warp.
 // ---------------------------------------------------------------------------
-template <int K, typename Type>
+template <int K>
 [[intel::device_indirectly_callable]] inline void reduceTopK(
     sycl::sub_group const& sg,
-    Type (&out)[K],
+    float (&out)[K],
     int32_t (&outIdx)[K],
-    Type value,
+    float value,
     int32_t idx,
-    Type const minValue,
+    float const minValue,
     int actualK = K) {
   static_assert(K > 0, "Top K must have K > 0");
   static_assert(K < kWARP_SIZE, "Top K must have K < kWARP_SIZE");
-  using RedType = TopKRedType<Type>;
-  RedType topK{value, idx};
-  typename RedType::TypeCmp packedMax{};
+  // fmax(NaN, minValue) == minValue: a NaN candidate can never be selected.
+  float cand = sycl::fmax(value, minValue);
+  int32_t candIdx = idx;
+  bool won = false;
   for (int kk = 0; kk < actualK; ++kk) {
-    topK = kk > 0 && packedMax == topK.compVal ? RedType{minValue, idx} : topK;
-    packedMax = topK.reduce(sg);
-    RedType::unpack(out[kk], outIdx[kk], packedMax);
+    if (won) {
+      cand = minValue;
+      candIdx = 0x7FFFFFFF;
+    }
+    float maxValue;
+    int32_t minIdx;
+    warpArgmax(sg, cand, candIdx, maxValue, minIdx);
+    out[kk] = maxValue;
+    outIdx[kk] = (minIdx < 0x7FFFFFFF) ? minIdx : 0;
+    won = cand == maxValue && candIdx == minIdx;
   }
 }
 
 // ---------------------------------------------------------------------------
-// reduceTopK: `N` candidates per lane -> top-`actualK` across the warp.
+// reduceTop2Sum: top1 + top2 of one value per lane (a tie at the maximum
+// counts twice). Two sub_group reductions and one ballot.
 // ---------------------------------------------------------------------------
-template <int K, typename Type, int N>
-[[intel::device_indirectly_callable]] inline void reduceTopK(
+[[intel::device_indirectly_callable]] inline float reduceTop2Sum(
     sycl::sub_group const& sg,
-    Type (&out)[K],
-    int32_t (&outIdx)[K],
-    Type (&value)[N],
-    int32_t (&idx)[N],
-    Type const minValue,
-    int actualK = K) {
-  static_assert(K > 0, "Top K must have K > 0");
-  static_assert(K <= kWARP_SIZE, "Top K must have K <= kWARP_SIZE");
-  static_assert(N > 0, "Top K must have N > 0");
-  static_assert(
-      N <= 64,
-      "Only support candidates number less than or equal to "
-      "64*32=2048");
-  using RedType = TopKRedType<Type>;
-  RedType topK[N];
-#pragma unroll
-  for (int nn = 0; nn < N; ++nn) {
-    topK[nn] = RedType{value[nn], idx[nn]};
-  }
-
-  Sort<N, RedType>::run(topK);
-
-  typename RedType::TypeCmp packedMax{};
-  for (int kk = 0; kk < actualK; ++kk) {
-    bool update = kk > 0 && packedMax == topK[0].compVal;
-#pragma unroll
-    for (int nn = 0; nn < N; ++nn) {
-      topK[nn] = update && nn == N - 1 ? RedType{minValue, idx[nn]}
-                 : update              ? topK[nn + 1]
-                                       : topK[nn];
-    }
-    packedMax = topK[0].reduce(sg);
-    RedType::unpack(out[kk], outIdx[kk], packedMax);
-  }
+    float value,
+    float const minValue,
+    int32_t laneIdx) {
+  float const cand = sycl::fmax(value, minValue);
+  float const max1 = sycl::reduce_over_group(sg, cand, sycl::maximum<float>());
+  uint32_t eq_mask = 0;
+  sycl::ext::oneapi::group_ballot(sg, cand == max1).extract_bits(eq_mask);
+  // Only the lowest lane holding the maximum is excluded, so a tie at the
+  // maximum gives max2 == max1 without a branch.
+  uint32_t const win_lane = sycl::ctz(eq_mask);
+  float const cand2 =
+      (static_cast<uint32_t>(laneIdx) == win_lane) ? minValue : cand;
+  float const max2 = sycl::reduce_over_group(sg, cand2, sycl::maximum<float>());
+  return max1 + max2;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,57 +130,270 @@ using HighExpertLaneOwnedTopKRange = LaneOwnedTopKRange<
     kHIGH_EXPERT_LANE_OWNED_TOPK_MIN_TOP_EXPERTS,
     kHIGH_EXPERT_LANE_OWNED_TOPK_MAX_TOP_EXPERTS>;
 
+namespace detail {
+
+// Per-lane candidate scan shared by the lane-owned variants. `idx(nn)` gives
+// the index of candidate `nn`; `retired` marks candidates already selected.
+// Once every candidate of a lane is retired the lane offers a (minValue,
+// INT_MAX) filler, which never wins a tie against a live candidate.
+template <int N, typename IdxFn, typename MaskT>
+[[intel::device_indirectly_callable]] inline void laneBest(
+    float (&value)[N],
+    IdxFn idx,
+    MaskT retired,
+    float const minValue,
+    float& bestValue,
+    int32_t& bestIdx,
+    int& bestSlot) {
+  bestValue = minValue;
+  bestIdx = 0x7FFFFFFF;
+  bestSlot = -1;
+#pragma unroll
+  for (int nn = 0; nn < N; ++nn) {
+    bool const live = ((retired >> nn) & 1u) == 0u;
+    int32_t const i = idx(nn);
+    float const v = value[nn];
+    if (live && (v > bestValue || (v == bestValue && i < bestIdx))) {
+      bestValue = v;
+      bestIdx = i;
+      bestSlot = nn;
+    }
+  }
+}
+
+// Descending (value, then smaller index first) compare-exchange.
+template <int N>
+[[intel::device_indirectly_callable]] inline void
+cmpSwap(float (&v)[N], int32_t (&idx)[N], int a, int b) {
+  if (v[a] < v[b] || (v[a] == v[b] && idx[a] > idx[b])) {
+    float const tv = v[a];
+    v[a] = v[b];
+    v[b] = tv;
+    int32_t const ti = idx[a];
+    idx[a] = idx[b];
+    idx[b] = ti;
+  }
+}
+
+// Sorting networks (verified with the 0-1 principle): N=2: 1 comparator,
+// N=4: 5 comparators / depth 3, N=8: 19 comparators / depth 6, N=12: 39
+// comparators / depth 9 (Knuth, TAOCP vol. 3; checked on all 2^12 0-1 inputs).
+template <int N>
+[[intel::device_indirectly_callable]] inline void
+sortDesc(float (&v)[N], int32_t (&idx)[N]) {
+  static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 12);
+  if constexpr (N == 2) {
+    cmpSwap(v, idx, 0, 1);
+  } else if constexpr (N == 4) {
+    cmpSwap(v, idx, 0, 1);
+    cmpSwap(v, idx, 2, 3);
+    cmpSwap(v, idx, 0, 2);
+    cmpSwap(v, idx, 1, 3);
+    cmpSwap(v, idx, 1, 2);
+  } else if constexpr (N == 8) {
+    cmpSwap(v, idx, 0, 2);
+    cmpSwap(v, idx, 1, 3);
+    cmpSwap(v, idx, 4, 6);
+    cmpSwap(v, idx, 5, 7);
+    cmpSwap(v, idx, 0, 4);
+    cmpSwap(v, idx, 1, 5);
+    cmpSwap(v, idx, 2, 6);
+    cmpSwap(v, idx, 3, 7);
+    cmpSwap(v, idx, 0, 1);
+    cmpSwap(v, idx, 2, 3);
+    cmpSwap(v, idx, 4, 5);
+    cmpSwap(v, idx, 6, 7);
+    cmpSwap(v, idx, 2, 4);
+    cmpSwap(v, idx, 3, 5);
+    cmpSwap(v, idx, 1, 4);
+    cmpSwap(v, idx, 3, 6);
+    cmpSwap(v, idx, 1, 2);
+    cmpSwap(v, idx, 3, 4);
+    cmpSwap(v, idx, 5, 6);
+  } else if constexpr (N == 12) {
+    cmpSwap(v, idx, 0, 1);
+    cmpSwap(v, idx, 2, 3);
+    cmpSwap(v, idx, 4, 5);
+    cmpSwap(v, idx, 6, 7);
+    cmpSwap(v, idx, 8, 9);
+    cmpSwap(v, idx, 10, 11);
+    cmpSwap(v, idx, 1, 3);
+    cmpSwap(v, idx, 5, 7);
+    cmpSwap(v, idx, 9, 11);
+    cmpSwap(v, idx, 0, 2);
+    cmpSwap(v, idx, 4, 6);
+    cmpSwap(v, idx, 8, 10);
+    cmpSwap(v, idx, 1, 2);
+    cmpSwap(v, idx, 5, 6);
+    cmpSwap(v, idx, 9, 10);
+    cmpSwap(v, idx, 0, 4);
+    cmpSwap(v, idx, 7, 11);
+    cmpSwap(v, idx, 1, 5);
+    cmpSwap(v, idx, 6, 10);
+    cmpSwap(v, idx, 3, 7);
+    cmpSwap(v, idx, 4, 8);
+    cmpSwap(v, idx, 5, 9);
+    cmpSwap(v, idx, 2, 6);
+    cmpSwap(v, idx, 0, 4);
+    cmpSwap(v, idx, 7, 11);
+    cmpSwap(v, idx, 3, 8);
+    cmpSwap(v, idx, 1, 5);
+    cmpSwap(v, idx, 6, 10);
+    cmpSwap(v, idx, 2, 3);
+    cmpSwap(v, idx, 8, 9);
+    cmpSwap(v, idx, 1, 4);
+    cmpSwap(v, idx, 7, 10);
+    cmpSwap(v, idx, 3, 5);
+    cmpSwap(v, idx, 6, 8);
+    cmpSwap(v, idx, 2, 4);
+    cmpSwap(v, idx, 7, 9);
+    cmpSwap(v, idx, 5, 6);
+    cmpSwap(v, idx, 3, 4);
+    cmpSwap(v, idx, 7, 8);
+  }
+}
+
+template <int N>
+inline constexpr bool kUseSortedPath =
+    (N == 1 || N == 2 || N == 4 || N == 8 || N == 12);
+
+template <int N>
+using RetiredMask = std::conditional_t<(N > 32), uint64_t, uint32_t>;
+
+}  // namespace detail
+
 // ---------------------------------------------------------------------------
-// reduceTopKForLane: like reduceTopK (array variant) but each lane keeps only
-// its own rank-`laneIdx` winner (used by the hierarchical single-group path).
+// reduceTopKForLane: `N` candidates per lane (explicit indices) -> each lane
+// keeps only its own rank-`laneIdx` winner (lane-owned result, no per-lane
+// output array). Runs `actualK` rounds; lanes with laneIdx >= actualK return
+// (minValue, -1).
 // ---------------------------------------------------------------------------
-template <int K, typename Type, int N>
+template <int K, int N>
 [[intel::device_indirectly_callable]] inline void reduceTopKForLane(
     sycl::sub_group const& sg,
-    Type& out,
+    float& out,
     int32_t& outIdx,
-    Type (&value)[N],
+    float (&value)[N],
     int32_t (&idx)[N],
-    Type const minValue,
-    int32_t laneIdx) {
+    float const minValue,
+    int32_t laneIdx,
+    int actualK = K) {
   static_assert(K > 0, "Top K must have K > 0");
   static_assert(K <= kWARP_SIZE, "Top K must have K <= kWARP_SIZE");
   static_assert(N > 0, "Top K must have N > 0");
-  static_assert(
-      N <= 64,
-      "Only support candidates number less than or equal to "
-      "64*32=2048");
-  using RedType = TopKRedType<Type>;
-  RedType topK[N];
-#pragma unroll
-  for (int nn = 0; nn < N; ++nn) {
-    topK[nn] = RedType{value[nn], idx[nn]};
-  }
-
-  Sort<N, RedType>::run(topK);
-
-  typename RedType::TypeCmp packedMax{};
-  typename RedType::TypeCmp lanePacked{};
-#pragma unroll
-  for (int kk = 0; kk < K; ++kk) {
-    bool update = kk > 0 && packedMax == topK[0].compVal;
+  static_assert(N <= 64, "Only support up to 64 candidates per lane");
+  out = minValue;
+  outIdx = -1;
+  if constexpr (detail::kUseSortedPath<N>) {
+    // Pre-sort the lane's candidates once (pure register compare-exchange),
+    // then every round only looks at slot 0 and shifts on a win.
 #pragma unroll
     for (int nn = 0; nn < N; ++nn) {
-      topK[nn] = update && nn == N - 1 ? RedType{minValue, idx[nn]}
-                 : update              ? topK[nn + 1]
-                                       : topK[nn];
+      value[nn] = sycl::fmax(value[nn], minValue);
     }
-    packedMax = topK[0].reduce(sg);
-    if (laneIdx == kk) {
-      lanePacked = packedMax;
+    detail::sortDesc<N>(value, idx);
+    // A lane can win at most K rounds, so only the first K slots matter.
+    constexpr int Active = (K < N) ? K : N;
+    for (int kk = 0; kk < actualK; ++kk) {
+      float maxValue;
+      int32_t minIdx;
+      warpArgmax(sg, value[0], idx[0], maxValue, minIdx);
+      if (laneIdx == kk) {
+        out = maxValue;
+        outIdx = (minIdx < 0x7FFFFFFF) ? minIdx : 0;
+      }
+      bool const won = value[0] == maxValue && idx[0] == minIdx;
+      if (won) {
+#pragma unroll
+        for (int nn = 0; nn + 1 < Active; ++nn) {
+          value[nn] = value[nn + 1];
+          idx[nn] = idx[nn + 1];
+        }
+        value[Active - 1] = minValue;
+        idx[Active - 1] = 0x7FFFFFFF;
+      }
+    }
+  } else {
+    detail::RetiredMask<N> retired = 0;
+    for (int kk = 0; kk < actualK; ++kk) {
+      float bestValue;
+      int32_t bestIdx;
+      int bestSlot;
+      detail::laneBest<N>(
+          value,
+          [&](int nn) { return idx[nn]; },
+          retired,
+          minValue,
+          bestValue,
+          bestIdx,
+          bestSlot);
+      float maxValue;
+      int32_t minIdx;
+      warpArgmax(sg, bestValue, bestIdx, maxValue, minIdx);
+      if (laneIdx == kk) {
+        out = maxValue;
+        outIdx = (minIdx < 0x7FFFFFFF) ? minIdx : 0;
+      }
+      if (bestSlot >= 0 && bestValue == maxValue && bestIdx == minIdx) {
+        retired |= static_cast<detail::RetiredMask<N>>(1) << bestSlot;
+      }
     }
   }
+}
 
-  if (laneIdx < K) {
-    RedType::unpack(out, outIdx, lanePacked);
+// ---------------------------------------------------------------------------
+// reduceTopKForLaneImplicit: like reduceTopKForLane when candidate `nn` of a
+// lane has the implicit index nn * kWARP_SIZE + lane. Only the values are
+// kept in registers.
+// ---------------------------------------------------------------------------
+template <int K, int N>
+[[intel::device_indirectly_callable]] inline void reduceTopKForLaneImplicit(
+    sycl::sub_group const& sg,
+    float& out,
+    int32_t& outIdx,
+    float (&value)[N],
+    float const minValue,
+    int32_t lane,
+    int actualK = K) {
+  static_assert(K > 0, "Top K must have K > 0");
+  static_assert(K <= kWARP_SIZE, "Top K must have K <= kWARP_SIZE");
+  static_assert(N > 0, "Top K must have N > 0");
+  static_assert(N <= 64, "Only support up to 64 candidates per lane");
+  if constexpr (detail::kUseSortedPath<N>) {
+    int32_t idx[N];
+#pragma unroll
+    for (int nn = 0; nn < N; ++nn) {
+      idx[nn] = nn * kWARP_SIZE + lane;
+    }
+    reduceTopKForLane<K, N>(
+        sg, out, outIdx, value, idx, minValue, lane, actualK);
   } else {
+    detail::RetiredMask<N> retired = 0;
     out = minValue;
     outIdx = -1;
+    for (int kk = 0; kk < actualK; ++kk) {
+      float bestValue;
+      int32_t bestIdx;
+      int bestSlot;
+      detail::laneBest<N>(
+          value,
+          [&](int nn) { return nn * kWARP_SIZE + lane; },
+          retired,
+          minValue,
+          bestValue,
+          bestIdx,
+          bestSlot);
+      float maxValue;
+      int32_t minIdx;
+      warpArgmax(sg, bestValue, bestIdx, maxValue, minIdx);
+      if (lane == kk) {
+        out = maxValue;
+        outIdx = (minIdx < 0x7FFFFFFF) ? minIdx : 0;
+      }
+      if (bestSlot >= 0 && bestValue == maxValue && bestIdx == minIdx) {
+        retired |= static_cast<detail::RetiredMask<N>>(1) << bestSlot;
+      }
+    }
   }
 }
 
