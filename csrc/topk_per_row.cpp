@@ -3947,23 +3947,18 @@ void launchMediumTopK(
           logits, starts, ends, output, stride0, stride1, topK, nextN});
 }
 
-// Delegate-based selection for wide rows: one work-group per row.
-// top_k_per_row_decode/prefill route a call here where tryRun's dispatch rule
-// says it is faster. Rows of at least minDelegateLen(topK) columns run the
-// delegate select; shorter rows, and a row on which the select gives up (more
-// candidates than slots), run the upstream job (topKPerRowJob) from the same
-// SLM arena, so they behave as in the radix kernels.
+// Delegate-based selection for wide rows, one work-group per row, where tryRun
+// takes the call. Rows shorter than minDelegateLen(topK), and rows the select
+// gives up on, run topKPerRowJob from the same SLM arena.
 //
-// Delegate select. Split the row into groups of G floats; a group's largest key
-// is its delegate. Let t be the topK-th largest delegate: topK groups hold a
-// key >= t, so t <= the row's topK-th largest key, and every key > t lies in
-// one of the fewer than topK groups whose delegate is > t. The top topK are the
-// keys > t of those groups (the candidates), plus keys == t if there are fewer
-// than topK. With G ~ n / (kGroupDiv * topK) the only whole-row passes are the
-// first pass and one max per group.
+// Split the row into groups of G floats; a group's largest key is its delegate.
+// Let t be the topK-th largest delegate: topK groups hold a key >= t, so t <=
+// the row's topK-th largest key, and every key > t lies in one of the fewer
+// than topK groups whose delegate is > t. The top topK are those keys (the
+// candidates), plus keys == t if there are fewer than topK.
 //
-// Keys are uint32 in the order of the radix kernels' (+NaN above +inf, -NaN
-// below -inf, +0 above -0), so NaN, signed zeros and infinities rank as there.
+// Keys are uint32 in the radix kernels' order (+NaN above +inf, -NaN below
+// -inf, +0 above -0).
 
 #define TOPK_ALWAYS_INLINE inline __attribute__((always_inline))
 
@@ -3972,14 +3967,7 @@ namespace delegate_topk {
 static constexpr int kNumThreads = 512;
 static constexpr int kNumSubGroups = kNumThreads / SUBGROUP_SIZE;
 
-constexpr size_t sharedMemorySize(size_t topK) {
-  const size_t offset = (topK * sizeof(int32_t) + alignof(SharedStates) - 1) /
-                        alignof(SharedStates) * alignof(SharedStates);
-  return offset + sizeof(SharedStates);
-}
-
-// SLM left unused per work-group (a launch with only 4096 B spare is rejected).
-// One group is resident per core.
+// SLM left unused per work-group (4096 B spare got the launch rejected).
 static constexpr size_t kSlmReserve = 8192;
 
 // Group size G = n / (kGroupDiv * topK) rounded down to a power of two, in
@@ -3987,9 +3975,8 @@ static constexpr size_t kSlmReserve = 8192;
 static constexpr int kGroupDiv = 3;
 static constexpr int kGMin = 4;
 static constexpr int kGMax = 16;
-// Loads are float4s at 64 B aligned addresses: a row starts h = (address % 64)
-// / 4 floats into its first line of kLineFloats floats (loaded singly if h >
-// 0).
+// Float4 loads at 64 B aligned addresses: a row starts h = (address % 64) / 4
+// floats into its first line of kLineFloats floats.
 static constexpr int kLineFloats = 16;
 
 // Rows from minDelegateLen(topK) columns run the delegate select, shorter ones
@@ -4008,9 +3995,8 @@ static constexpr int kHistBins = 1 << kRadixBits;
 static constexpr int kSmallSet = SUBGROUP_SIZE;
 static constexpr size_t kArenaAlign = 64;
 
-// SLM loads per lane kept in flight over the delegates (latency bound).
+// Loads per lane kept in flight: over the delegates in SLM, over the row.
 static constexpr int kLoadsInFlight = 4;
-// Same for the pass streaming the row from global memory.
 static constexpr int kGlobalLoads = 8;
 // Widest launch taken: the delegates (n / kGMax words) must fit the arena.
 static constexpr int64_t kMaxWidth = 262144;
@@ -4141,10 +4127,9 @@ static TOPK_ALWAYS_INLINE int groupSize(int n, int topK) {
   return g;
 }
 
-// Lower bound of t from one lane's delegates: it cuts its numChunks delegates
-// into S = ceil(topK / WG) runs; the WG * S >= topK run maxima are distinct
-// delegates, so their minimum is <= t. Valid only when every run has a delegate
-// (bounded()).
+// Lower bound of t from one lane's delegates, cut into S = ceil(topK / WG)
+// runs: the WG * S >= topK run maxima are distinct delegates, so their minimum
+// is <= t. Valid only when every run has a delegate (bounded()).
 struct RunBound {
   const int runs;
   const int runLen;
@@ -4170,19 +4155,16 @@ struct RunBound {
   TOPK_ALWAYS_INLINE uint32_t finish() const { return sycl::min(low, runMax); }
 };
 
-// The delegate select over a row in global memory, by the whole work-group:
-// the delegate pass streams the row; later passes re-read only the listed
-// groups (and, for ties, those with delegate t), which are still in cache.
-// Candidates are (key, position) pairs in SLM. Nothing outside the row is read.
-// Branches on row data are uniform, and every exit precedes the first output
-// write: run() returns false (the caller runs the job) if candidates overflow
-// their slots or a select finds no bin (which the bounds rule out).
+// The delegate select over a row in global memory, by the whole work-group. The
+// delegate pass streams the row; later passes re-read only listed groups (still
+// in cache). Nothing outside the row is read. Branches on row data are uniform
+// and every exit precedes the first output write: run() returns false (the
+// caller runs the job) if candidates overflow their slots or no bin is found.
 //
-// The row is seen shifted: position p holds row[p - h] for h <= p < h + n and
-// the key-0 pattern elsewhere, so float4 v of the shifted row is 16 B aligned.
-// Chunk c is positions [32 G c, 32 G (c + 1)); group j = 32 c + l is the G
-// floats of float4s 8 G c + 32 q + l, q < G / 4, so a subgroup reads a chunk
-// coalesced. Candidates and ties are positions; output index = position - h.
+// The row is seen shifted by h floats (key 0 outside it), so float4 v is 16 B
+// aligned. Group j = 32 c + l of chunk c is the G floats of float4s
+// 8 G c + 32 q + l, q < G / 4: a subgroup reads a chunk coalesced. Output
+// index = position - h.
 class GlobalRow {
  public:
   TOPK_ALWAYS_INLINE GlobalRow(
@@ -4239,14 +4221,10 @@ class GlobalRow {
     const int numCands = misc_[kCandN];
     if (numCands > candCap_) return false;
 
-    const auto cand = [&](int i, int& pos) {
-      pos = candPos_[i];
-      return candKeys_[i];
-    };
     if (numCands > topK_) {
       uint32_t T = 0;
-      if (!candidateThreshold(numCands, t, maxKey, cand, T, need)) return false;
-      emitSelected(numCands, T, need, cand);
+      if (!candidateThreshold(numCands, t, maxKey, T, need)) return false;
+      emitSelected(numCands, T, need);
     } else {
       if (numCands < topK_) {
         if (!ties<G>(numDelegates, t, th, numCands)) return false;
@@ -4326,20 +4304,13 @@ class GlobalRow {
     return select(lowKey, bitWidth(maxKey - lowKey), pass, t, need);
   }
 
-  template <typename Cand>
   TOPK_ALWAYS_INLINE bool candidateThreshold(
-      int numCands,
-      uint32_t t,
-      uint32_t maxKey,
-      const Cand& cand,
-      uint32_t& T,
-      int& need) const {
+      int numCands, uint32_t t, uint32_t maxKey, uint32_t& T, int& need) const {
     const auto pass = [&](const Digit& d, bool collect) {
       for (int b = sgid_ * SUBGROUP_SIZE; b < numCands; b += kNumThreads) {
         const int i = b + lane_;
         const bool valid = i < numCands;
-        int pos = 0;
-        const uint32_t key = cand(valid ? i : 0, pos);
+        const uint32_t key = candKeys_[valid ? i : 0];
         int bin = 0;
         const bool in = valid && d.test(key, bin);
         if (collect)
@@ -4450,10 +4421,10 @@ class GlobalRow {
     return true;
   }
 
-  // The topK-th largest key of a set holding at least topK keys >= base, all
-  // below base + 2^bits, and how many keys == it to take. pass(digit, collect)
-  // adds the digit of every key in range to the histogram, or with collect
-  // appends key - base to the small set.
+  // The topK-th largest key of a set holding >= topK keys >= base, all below
+  // base + 2^bits, and how many keys == it to take. pass(digit, collect) adds
+  // each key's digit to the histogram, or with collect key - base to the small
+  // set.
   template <typename Pass>
   TOPK_ALWAYS_INLINE bool
   select(uint32_t base, int bits, const Pass& pass, uint32_t& key, int& need)
@@ -4487,8 +4458,7 @@ class GlobalRow {
     return true;
   }
 
-  // The group list: every group whose delegate is > t. Per subgroup a count
-  // pass, one atomic, a write pass.
+  // The group list (groups with delegate > t): count, one atomic, write.
   TOPK_ALWAYS_INLINE void groupList(int numChunks, uint32_t t) const {
     constexpr int kU = kLoadsInFlight;
     constexpr int kStep = kU * kNumSubGroups;
@@ -4531,16 +4501,14 @@ class GlobalRow {
   }
 
   // More than topK candidates: write those > T and `need` of those == T.
-  template <typename Cand>
   TOPK_ALWAYS_INLINE void
-  emitSelected(int numCands, uint32_t T, int need, const Cand& cand) const {
+  emitSelected(int numCands, uint32_t T, int need) const {
     int gt = 0;
     int eq = 0;
     for (int b = sgid_ * SUBGROUP_SIZE; b < numCands; b += kNumThreads) {
       const int i = b + lane_;
       const bool valid = i < numCands;
-      int pos = 0;
-      const uint32_t key = cand(valid ? i : 0, pos);
+      const uint32_t key = candKeys_[valid ? i : 0];
       gt += (valid && key > T) ? 1 : 0;
       eq += (valid && key == T) ? 1 : 0;
     }
@@ -4559,8 +4527,8 @@ class GlobalRow {
     for (int b = sgid_ * SUBGROUP_SIZE; b < numCands; b += kNumThreads) {
       const int i = b + lane_;
       const bool valid = i < numCands;
-      int pos = 0;
-      const uint32_t key = cand(valid ? i : 0, pos);
+      const uint32_t key = candKeys_[valid ? i : 0];
+      const int pos = candPos_[valid ? i : 0];
       const bool isEq = valid && key == T;
       const uint32_t eqMask = ballot(sg_, isEq);
       const bool take = (valid && key > T) ||
@@ -4613,8 +4581,7 @@ class GlobalRow {
     }
   }
 
-  // The delegates. Chunks [firstInside, endInside) lie inside the row and load
-  // unchecked.
+  // The delegates; chunks [firstInside, endInside) load unchecked.
   template <int G>
   TOPK_ALWAYS_INLINE void
   delegates(int numChunks, int numDelegates, int delegateWords) const {
@@ -4765,64 +4732,51 @@ class GlobalRow {
   SlmPtr<int32_t> candPos_;
 };
 
-// SLM one work-group may take: the core's, rounded down to a power of two, less
-// kSlmReserve.
+// The core's SLM rounded down to a power of two, less kSlmReserve.
 static size_t arenaBudget(size_t localMemBytes) {
-  const size_t share = localMemBytes;
   size_t pow2 = 1;
-  while (pow2 <= share / 2)
+  while (pow2 <= localMemBytes / 2)
     pow2 *= 2;
   return pow2 > kSlmReserve ? pow2 - kSlmReserve : 0;
 }
 
-static constexpr size_t alignUp(size_t size, size_t alignment) {
-  return divUp(size, alignment) * alignment;
-}
-
-// Arena of rows up to `width` columns with candCap candidate slots. Delegates:
-// one per lane and chunk of 32 G floats; for G < kGMax a row has fewer than 2 *
-// kGroupDiv * topK * G floats.
-static ArenaLayout
-layoutFor(int64_t width, int64_t topK, int64_t candCap, size_t budget) {
+// Arena of rows up to `width` columns. Delegates: one per lane and chunk of
+// 32 G floats; for G < kGMax a row has fewer than 2 * kGroupDiv * topK * G
+// floats. Candidates take every slot that still fits (clustered rows carry
+// ~5k), at least 4096 (8 B each, small enough for 262144 columns).
+static ArenaLayout arenaLayout(int64_t width, int64_t topK, size_t budget) {
   const int64_t chunks =
       std::max<int64_t>(
           2 * kGroupDiv * topK / SUBGROUP_SIZE,
           (width + kLineFloats - 1) / (SUBGROUP_SIZE * kGMax)) +
       2;
+  const size_t states = sharedMemorySize(static_cast<size_t>(topK));
   ArenaLayout a{};
-  size_t at = alignUp(sizeof(uint32_t) * chunks * SUBGROUP_SIZE, 512);
-  a.groups = static_cast<int>(at);
-  at += alignUp(sizeof(int32_t) * topK, 64);
-  a.candidates = static_cast<int>(at);
-  at += alignUp(sizeof(uint32_t) * candCap, 64);
-  a.positions = static_cast<int>(at);
-  at += alignUp(sizeof(int32_t) * candCap, 64);
-  a.histogram = static_cast<int>(at);
-  at += sizeof(int32_t) * kHistBins;
-  a.misc = static_cast<int>(at);
-  at += sizeof(int32_t) * kMiscInts;
-  a.candCap = static_cast<int>(candCap);
-  a.bytes = std::max(at, sharedMemorySize(static_cast<size_t>(topK)));
-  a.maxRow = at <= budget ? static_cast<int>(width) : 0;
-  return a;
-}
-
-// Takes every candidate slot that still fits (clustered rows carry ~5k).
-static ArenaLayout arenaLayout(int64_t width, int64_t topK, size_t budget) {
-  // 4096 slots (8 B each) keep the arena small enough for 262144 columns.
+  a.groups =
+      static_cast<int>(alignUp(sizeof(uint32_t) * chunks * SUBGROUP_SIZE, 512));
+  a.candidates =
+      a.groups + static_cast<int>(alignUp(sizeof(int32_t) * topK, 64));
+  const size_t base = std::max<size_t>(
+      a.candidates + sizeof(int32_t) * (kHistBins + kMiscInts), states);
   int64_t slots = std::min<int64_t>(4096, (topK - 1) * kGMax + 1);
   slots = std::min<int64_t>(std::max(slots, topK), budget / 4 + 1);
-  const size_t base = layoutFor(width, topK, 0, budget).bytes;
   if (base < budget) {
     const int64_t fit = static_cast<int64_t>((budget - base) / 8) / 128 * 128;
     slots = std::max(slots, std::min<int64_t>(16384, fit));
   }
-  return layoutFor(width, topK, slots, budget);
+  const int slotBytes = static_cast<int>(alignUp(sizeof(int32_t) * slots, 64));
+  a.positions = a.candidates + slotBytes;
+  a.histogram = a.positions + slotBytes;
+  a.misc = a.histogram + static_cast<int>(sizeof(int32_t)) * kHistBins;
+  const size_t at = a.misc + sizeof(int32_t) * kMiscInts;
+  a.candCap = static_cast<int>(slots);
+  a.bytes = std::max(at, states);
+  a.maxRow = at <= budget ? static_cast<int>(width) : 0;
+  return a;
 }
 
-// One work-group per row. Decode rows cover [0, len) with len from seqLens as
-// in top_k_per_row_decode_kernel; prefill rows [rowStarts[r], rowEnds[r]).
-// Output indices are relative to the row's start, -1 past its length.
+// One work-group per row: decode rows [0, len) as top_k_per_row_decode_kernel,
+// prefill rows [rowStarts, rowEnds); indices relative to the row, -1 past it.
 template <bool kPrefill>
 struct top_k_per_row_delegate_kernel {
   sycl::local_accessor<char, 1> arena_;
@@ -4899,28 +4853,17 @@ struct top_k_per_row_delegate_kernel {
   }
 };
 
-// Dispatch rule, from the device's capabilities only (no SKU list): taken where
-// it was >= ~1.0x over the radix kernels on decode and prefill launches and
-// many value distributions. That is topK in {512, 1024, 2048}, rows <=
-// maxRows(xeCores) (one work-group per row, all resident at once; many short
-// rows in a wide tensor lose to the radix kernels' ~5 groups per core),
-// minWidth(topK) <= width <= kMaxWidth (below, clustered rows lose: the radix
-// kernel finishes them in one histogram step; the select's pass over a row it
-// then gives up on costs more than the radix kernels take), an arena that fits
-// the core's SLM and, for decode, a call the radix kernels do not split over
-// several work-groups per row (the select works one work-group per row, so for
-// the few rows that are split it is slower on rows it gives up on).
+// Dispatch rule, from the device's capabilities only, where the select was
+// >= ~1.0x over the radix kernels: topK 512/1024/2048, rows <= Xe cores (all
+// resident at once), minWidth(topK) <= width <= kMaxWidth, an arena that fits
+// one core's SLM and, for decode, a call the radix kernels do not split.
 static constexpr int64_t minWidth(int64_t topK) {
   return std::max<int64_t>(32768, 48 * topK);
 }
 
-static constexpr int64_t maxRows(int64_t xeCores) { return xeCores; }
-
-// Runs the call with the delegate select if the rule takes it, else (or if the
-// runtime rejected the launch) returns false and nothing ran. rowA is seqLens
-// or rowStarts, rowB seqLens or rowEnds. The caller has checked the sizes and
-// strides against each other. Only 1D seqLens: the radix kernel reads a 2D one
-// as flat 1D, so it stays there to keep both agreeing on every row.
+// Runs the call on the delegate select; true if the rule takes it and the
+// launch is accepted. rowA is seqLens or rowStarts, rowB seqLens or rowEnds.
+// Only 1D seqLens: the radix kernel reads a 2D one as flat 1D.
 template <bool kPrefill>
 static bool tryRun(
     const torch::Tensor& logits,
@@ -4951,13 +4894,11 @@ static bool tryRun(
   const at::DeviceGuard device_guard(logits.device());
   auto& queue = ::vllm::xpu::vllmGetQueue(logits.device().index());
   const TopKDeviceInfo& device = topKDeviceInfo(queue);
-  if (numRows > maxRows(device.xeCores)) return false;
+  if (numRows > device.xeCores) return false;
   const ArenaLayout layout =
       arenaLayout(width, topK, arenaBudget(device.slmPerXeCore));
   if (layout.maxRow == 0) return false;
-  // A decode call whose rows the radix kernels split over several work-groups
-  // stays there: a row the select gives up on would cost its whole pass on top
-  // of that kernel's time. (Same sizing as top_k_per_row_decode.)
+  // Decode calls the radix kernels split over several work-groups stay there.
   if (!kPrefill) {
     const size_t splitSlmBytes = std::max(
         kSplitSlmInts * sizeof(int32_t),
