@@ -34,8 +34,10 @@ namespace {
 struct Registration {
   size_t n_bytes;
   sycl::device device;
+  sycl::context ctx;
   size_t ref_count;
   bool mbind_applied;
+  bool usm_registered;
 };
 using RangeMap = std::map<uintptr_t, Registration>;
 
@@ -136,13 +138,13 @@ findContaining(const RangeMap& ranges, uintptr_t p) {
 }
 
 // The SYCL counterpart of cudaHostRegister: page-locks an existing host
-// allocation and maps it into the current device as USM host memory via
-// register_host_memory, so both DMA transfers and GPU kernels on that device
-// can access it directly. A range is mapped for one device at a time: copies
-// from or to it on any other device fail, and kernels there must not read it.
-// Both ptr and n_bytes must be page-aligned and the device must have
-// aspect::ext_oneapi_register_host_memory.
-// Returns false if unsupported, unaligned, or registration failed.
+// allocation and maps it into the current device. On devices with
+// aspect::ext_oneapi_register_host_memory, uses register_host_memory so both
+// DMA transfers and GPU kernels on that device can access it directly. On
+// devices without that aspect (e.g. PVC), falls back to
+// prepare_for_device_copy for async DMA transfers. A range is mapped for one
+// device at a time. Both ptr and n_bytes must be page-aligned.
+// Returns false if unaligned or registration failed.
 bool hostRegister(void* ptr, size_t n_bytes) {
   const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
   const auto p = reinterpret_cast<uintptr_t>(ptr);
@@ -154,10 +156,9 @@ bool hostRegister(void* ptr, size_t n_bytes) {
     return false;
   }
 
-  const auto dev = vllm::xpu::vllmGetQueue().get_device();
-  if (!dev.has(sycl::aspect::ext_oneapi_register_host_memory)) {
-    return false;
-  }
+  const auto queue = vllm::xpu::vllmGetQueue();
+  const auto dev = queue.get_device();
+  const bool use_usm = dev.has(sycl::aspect::ext_oneapi_register_host_memory);
 
   std::unique_lock<std::shared_mutex> g(registeredMutex());
   auto& ranges = registeredRanges();
@@ -176,6 +177,20 @@ bool hostRegister(void* ptr, size_t n_bytes) {
         "xpu_host_register: range overlaps an existing registered range");
     return false;
   }
+  if (!use_usm) {
+    const bool mbind_applied = setMemPolicy(p, n_bytes, MPOL_LOCAL);
+    const auto ctx = queue.get_context();
+    try {
+      syclex::prepare_for_device_copy(ptr, n_bytes, ctx);
+    } catch (const sycl::exception& e) {
+      TORCH_WARN("prepare_for_device_copy failed (", e.what(), ")");
+      if (mbind_applied) setMemPolicy(p, n_bytes, MPOL_DEFAULT);
+      return false;
+    }
+    ranges.emplace(p, Registration{n_bytes, dev, ctx, 1, mbind_applied, false});
+    return true;
+  }
+
   const size_t chunk = chunkBytes(dev);
   if (chunk == 0) return false;
   size_t done = 0;
@@ -188,13 +203,13 @@ bool hostRegister(void* ptr, size_t n_bytes) {
           std::min(chunk, n_bytes - done),
           ctx);
     }
+    ranges.emplace(p, Registration{n_bytes, dev, ctx, 1, mbind_applied, true});
   } catch (const sycl::exception& e) {
     TORCH_WARN("register_host_memory failed (", e.what(), ")");
     if (done > 0) unregisterChunks(p, done, dev);
     if (mbind_applied) setMemPolicy(p, n_bytes, MPOL_DEFAULT);
     return false;
   }
-  ranges.emplace(p, Registration{n_bytes, dev, 1, mbind_applied});
   return true;
 }
 
@@ -210,7 +225,17 @@ bool hostUnregister(void* ptr) {
     --it->second.ref_count;
     return true;
   }
-  const bool ok = unregisterChunks(p, it->second.n_bytes, it->second.device);
+  bool ok = true;
+  if (it->second.usm_registered) {
+    ok = unregisterChunks(p, it->second.n_bytes, it->second.device);
+  } else {
+    try {
+      syclex::release_from_device_copy(ptr, it->second.ctx);
+    } catch (const sycl::exception& e) {
+      TORCH_WARN("release_from_device_copy failed (", e.what(), ")");
+      ok = false;
+    }
+  }
   if (it->second.mbind_applied) {
     setMemPolicy(p, it->second.n_bytes, MPOL_DEFAULT);
   }

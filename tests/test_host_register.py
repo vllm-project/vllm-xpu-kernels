@@ -94,33 +94,35 @@ def test_host_register_mmap_roundtrip(device: str) -> None:
 
     with _private_mmap(total) as region:
         host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
-        host_ptr = host.data_ptr()
-
-        assert ops.xpu_host_register(host_ptr, total)
         try:
-            expected = torch.randint(0, 256, (total, ), dtype=torch.uint8)
-            dev = expected.to(device)
+            host_ptr = host.data_ptr()
 
-            # D2H into the registered region.
-            sizes = torch.full((num_blocks, ),
-                               block_size_in_bytes,
-                               dtype=torch.uint64)
-            offsets = torch.arange(num_blocks) * block_size_in_bytes
-            src = (offsets + dev.data_ptr()).to(torch.uint64)
-            dst = (offsets + host_ptr).to(torch.uint64)
-            ops.swap_blocks_batch(src, dst, sizes)
-            torch.xpu.synchronize()
-            torch.testing.assert_close(host, expected)
+            assert ops.xpu_host_register(host_ptr, total)
+            try:
+                expected = torch.randint(0, 256, (total, ), dtype=torch.uint8)
+                dev = expected.to(device)
 
-            # H2D back out of the registered region.
-            out = torch.zeros(total, dtype=torch.uint8, device=device)
-            src = (offsets + host_ptr).to(torch.uint64)
-            dst = (offsets + out.data_ptr()).to(torch.uint64)
-            ops.swap_blocks_batch(src, dst, sizes)
-            torch.xpu.synchronize()
-            torch.testing.assert_close(out.cpu(), expected)
+                # D2H into the registered region.
+                sizes = torch.full((num_blocks, ),
+                                   block_size_in_bytes,
+                                   dtype=torch.uint64)
+                offsets = torch.arange(num_blocks) * block_size_in_bytes
+                src = (offsets + dev.data_ptr()).to(torch.uint64)
+                dst = (offsets + host_ptr).to(torch.uint64)
+                ops.swap_blocks_batch(src, dst, sizes)
+                torch.xpu.synchronize()
+                torch.testing.assert_close(host, expected)
+
+                # H2D back out of the registered region.
+                out = torch.zeros(total, dtype=torch.uint8, device=device)
+                src = (offsets + host_ptr).to(torch.uint64)
+                dst = (offsets + out.data_ptr()).to(torch.uint64)
+                ops.swap_blocks_batch(src, dst, sizes)
+                torch.xpu.synchronize()
+                torch.testing.assert_close(out.cpu(), expected)
+            finally:
+                assert ops.xpu_host_unregister(host_ptr)
         finally:
-            assert ops.xpu_host_unregister(host_ptr)
             del host
 
 
@@ -136,10 +138,29 @@ def _kernel_read_rows(host: torch.Tensor, rows: torch.Tensor,
     return hot.view(16, -1).cpu()
 
 
+def _supports_usm_host_register(device: str) -> bool:
+    """Return True if xpu_host_register produces USM host memory."""
+    torch.xpu.set_device(device)
+    page = os.sysconf("SC_PAGE_SIZE")
+    with _private_mmap(page) as region:
+        buf = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        try:
+            if not ops.xpu_host_register(buf.data_ptr(), page):
+                return False
+            try:
+                return buf.is_pinned()
+            finally:
+                ops.xpu_host_unregister(buf.data_ptr())
+        finally:
+            del buf
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_host_register_mmap_kernel_read(device: str) -> None:
     """Page-aligned registration on a capable device yields USM host memory
     that GPU kernels on that device can read directly."""
+    if not _supports_usm_host_register(device):
+        pytest.skip("device does not support ext_oneapi_register_host_memory")
     host_rows = 16
     row_width = 1024
     total = host_rows * row_width  # 16 KiB, page-aligned
@@ -149,25 +170,26 @@ def test_host_register_mmap_kernel_read(device: str) -> None:
     with _private_mmap(total) as region:
         host = torch.frombuffer(memoryview(region),
                                 dtype=torch.uint8).view(host_rows, row_width)
-        host.copy_(
-            torch.randint(0, 256, (host_rows, row_width), dtype=torch.uint8))
-        host_ptr = host.data_ptr()
-
-        if not ops.xpu_host_register(host_ptr, total):
-            del host
-            pytest.skip(
-                "device does not support ext_oneapi_register_host_memory")
         try:
-            assert host.is_pinned()
-            # Duplicate registration in the same context is ref-counted.
-            assert ops.xpu_host_register(host_ptr, total)
-            assert ops.xpu_host_unregister(host_ptr)
+            host.copy_(
+                torch.randint(0,
+                              256, (host_rows, row_width),
+                              dtype=torch.uint8))
+            host_ptr = host.data_ptr()
 
-            got = _kernel_read_rows(host, torch.arange(host_rows), device)
-            torch.testing.assert_close(got, host)
+            assert ops.xpu_host_register(host_ptr, total)
+            try:
+                assert host.is_pinned()
+                # Duplicate registration in the same context is ref-counted.
+                assert ops.xpu_host_register(host_ptr, total)
+                assert ops.xpu_host_unregister(host_ptr)
+
+                got = _kernel_read_rows(host, torch.arange(host_rows), device)
+                torch.testing.assert_close(got, host)
+            finally:
+                torch.xpu.synchronize()
+                assert ops.xpu_host_unregister(host_ptr)
         finally:
-            torch.xpu.synchronize()
-            assert ops.xpu_host_unregister(host_ptr)
             del host
 
 
@@ -175,6 +197,8 @@ def test_host_register_mmap_kernel_read(device: str) -> None:
 def test_host_register_beyond_max_alloc_size(device: str) -> None:
     """A range larger than one register_host_memory call allows is
     registered in chunks; kernels can read rows past the first chunk."""
+    if not _supports_usm_host_register(device):
+        pytest.skip("device does not support ext_oneapi_register_host_memory")
     torch.xpu.set_device(device)
     row_width = 4096
     # max_mem_alloc_size never exceeds the device memory.
@@ -187,14 +211,18 @@ def test_host_register_beyond_max_alloc_size(device: str) -> None:
     with _private_mmap(total) as region:
         host = torch.frombuffer(memoryview(region),
                                 dtype=torch.uint8).view(-1, row_width)
-        rows = torch.arange(host.shape[0] - 16, host.shape[0])
-        host[rows] = torch.randint(0, 256, (16, row_width), dtype=torch.uint8)
-        assert ops.xpu_host_register(host.data_ptr(), total)
         try:
-            got = _kernel_read_rows(host, rows, device)
-            torch.testing.assert_close(got, host[rows])
+            rows = torch.arange(host.shape[0] - 16, host.shape[0])
+            host[rows] = torch.randint(0,
+                                       256, (16, row_width),
+                                       dtype=torch.uint8)
+            assert ops.xpu_host_register(host.data_ptr(), total)
+            try:
+                got = _kernel_read_rows(host, rows, device)
+                torch.testing.assert_close(got, host[rows])
+            finally:
+                assert ops.xpu_host_unregister(host.data_ptr())
         finally:
-            assert ops.xpu_host_unregister(host.data_ptr())
             del host
 
 
@@ -208,21 +236,23 @@ def test_host_register_opts_out_of_numa_balancing(device: str) -> None:
     torch.xpu.set_device(device)
     with _private_mmap(8192) as region:
         buf = torch.frombuffer(memoryview(region), dtype=torch.uint8)
-        base = buf.data_ptr()
-        if _syscall(_SYS_MBIND, ctypes.c_void_p(base), ctypes.c_ulong(8192),
-                    _MPOL_DEFAULT, None, ctypes.c_ulong(0), 0) != 0:
-            del buf
-            pytest.skip("mbind is not permitted")
-        assert _mem_policy(base) == _MPOL_DEFAULT
-        assert ops.xpu_host_register(base, 8192)
         try:
+            base = buf.data_ptr()
+            if _syscall(_SYS_MBIND, ctypes.c_void_p(base),
+                        ctypes.c_ulong(8192), _MPOL_DEFAULT, None,
+                        ctypes.c_ulong(0), 0) != 0:
+                pytest.skip("mbind is not permitted")
+            assert _mem_policy(base) == _MPOL_DEFAULT
             assert ops.xpu_host_register(base, 8192)
-            assert ops.xpu_host_unregister(base)
-            assert _mem_policy(base) == _MPOL_LOCAL
+            try:
+                assert ops.xpu_host_register(base, 8192)
+                assert ops.xpu_host_unregister(base)
+                assert _mem_policy(base) == _MPOL_LOCAL
+            finally:
+                assert ops.xpu_host_unregister(base)
+            assert _mem_policy(base) == _MPOL_DEFAULT
         finally:
-            assert ops.xpu_host_unregister(base)
-        assert _mem_policy(base) == _MPOL_DEFAULT
-        del buf
+            del buf
 
 
 @pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPUs")
@@ -231,17 +261,19 @@ def test_host_register_rejects_conflict() -> None:
     for another device; the original registration is kept."""
     with mmap.mmap(-1, 8192) as region:
         buf = torch.frombuffer(memoryview(region), dtype=torch.uint8)
-        base = buf.data_ptr()
-        torch.xpu.set_device("xpu:0")
-        assert ops.xpu_host_register(base, 8192)
         try:
-            assert not ops.xpu_host_register(base, 4096)
-            torch.xpu.set_device("xpu:1")
-            assert not ops.xpu_host_register(base, 8192)
+            base = buf.data_ptr()
+            torch.xpu.set_device("xpu:0")
+            assert ops.xpu_host_register(base, 8192)
+            try:
+                assert not ops.xpu_host_register(base, 4096)
+                torch.xpu.set_device("xpu:1")
+                assert not ops.xpu_host_register(base, 8192)
+            finally:
+                assert ops.xpu_host_unregister(base)
+            assert not ops.xpu_host_unregister(base)
         finally:
-            assert ops.xpu_host_unregister(base)
-        assert not ops.xpu_host_unregister(base)
-        del buf
+            del buf
 
 
 @pytest.mark.parametrize("device", ["xpu:0"])
@@ -252,23 +284,27 @@ def test_host_register_rejects_overlap(device: str) -> None:
     page = os.sysconf("SC_PAGE_SIZE")
     with _private_mmap(4 * page) as region:
         buf = torch.frombuffer(memoryview(region), dtype=torch.uint8)
-        base = buf.data_ptr()
-        # Register middle two pages: [page, 3*page)
-        assert ops.xpu_host_register(base + page, 2 * page)
         try:
-            assert not ops.xpu_host_register(base, 2 * page)  # overlaps start
-            assert not ops.xpu_host_register(base + 2 * page,
-                                             2 * page)  # overlaps end
-            assert not ops.xpu_host_register(base + 2 * page, page)  # inside
-            assert not ops.xpu_host_register(base, 4 * page)  # superset
-            # Adjacent ranges do not overlap and must succeed.
-            assert ops.xpu_host_register(base, page)
-            assert ops.xpu_host_register(base + 3 * page, page)
-            assert ops.xpu_host_unregister(base)
-            assert ops.xpu_host_unregister(base + 3 * page)
+            base = buf.data_ptr()
+            # Register middle two pages: [page, 3*page)
+            assert ops.xpu_host_register(base + page, 2 * page)
+            try:
+                assert not ops.xpu_host_register(base,
+                                                 2 * page)  # overlaps start
+                assert not ops.xpu_host_register(base + 2 * page,
+                                                 2 * page)  # overlaps end
+                assert not ops.xpu_host_register(base + 2 * page,
+                                                 page)  # inside
+                assert not ops.xpu_host_register(base, 4 * page)  # superset
+                # Adjacent ranges do not overlap and must succeed.
+                assert ops.xpu_host_register(base, page)
+                assert ops.xpu_host_register(base + 3 * page, page)
+                assert ops.xpu_host_unregister(base)
+                assert ops.xpu_host_unregister(base + 3 * page)
+            finally:
+                assert ops.xpu_host_unregister(base + page)
         finally:
-            assert ops.xpu_host_unregister(base + page)
-        del buf
+            del buf
 
 
 @pytest.mark.parametrize("device", ["xpu:0"])
