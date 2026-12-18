@@ -35,6 +35,10 @@
 #include <array>
 
 #include "cutlass/cutlass.h"
+#include "cutlass/fast_math.h"
+#ifndef VLLM_XE3_FMHA_Q_PREFETCH_DIST
+  #define VLLM_XE3_FMHA_Q_PREFETCH_DIST 4
+#endif
 #include "cutlass/gemm/dispatch_policy.hpp"
 
 #include "cute/algorithm/functional.hpp"
@@ -44,6 +48,7 @@
 #include "cute/util/sycl_vec.hpp"
 #include "csrc/xpu/attn/fmha_fusion.hpp"
 #include "csrc/xpu/attn/paged_decode_tuning.h"
+#include "csrc/xpu/attn/xe_3/collective/chunk_prefill_gqa.hpp"
 
 #ifndef VLLM_GRF_SIZE
   #define VLLM_GRF_SIZE 512
@@ -368,6 +373,35 @@ CUTLASS_DEVICE void reorder_to_P_fp8(FragS& tSrS, FragP& tArP) {
   }
 }
 
+// S -> P operand; Native converts to bf16 P with round-to-nearest-even.
+template <bool Native, class FragS, class FragP>
+CUTLASS_DEVICE void reorder_to_P(FragS const& tSrS, FragP& tArP) {
+  using ElementS = cute::remove_cvref_t<decltype(tSrS(0))>;
+  using ElementP = cute::remove_cvref_t<decltype(tArP(0))>;
+  auto p_sl0 = cute::detail::subbyte_sg_tv_swizzle<ElementS>(
+      project_strides(tSrS.tv_layout()));
+  auto p_dl0 = cute::detail::subbyte_sg_tv_swizzle<ElementP>(
+      project_strides(tArP.tv_layout()));
+  using PReorderLayout =
+      decltype(coalesce(composition(right_inverse(p_dl0), p_sl0)));
+  constexpr auto kKind = cute::classify_xe_reorder<
+      32 / cute::sizeof_bits_v<ElementS>,
+      32 / cute::sizeof_bits_v<ElementP>,
+      PReorderLayout>();
+  constexpr bool kFloatToBf16 = std::is_same_v<ElementS, float> &&
+                                std::is_same_v<ElementP, cutlass::bfloat16_t>;
+  if constexpr (Native && kFloatToBf16 && kKind == cute::ReorderKind::UU) {
+    cute::reorder_impl(
+        cute::Universal_Reorder_UU<ElementS, ElementP>{},
+        tSrS,
+        tArP,
+        p_sl0,
+        p_dl0);
+  } else {
+    reorder(tSrS, tArP);
+  }
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <
@@ -535,16 +569,32 @@ struct FMHAFwdMainloop<
   // Kernel-facing parameters
   using Params = Arguments;
 
-  // SLM data
-  struct SharedStorage {};
+  // SLM data. Local mask: per subgroup, sg_size lo then sg_size hi row bounds.
+  struct SharedStorageNone {};
+  struct SharedStorageLocal {
+    cute::array_aligned<int, SGPerWG::value * 2 * intel::sg_size> row_bounds;
+  };
+  using SharedStorage =
+      conditional_t<LocalMask, SharedStorageLocal, SharedStorageNone>;
 
   Params params;
+  SharedStorage& shared;
 
   //
   // Methods
   //
 
-  FMHAFwdMainloop(Params const& params_, SharedStorage&) : params(params_) {}
+  FMHAFwdMainloop(Params const& params_, SharedStorage& shared_)
+      : params(params_), shared(shared_) {}
+
+  // LocalMask: (row, lo/hi) SLM tile of the calling subgroup.
+  CUTLASS_DEVICE static auto row_bounds_tile(SharedStorage& shared) {
+    int const sg = int(sycl::ext::oneapi::this_work_item::get_sub_group()
+                           .get_group_linear_id());
+    return make_tensor(
+        make_smem_ptr(&shared.row_bounds[sg * 2 * intel::sg_size]),
+        make_layout(make_shape(Int<intel::sg_size>{}, _2{})));
+  }
 
   static constexpr Params
   to_underlying_arguments(Arguments const& args, void* /* workspace */) {
@@ -596,9 +646,58 @@ struct FMHAFwdMainloop<
     return block_idx * page_stride_tiles + tile_in_page;
   }
 
-  template <bool has_large_surface, typename QVCoord>
+  // Walks consecutive KV tiles of one sequence without a divide or branch.
+  struct PagedTileWalker {
+    int const* page_table;  // this sequence's block-table row
+    int page;               // logical page of the next tile
+    int tile;               // tile within that page
+    int last_page;          // max_pages_per_seq - 1
+    int tiles_per_page;
+    int page_stride_tiles;  // physical page stride in KV tiles
+
+    CUTLASS_DEVICE int next() {
+      // Clamp to the row: tiles past the sequence are only prefetched.
+      int const block_idx = page_table[cute::min(page, last_page)];
+      int const idx = block_idx * page_stride_tiles + tile;
+      bool const wrap = tile + 1 == tiles_per_page;
+      tile = wrap ? 0 : tile + 1;
+      page = wrap ? page + 1 : page;
+      return idx;
+    }
+  };
+
+  // Walker positioned at KV tile K of batch idx_b.
+  CUTLASS_DEVICE PagedTileWalker paged_tile_walker(int K, int idx_b) const {
+    constexpr int kv_tile = get<1>(TileShapeQK{});
+    // At least one tile per page keeps pages smaller than the tile in bounds.
+    int const tiles_per_page = cute::max(params.page_size / kv_tile, 1);
+    int page, tile;
+    // Shift/mask for power-of-two tiles_per_page, else one divide.
+    if ((tiles_per_page & (tiles_per_page - 1)) == 0) {
+      unsigned const shift = static_cast<unsigned>(
+          __builtin_ctz(static_cast<unsigned>(tiles_per_page)));
+      page = K >> shift;
+      tile = K & (tiles_per_page - 1);
+    } else {
+      page = K / tiles_per_page;
+      tile = K - page * tiles_per_page;
+    }
+    return PagedTileWalker{
+        params.ptr_page_table + idx_b * params.max_pages_per_seq,
+        page,
+        tile,
+        params.max_pages_per_seq - 1,
+        tiles_per_page,
+        params.page_stride_elements / kv_tile};
+  }
+
+  template <
+      bool has_large_surface,
+      bool GqaFused = false,
+      bool PageLookahead = false,  // read the block table a K tile ahead
+      typename QVCoord>
   CUTLASS_DEVICE void operator()(
-      TensorQ2D const& Q_2D,    // (q,d)
+      TensorQ2D const& Q_2D,    // (q,d), or (group,d) heads when GqaFused
       TensorK2D const& K_2D,    // (k,d)
       TensorV2D const& V_2D,    // (d,k)
       FragA& tArA,              // Output accumulator (q,v)
@@ -613,7 +712,14 @@ struct FMHAFwdMainloop<
       int seq_len,
       int full_tile_offset,
       int blk_local_l_safe,
-      int blk_local_r_safe) {
+      int blk_local_r_safe,
+      TensorQ2D const& Q_next_2D = TensorQ2D{},
+      int blk_q_next = -1,
+      GqaPackedRows const& gqa = {},  // Packed Q rows when GqaFused
+      bool prefetch_only = false) {   // Only issue the first K/V prefetch
+    static_assert(
+        !GqaFused || (!LocalMask && !NarrowQToHalf && !Fp8KV),
+        "GQA fusion supports 16-bit Q/K/V without a local window");
     using namespace sycl::ext::oneapi::this_work_item;
 
     // Short dimension names:
@@ -725,15 +831,36 @@ struct FMHAFwdMainloop<
 
     /* Preload + reorder Q once; reused across all K iterations. */
     [[maybe_unused]] float q_amax = 0.f;
-    CUTLASS_PRAGMA_UNROLL
-    for (int D = 0; D < DTiles; D++) {
-      copy(copy_q, tQgQ(_, _, _, D), tQrQ);
-      if constexpr (NarrowQToHalf) {
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < tQrQ.size(); i++)
-          q_amax = sycl::fmax(q_amax, sycl::fabs(static_cast<float>(tQrQ(i))));
+    if constexpr (GqaFused) {
+      // 8-row atoms keep each atom in one position (group % 8 == 0).
+      auto copy_qg =
+          make_block_2d_copy_A(XE_LOAD_2D<16, 8, 32, 16>{}, TiledMMAQK{}, Q_2D);
+      Tensor cQg = make_identity_tensor(
+          make_shape(gqa.group * gqa.positions, get<1>(Q_2D.shape())));
+      Tensor gQg =
+          local_tile(cQg, TileShapeQK{}, append(blk_qv, _), Step<_1, X, _1>{});
+      auto thr_copy_qg = copy_qg.get_slice(thr_id);
+      auto tQgQg = thr_copy_qg.partition_S(gQg);
+      auto tQrQg = thr_copy_qg.partition_sg_fragment_D(gQg(_, _, 0));
+      CUTLASS_PRAGMA_UNROLL
+      for (int D = 0; D < DTiles; D++) {
+        auto prepared_q =
+            prepare_packed_row_payloads<false>(copy_qg, tQgQg(_, _, _, D), gqa);
+        copy(copy_qg, prepared_q, tQrQg);
+        reorder(tQrQg, tSrQ_arr[D]);
       }
-      reorder(tQrQ, tSrQ_arr[D]);
+    } else {
+      CUTLASS_PRAGMA_UNROLL
+      for (int D = 0; D < DTiles; D++) {
+        copy(copy_q, tQgQ(_, _, _, D), tQrQ);
+        if constexpr (NarrowQToHalf) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < tQrQ.size(); i++)
+            q_amax =
+                sycl::fmax(q_amax, sycl::fabs(static_cast<float>(tQrQ(i))));
+        }
+        reorder(tQrQ, tSrQ_arr[D]);
+      }
     }
 
     // bf16 -> fp16 Q range guard. bf16 values >= 2^16 overflow fp16 and very
@@ -770,10 +897,19 @@ struct FMHAFwdMainloop<
     int row_base = get<0>(blk_qv) * get<0>(TileShapeQK{}) +
                    (thr_id / intel::sg_size) * sg_tile_q;
 
-    // PagedKV
+    // PagedKV. kPageLookahead reads the block table one K tile ahead.
     constexpr int kv_stride = get<1>(TileShapeQK{});
+    constexpr bool kPageLookahead =
+        PagedKV && !Fp8KV && !has_large_surface && PageLookahead;
+    // Native bf16 P conversion: look-ahead kernels on K tiles of 64+ keys.
+    constexpr bool kNativeP = kPageLookahead && kv_stride >= 64;
     int page_idx, next_page_idx = blk_k0, page_offset = kv_stride;
-    if constexpr (PagedKV) {
+    [[maybe_unused]] int next2_page_idx = 0;
+    [[maybe_unused]] PagedTileWalker page_walk{};
+    if constexpr (kPageLookahead) {
+      page_walk = paged_tile_walker(blk_k0, idx_b);
+      next_page_idx = page_walk.next();
+    } else if constexpr (PagedKV) {
       next_page_idx = get_paged_idx(blk_k0, idx_b);
     }
 
@@ -822,6 +958,11 @@ struct FMHAFwdMainloop<
       prefetch(prefetch_k, prepared_pk);
       prefetch(prefetch_v, prepared_pv);
     }
+    if (prefetch_only) return;
+    // Prefetch-only subgroups do not need the look-ahead entry.
+    if constexpr (kPageLookahead) {
+      next2_page_idx = page_walk.next();
+    }
 
     clear(tArA);
     fill(tA_max, cutlass::platform::numeric_limits<ElementA>::lowest());
@@ -858,7 +999,11 @@ struct FMHAFwdMainloop<
       page_idx = next_page_idx;
       next_page_idx = K + 1;
       // next paged_idx
-      if constexpr (PagedKV) {
+      if constexpr (kPageLookahead) {
+        next_page_idx = next2_page_idx;
+        next2_page_idx = page_walk.next();
+        page_offset = (next_page_idx - page_idx) * kv_stride;
+      } else if constexpr (PagedKV) {
         next_page_idx = get_paged_idx(next_page_idx, idx_b);
         page_offset = (next_page_idx - page_idx) * kv_stride;
       }
@@ -911,6 +1056,22 @@ struct FMHAFwdMainloop<
         prefetch(prefetch_k, prepared_pk);
       }
 
+      /* Prefetch the next persistent tile's Q,
+       * VLLM_XE3_FMHA_Q_PREFETCH_DIST K blocks before this tile ends. Off by
+       * default (VLLM_XE3_FMHA_Q_PREFETCH=0): -2..-4% at q 4095/9450 but
+       * +7..+35% at q 8192..32760. */
+      if (blk_q_next >= 0 &&
+          K == cute::max(blk_k0, blk_k1 - VLLM_XE3_FMHA_Q_PREFETCH_DIST)) {
+        auto tile_q = make_shape(
+            get<0>(TileShapeQK{}), get<2>(TileShapeQK{}) * C<DTiles>{});
+        auto prefetch_q =
+            make_block_2d_prefetch<SGPerWG::value>(tile_q, Q_next_2D);
+        Tensor cQn = make_identity_tensor(Q_next_2D.shape());
+        Tensor gQn = local_tile(cQn, tile_q, make_coord(_, 0));  // (q,d,Q)
+        auto pQgQ = prefetch_q.get_slice(thr_id).partition_S(gQn);
+        prefetch(prefetch_q, pQgQ(_, _, _, blk_q_next));
+      }
+
       /* Early V-load for VV=0: overlap memory latency with softmax scalar work
        */
       copy(copy_v, prepared_v[0], tVrV);
@@ -926,7 +1087,10 @@ struct FMHAFwdMainloop<
           CUTLASS_PRAGMA_UNROLL
           for (int n = 0; n < n_reps; n++) {
             int col = k_base + n * intel::sg_size + lane_id;
-            int causal_bound = col - full_tile_offset - row_base;
+            // Fused row r is query position r / group.
+            int causal_bound =
+                GqaFused ? (col - full_tile_offset) * gqa.group - row_base
+                         : col - full_tile_offset - row_base;
             CUTLASS_PRAGMA_UNROLL
             for (int j = 0; j < elems_per_n; j++) {
               if (j < causal_bound) {
@@ -952,23 +1116,28 @@ struct FMHAFwdMainloop<
           }
         }
       }
-      /* Local masking */
+      /* Local masking: row j keeps keys [lo_j, hi_j] */
       if constexpr (LocalMask) {
         const bool need_left = (K < blk_local_l_safe);
         const bool need_right = (K > blk_local_r_safe);
         if (need_left || need_right) {
-          Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
-          Tensor gP = local_tile(
-              cPgP, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), K));
-          auto cS_thread = thr_mma_qk.partition_C(gP);
+          constexpr int n_reps = tile_k / intel::sg_size;
+          constexpr int elems_per_n = tSrS.size() / n_reps;
+          int const k_base = K * tile_k + lane_id;
+          // All lanes read the same addresses: scalar-address SLM block loads.
+          auto sBounds = row_bounds_tile(shared);
+          auto bounds = make_fragment_like(sBounds);
+          copy(sBounds, bounds);
           CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < tSrS.size(); ++i) {
-            int row_idx = get<0>(cS_thread(i));
-            int col_idx = get<1>(cS_thread(i)) - full_tile_offset;
-            bool left_mask = col_idx < row_idx - params.local_left;
-            bool right_mask = col_idx > row_idx + params.local_right;
-            if (left_mask || right_mask) {
-              tSrS(i) = ElementS(-INFINITY);
+          for (int j = 0; j < elems_per_n; j++) {
+            int const lo_j = bounds(j, 0);
+            int const hi_j = bounds(j, 1);
+            CUTLASS_PRAGMA_UNROLL
+            for (int n = 0; n < n_reps; n++) {
+              int const col = k_base + n * intel::sg_size;
+              if (col < lo_j || col > hi_j) {
+                tSrS(n * elems_per_n + j) = ElementS(-INFINITY);
+              }
             }
           }
         }
@@ -982,7 +1151,7 @@ struct FMHAFwdMainloop<
       constexpr bool kSumDivVT = (kSumSize % VTiles == 0);
       constexpr int kSumPerVT = kSumDivVT ? (kSumSize / VTiles) : 0;
 
-      reorder(tSrS, tArP);
+      reorder_to_P<kNativeP>(tSrS, tArP);
 
       /* GEMM 2: A += P * V, split in v dimension.
        * VV=0 pre-loaded before softmax; VV>0 loaded inline. */
