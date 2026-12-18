@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -34,6 +35,7 @@ struct Registration {
   size_t n_bytes;
   sycl::device device;
   size_t ref_count;
+  bool mbind_applied;
 };
 using RangeMap = std::map<uintptr_t, Registration>;
 
@@ -57,6 +59,10 @@ const sycl::context& deviceContext(const sycl::device& dev) {
   static std::unordered_map<sycl::device, sycl::context> contexts;
   if (auto it = contexts.find(dev); it != contexts.end()) return it->second;
   constexpr auto kL0 = sycl::backend::ext_oneapi_level_zero;
+  if (dev.get_backend() != kL0) {
+    return contexts.emplace(dev, vllm::xpu::vllmGetQueue().get_context())
+        .first->second;
+  }
   auto ze_dev = sycl::get_native<kL0>(dev);
   ze_context_desc_t desc{ZE_STRUCTURE_TYPE_CONTEXT_DESC, nullptr, 0};
   ze_context_handle_t ze_ctx = nullptr;
@@ -100,10 +106,24 @@ bool unregisterChunks(uintptr_t p, size_t n_bytes, const sycl::device& dev) {
 // memory, and a rebind that keeps failing bans the device's VM (DEVICE_LOST).
 // An explicit MPOL_LOCAL policy places pages like the default one but takes
 // the range out of NUMA balancing.
-void setMemPolicy(uintptr_t p, size_t n_bytes, int mode) {
+bool setMemPolicy(uintptr_t p, size_t n_bytes, int mode) {
   if (syscall(SYS_mbind, p, n_bytes, mode, nullptr, 0, 0) != 0) {
-    TORCH_WARN("xpu_host_register: mbind failed (errno ", errno, ")");
+    TORCH_WARN_ONCE("xpu_host_register: mbind failed (errno ", errno, ")");
+    return false;
   }
+  return true;
+}
+
+bool hasOverlap(const RangeMap& ranges, uintptr_t p, size_t n_bytes) {
+  if (n_bytes > std::numeric_limits<uintptr_t>::max() - p) return true;
+  const uintptr_t end = p + n_bytes;
+  auto next = ranges.upper_bound(p);
+  if (next != ranges.end() && next->first < end) return true;
+  if (next != ranges.begin()) {
+    auto prev = std::prev(next);
+    if (prev->first + prev->second.n_bytes > p) return true;
+  }
+  return false;
 }
 
 const std::pair<const uintptr_t, Registration>*
@@ -135,6 +155,9 @@ bool hostRegister(void* ptr, size_t n_bytes) {
   }
 
   const auto dev = vllm::xpu::vllmGetQueue().get_device();
+  if (!dev.has(sycl::aspect::ext_oneapi_register_host_memory)) {
+    return false;
+  }
 
   std::unique_lock<std::shared_mutex> g(registeredMutex());
   auto& ranges = registeredRanges();
@@ -148,9 +171,15 @@ bool hostRegister(void* ptr, size_t n_bytes) {
         "or device");
     return false;
   }
+  if (hasOverlap(ranges, p, n_bytes)) {
+    TORCH_WARN(
+        "xpu_host_register: range overlaps an existing registered range");
+    return false;
+  }
   const size_t chunk = chunkBytes(dev);
+  if (chunk == 0) return false;
   size_t done = 0;
-  setMemPolicy(p, n_bytes, MPOL_LOCAL);
+  const bool mbind_applied = setMemPolicy(p, n_bytes, MPOL_LOCAL);
   try {
     const auto& ctx = deviceContext(dev);
     for (; done < n_bytes; done += chunk) {
@@ -162,10 +191,10 @@ bool hostRegister(void* ptr, size_t n_bytes) {
   } catch (const sycl::exception& e) {
     TORCH_WARN("register_host_memory failed (", e.what(), ")");
     if (done > 0) unregisterChunks(p, done, dev);
-    setMemPolicy(p, n_bytes, MPOL_DEFAULT);
+    if (mbind_applied) setMemPolicy(p, n_bytes, MPOL_DEFAULT);
     return false;
   }
-  ranges.emplace(p, Registration{n_bytes, dev, 1});
+  ranges.emplace(p, Registration{n_bytes, dev, 1, mbind_applied});
   return true;
 }
 
@@ -182,7 +211,9 @@ bool hostUnregister(void* ptr) {
     return true;
   }
   const bool ok = unregisterChunks(p, it->second.n_bytes, it->second.device);
-  setMemPolicy(p, it->second.n_bytes, MPOL_DEFAULT);
+  if (it->second.mbind_applied) {
+    setMemPolicy(p, it->second.n_bytes, MPOL_DEFAULT);
+  }
   // Erase even on failure: the range is no longer wholly registered.
   ranges.erase(it);
   return ok;

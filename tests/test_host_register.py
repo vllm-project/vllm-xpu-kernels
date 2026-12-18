@@ -27,6 +27,9 @@ MINI_PYTEST_PARAMS = {
     "test_host_register_opts_out_of_numa_balancing": {
         "device": ["xpu:0"],
     },
+    "test_host_register_rejects_overlap": {
+        "device": ["xpu:0"],
+    },
     "test_host_register_rejects_unaligned": {
         "device": ["xpu:0"],
     },
@@ -76,7 +79,7 @@ def _mem_policy(addr: int) -> int:
                     ctypes.c_ulong(_MPOL_F_ADDR)) == 0
     return mode.value
 
-@pytest.mark.parametrize("device", ["xpu:0"])
+@pytest.mark.parametrize("device", DEVICES)
 def test_host_register_mmap_roundtrip(device: str) -> None:
     """Registered mmap memory must still transfer correct bytes.
 
@@ -238,6 +241,33 @@ def test_host_register_rejects_conflict() -> None:
         finally:
             assert ops.xpu_host_unregister(base)
         assert not ops.xpu_host_unregister(base)
+        del buf
+
+
+@pytest.mark.parametrize("device", ["xpu:0"])
+def test_host_register_rejects_overlap(device: str) -> None:
+    """Ranges overlapping an existing registration are rejected, while
+    adjacent non-overlapping ranges succeed."""
+    torch.xpu.set_device(device)
+    page = os.sysconf("SC_PAGE_SIZE")
+    with _private_mmap(4 * page) as region:
+        buf = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = buf.data_ptr()
+        # Register middle two pages: [page, 3*page)
+        assert ops.xpu_host_register(base + page, 2 * page)
+        try:
+            assert not ops.xpu_host_register(base, 2 * page)  # overlaps start
+            assert not ops.xpu_host_register(base + 2 * page,
+                                             2 * page)  # overlaps end
+            assert not ops.xpu_host_register(base + 2 * page, page)  # inside
+            assert not ops.xpu_host_register(base, 4 * page)  # superset
+            # Adjacent ranges do not overlap and must succeed.
+            assert ops.xpu_host_register(base, page)
+            assert ops.xpu_host_register(base + 3 * page, page)
+            assert ops.xpu_host_unregister(base)
+            assert ops.xpu_host_unregister(base + 3 * page)
+        finally:
+            assert ops.xpu_host_unregister(base + page)
         del buf
 
 
