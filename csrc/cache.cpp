@@ -848,11 +848,13 @@ class cp_gather_indexer_k_quant_cache_kernel {
         static_cast<int>(item.get_group(1) * local_range_y + local_y) *
         VEC_SIZE;
 
-    // Initialise SLM to 0 before the search to avoid stale values
-    // from the previous work-group that ran on the same EU.
+    // Seed SLM with -1, as CUDA does: num_tokens_ may be an upper bound of
+    // cu_seq_lens[-1], and a token no batch matches keeps -1.
     if (local_y == 0 && token_idx < num_tokens_) {
-      batch_idx_acc_[local_x] = 0;
+      batch_idx_acc_[local_x] = -1;
     }
+    // The seed must land before another local_y writes a match.
+    sycl::group_barrier(item.get_group());
 
     for (int iter = 0; iter < (batch_size_ + local_range_y - 1) / local_range_y;
          ++iter) {
@@ -875,6 +877,9 @@ class cp_gather_indexer_k_quant_cache_kernel {
     }
 
     const int my_batch = batch_idx_acc_[local_x];
+    if (my_batch < 0) {
+      return;
+    }
     const int inbatch_seq_idx = token_idx - cu_seq_lens_[my_batch];
     const int block_idx = block_table_
         [my_batch * num_blocks_ + inbatch_seq_idx / cache_block_size_];
