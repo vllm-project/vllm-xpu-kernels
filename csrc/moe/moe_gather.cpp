@@ -102,40 +102,87 @@ class MoeGather {
          v += lanes_per_token) {
       const int64_t hidden_idx = static_cast<int64_t>(v) * ElemsPerItem;
 
-      vec_t in[TOPK];
-#pragma unroll
-      for (int k = 0; k < TOPK; ++k) {
-        if (IsAllValid || moe_ids[k] != -1) {
-          in[k] = *reinterpret_cast<const vec_t*>(
-              moe_output + static_cast<int64_t>(moe_ids[k]) * hidden_size +
-              hidden_idx);
-        }
-      }
-
-      float accum[ElemsPerItem];
-#pragma unroll
-      for (int e = 0; e < ElemsPerItem; ++e) {
-        accum[e] = 0.0f;
-      }
-#pragma unroll
-      for (int k = 0; k < TOPK; ++k) {
-        if (!IsAllValid && moe_ids[k] == -1) {
-          continue;
-        }
+      // In the masked EP path (!IsAllValid), keeping all TOPK vectors live
+      // across per-expert -1 checks causes heavy register spill for large
+      // TOPK x ElemsPerItem instances (TOPK >= 12). Load and accumulate in
+      // chunks of 4 rows while preserving exact FP32 accumulation order over k.
+      // The all-valid branch-free path does not spill and keeps full TOPK-wide
+      // load batching.
+      if constexpr (!IsAllValid && TOPK >= 12 && TOPK * ElemsPerItem >= 64) {
+        float accum[ElemsPerItem];
 #pragma unroll
         for (int e = 0; e < ElemsPerItem; ++e) {
-          accum[e] += static_cast<float>(in[k][e]) * scores[k];
+          accum[e] = 0.0f;
         }
-      }
-
-      vec_t out;
+        constexpr int K_CHUNK = 4;
 #pragma unroll
-      for (int e = 0; e < ElemsPerItem; ++e) {
-        out[e] = static_cast<T>(accum[e]);
+        for (int k0 = 0; k0 < TOPK; k0 += K_CHUNK) {
+          vec_t in[K_CHUNK];
+#pragma unroll
+          for (int c = 0; c < K_CHUNK; ++c) {
+            const int k = k0 + c;
+            if (k < TOPK && moe_ids[k] != -1) {
+              in[c] = *reinterpret_cast<const vec_t*>(
+                  moe_output + static_cast<int64_t>(moe_ids[k]) * hidden_size +
+                  hidden_idx);
+            }
+          }
+#pragma unroll
+          for (int c = 0; c < K_CHUNK; ++c) {
+            const int k = k0 + c;
+            if (k < TOPK && moe_ids[k] != -1) {
+#pragma unroll
+              for (int e = 0; e < ElemsPerItem; ++e) {
+                accum[e] += static_cast<float>(in[c][e]) * scores[k];
+              }
+            }
+          }
+        }
+        vec_t out;
+#pragma unroll
+        for (int e = 0; e < ElemsPerItem; ++e) {
+          out[e] = static_cast<T>(accum[e]);
+        }
+        *reinterpret_cast<vec_t*>(
+            output + static_cast<int64_t>(token_idx) * hidden_size +
+            hidden_idx) = out;
+      } else {
+        vec_t in[TOPK];
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+          if (IsAllValid || moe_ids[k] != -1) {
+            in[k] = *reinterpret_cast<const vec_t*>(
+                moe_output + static_cast<int64_t>(moe_ids[k]) * hidden_size +
+                hidden_idx);
+          }
+        }
+
+        float accum[ElemsPerItem];
+#pragma unroll
+        for (int e = 0; e < ElemsPerItem; ++e) {
+          accum[e] = 0.0f;
+        }
+
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+          if (!IsAllValid && moe_ids[k] == -1) {
+            continue;
+          }
+#pragma unroll
+          for (int e = 0; e < ElemsPerItem; ++e) {
+            accum[e] += static_cast<float>(in[k][e]) * scores[k];
+          }
+        }
+
+        vec_t out;
+#pragma unroll
+        for (int e = 0; e < ElemsPerItem; ++e) {
+          out[e] = static_cast<T>(accum[e]);
+        }
+        *reinterpret_cast<vec_t*>(
+            output + static_cast<int64_t>(token_idx) * hidden_size +
+            hidden_idx) = out;
       }
-      *reinterpret_cast<vec_t*>(
-          output + static_cast<int64_t>(token_idx) * hidden_size + hidden_idx) =
-          out;
     }
   }
 
