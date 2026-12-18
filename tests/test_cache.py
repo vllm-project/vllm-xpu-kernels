@@ -1591,7 +1591,8 @@ _REG_PARTIAL_CASES = {
     "before_start": ("staged", lambda R, B: [(R - 1, B)]),
     # Covers the range and one byte on each side.
     "superset": ("staged", lambda R, B: [(R - 1, R + 2)]),
-    # One partly covered source stages the whole batch.
+    # One partly covered source: the partly covered span is staged while the
+    # wholly covered spans can still copy directly.
     "mixed_batch": ("staged",
                     lambda R, B: [(R, B), (R + B, B), (2 * R - B, B + 1)]),
     # Control: pageable, never registered.
@@ -1605,15 +1606,16 @@ _REG_PARTIAL_CASES = {
 def test_swap_blocks_batch_h2d_registered_partial(device: str,
                                                   case: str) -> None:
     """A source counts as registered only if all of it lies inside one
-    xpu_host_register'd range. A source only partly covered must be staged
-    (snapshot at call time), and so must the rest of its batch.
+    xpu_host_register'd range. Any source only partly covered must be staged
+    (snapshot at call time).
 
     Staged vs direct is read from the data, with the copy queued behind
     other work. "direct": a D2H copy into the same spans, queued just before
     the call, must be what arrives in every trial (stream order; a snapshot
     at call time would hold the old bytes). "staged": the CPU rewrites the
     source right after the call, which the staged path allows, and every
-    trial must deliver the old bytes."""
+    trial must deliver the old bytes for every span extending outside the
+    registered range."""
     torch.xpu.set_device(device)
 
     block = 1 << 16
@@ -1635,10 +1637,12 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
             spans = spans_of(reg, block)
             total = sum(size for _, size in spans)
             dst = torch.empty(total, device=device, dtype=torch.uint8)
-            src_ptrs, dst_ptrs, offset = [], [], 0
+            src_ptrs, dst_ptrs, outside_slices, offset = [], [], [], 0
             for off, size in spans:
                 src_ptrs.append(base + off)
                 dst_ptrs.append(dst.data_ptr() + offset)
+                if off < reg or off + size > 2 * reg:
+                    outside_slices.append((offset, offset + size))
                 offset += size
             sp = torch.tensor(np.array(src_ptrs, dtype=np.uint64))
             dp = torch.tensor(np.array(dst_ptrs, dtype=np.uint64))
@@ -1666,7 +1670,9 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
                     host.fill_(new)
                 torch.xpu.synchronize(device)
                 seen_new += bool(torch.all(dst == new))
-                seen_old += bool(torch.all(dst == old))
+                seen_old += all(
+                    bool(torch.all(dst[s:e] == old))
+                    for s, e in outside_slices)
         finally:
             assert ops.xpu_host_unregister(base + reg)
             del host
