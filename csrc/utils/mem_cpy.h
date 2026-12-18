@@ -1,4 +1,6 @@
 #pragma once
+#include <sycl/sycl.hpp>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -33,12 +35,12 @@ void xpuAsyncMemcpy(
     const void* hctx,
     bool is_pinned);
 
-// True if [ptr, ptr + n_bytes) lies wholly inside one range registered with
-// xpu_host_register (prepare_for_device_copy): DMA-capable host memory that
-// sycl::get_pointer_type() reports as usm::alloc::unknown. A range only
-// partly covered, or spanning two registered ranges, is reported false.
+// True if [ptr, ptr + n_bytes) is USM host memory usable by queue: either
+// lying wholly inside one range registered with xpu_host_register for the
+// queue's device, or (when ptr does not start inside a registered range) a USM
+// host allocation in the queue's context.
 // Thread-safe; the answer holds at the time of the call only.
-bool isHostRegistered(const void* ptr, size_t n_bytes);
+bool isUsmHostMemory(const void* ptr, size_t n_bytes, const sycl::queue& queue);
 
 /**
  * @brief Batch async memcpy: copies N independent (src, dst, size) triples
