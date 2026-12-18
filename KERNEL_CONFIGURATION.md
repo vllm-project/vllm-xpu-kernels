@@ -92,7 +92,7 @@ Config files are located in `csrc/xpu/attn/kernel_configs/`.
 | File | Kernels | Use Case |
 |------|---------|----------|
 | `paged_decode_full.conf` | 384 | All combinations — supports every model |
-| `paged_decode_default.conf` | 44 | Llama, Qwen, DeepSeek MLA, Falcon, Starcoder2, Phi, VLM2Vec (default build) |
+| `paged_decode_default.conf` | 50 | Llama, Qwen, DeepSeek MLA, Falcon, Starcoder2, Phi, VLM2Vec (default build) |
 
 ### Recommended Config per Model Family
 
@@ -128,11 +128,11 @@ Config files are located in `csrc/xpu/attn/kernel_configs/`.
 - `headsize` — head dimension: `64`, `96`, `128`, `192`, `256`, or `512`
 - `paged` — whether paged KV cache is used
 - `causal` — whether causal masking is applied
-- `local` — whether sliding window attention is used. On XE2 the local kernels
-  also serve `bidir_range` (bidirectional ranges such as the image tokens of
-  multimodal prefix-LMs), including causal layers, which run as a local mask
-  with an unbounded window. Such models need the `local=true` tuple of their
-  head size.
+- `local` — whether sliding window attention is used. On XE2 and XE3 the local
+  kernels also serve `bidir_range` (bidirectional ranges such as the image
+  tokens of multimodal prefix-LMs), including causal layers, which run as a
+  local mask with an unbounded window. Such models need the `local=true` tuple
+  of their head size.
 - `sink` — whether StreamingLLM attention sinks are used
 - `lse` — whether log-sum-exp is output. Paged and non-paged kernels require
   `local=false`, `sink=false`.
@@ -163,10 +163,35 @@ are combined with the triangular mask for causal sequences.
 
 **Parameters:**
 - `qgroup` — GQA group bucket (packed-Q tile size): `8` (ratio ≤ 8) or `16`
-  (ratio > 8). The decode kernel tiles the GQA head-group across the grid, so
-  `qgroup` is a tile size, **not** a hard cap on `num_heads_q / num_heads_kv`.
-  Large MQA ratios (e.g. Falcon-7B's 71 query heads / 1 KV head) use the `16`
-  bucket and are split into `ceil(ratio / 16)` work-groups.
+  (ratio > 8); `32` and `64` exist on XE3 for `headsize=128` and `256`
+  (`pagesize=64`, see below). The decode kernel tiles the GQA head-group across
+  the grid, so `qgroup` is a tile size, **not** a hard cap on
+  `num_heads_q / num_heads_kv`. Large MQA ratios (e.g. Falcon-7B's 71 query
+  heads / 1 KV head) use the `16` bucket and are split into `ceil(ratio / 16)`
+  work-groups. On XE3 with `headsize=128`, `pagesize % 64 == 0`, and plain
+  decode (no sliding window or sink; excluding `fp16` Q with `fp8` KV), `17..32`
+  packed rows per KV head (`(num_heads_q / num_heads_kv) * q_len`) dispatch
+  `32,128,64` and `33..64` rows dispatch `64,128,64`, so one work-group reads
+  K/V once instead of `ceil(rows / 16)` work-groups (16-bit Q only; full fp8
+  keeps `16`); set `VLLM_XPU_DECODE_Q32=0` (or `false`) to keep `16` (the host split
+  heuristic follows the same eligibility, so it plans for the tile that
+  launches). On XE3, head sizes above `128` use the `8` bucket (split into
+  `ceil(ratio / 8)` work-groups), except that `headsize=256` with more than 8
+  rows per KV head and a block size that is a multiple of 64 uses the
+  `16,256,64` tile, split into `ceil(rows / 16)` work-groups that each read K/V
+  once (full fp8 with a sink keeps `8`), so its tuples must be compiled. The
+  rows are the GQA ratio, times q_len for packed speculative decode (e.g. 24 Q /
+  4 KV heads verifying 2 or more draft tokens). With no sliding window or sink,
+  17..32 rows use the `32,256,64` tile and 33..64 rows the `64,256,64` tile
+  instead (16-bit Q only), in one work-group that reads K/V once (e.g.
+  16 Q / 2 KV heads verifying 2..7 draft tokens); set `VLLM_XPU_DECODE_Q32=0`
+  (or `false`) to use the `16` tile there. Only the plain
+  (`false,false,false`) tuple of `32` / `64` is reachable, so it is the only one
+  generated for them, also in `all` mode; a config without those tuples falls
+  back to the `16` tile. XE2 skips `32` / `64` entries. On XE3, fp16 Q with an
+  fp8 KV cache always uses the `8` bucket. Other `16` entries with
+  `headsize > 128` are unreachable on XE3 and therefore skipped at build time
+  (also in `all` mode).
 - `headsize` — head dimension: `64`, `96`, `128`, `192`, `256`, or `512`
 - `pagesize` — KV cache block size: `16`, `32`, `64`, or `128`
 - `causal` — whether causal masking is used (almost always `true` for decode)
@@ -183,7 +208,7 @@ are combined with the triangular mask for causal sequences.
 
 For a given model you need:
 1. **head_size**: `hidden_size / num_attention_heads`
-2. **GQA ratio** (decode only): `num_attention_heads / num_key_value_heads` → qgroup `8` (ratio ≤ 8) or `16` (ratio > 8, including large MQA ratios)
+2. **GQA ratio** (decode only): `num_attention_heads / num_key_value_heads` → qgroup `8` (ratio ≤ 8) or `16` (ratio > 8, including large MQA ratios). On XE3, head_size > 128 uses `8` for any ratio except as follows: with a block size that is a multiple of 64, head_size 128 also uses `32,128,64` / `64,128,64` when ratio × q_len is 17..32 / 33..64 (plain decode, 16-bit Q), and head_size 256 with ratio > 8 (or ratio × q_len > 8 with speculative decoding) needs `16,256,64` instead, plus `32,256,64` / `64,256,64` (16-bit Q) when ratio × q_len is 17..32 / 33..64 (e.g. Qwen3.5/3.6, 16 Q / 2 KV heads, with 2..7 draft tokens).
 3. **page_size** (decode only): your vLLM deployment's `--block-size` (default: 16)
 
 Common model parameters:
@@ -247,6 +272,11 @@ paged     = True                          # standard vLLM KV cache
 lse       = model.uses_distributed_attn  # multi-GPU chunked prefill merge
 
 qgroup    = 8 if (num_q_heads / num_kv_heads) <= 8 else 16
+# XE3: head_size > 128 uses qgroup 8 except as below. With page_size % 64 == 0,
+# head_size 128 uses qgroup 32 / 64 for 17..32 / 33..64 rows (plain decode,
+# 16-bit Q); head_size 256 with ratio * q_len > 8 uses qgroup 16,
+# or 32 / 64 for 17..32 / 33..64 rows with a 16-bit query (no sliding window or
+# sink)
 page_size = 64  # default vLLM-xpu --block-size
 ```
 
