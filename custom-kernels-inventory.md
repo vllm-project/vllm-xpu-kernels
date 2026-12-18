@@ -19,3 +19,4 @@ This inventory tracks Python-visible custom operators added to this repository.
 | `_C` | `hisparse_gather_compact` | Copy the compact decode swap list from host KV rows into the hot buffer. |
 | `_C` | `hisparse_gather_plan` | Copy the rows marked in a prefill miss mask from host KV rows into the hot buffer. |
 | `_C` | `hisparse_invalidate_written_slots` | Drop hot-buffer entries whose device slots were just overwritten. |
+| `_C` | `xpu_host_alloc` | Allocate a USM host buffer of exactly the requested size that kernels can read directly. |
