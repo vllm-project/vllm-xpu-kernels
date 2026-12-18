@@ -765,6 +765,58 @@ def test_fused_moe_mxfp8(m, n, k, e, topk, dtype, has_bias):
     torch.testing.assert_close(output, ref_out, rtol=5e-2, atol=5e-2)
 
 
+def test_fused_moe_mxfp8_prepacks_k_major_scales():
+    """K-major [E, K/32, N] MXFP8 scales transpose once in prepack_weights."""
+    if not torch.xpu.is_available():
+        pytest.skip("XPU required")
+    seed_everything(7)
+    e, n_inter, k_hidden = 4, 128, 256
+    w13 = torch.randn((e, 2 * n_inter, k_hidden),
+                      dtype=torch.bfloat16,
+                      device=DEVICE).to(torch.float8_e4m3fn)
+    w2 = torch.randn((e, k_hidden, n_inter),
+                     dtype=torch.bfloat16,
+                     device=DEVICE).to(torch.float8_e4m3fn)
+    # Pass K-major [E, K/32, N] scales
+    s13_kn = torch.randint(123,
+                           129, (e, k_hidden // 32, 2 * n_inter),
+                           dtype=torch.uint8,
+                           device=DEVICE)
+    s2_kn = torch.randint(123,
+                          129, (e, n_inter // 32, k_hidden),
+                          dtype=torch.uint8,
+                          device=DEVICE)
+    moe = XpuFusedMoe(
+        w13=w13.clone(),
+        w13_scales=s13_kn.clone(),
+        w13_bias=None,
+        w2=w2.clone(),
+        w2_scales=s2_kn.clone(),
+        w2_bias=None,
+        n_experts_per_token=2,
+        activation="silu",
+        num_experts=e,
+    )
+    if not moe._uses_xe2:
+        pytest.skip("Xe2 layout test")
+    moe.prepack_weights()
+    assert moe.gemm1_wei_scales.shape == (e, 2 * n_inter, k_hidden // 32)
+    assert moe.gemm2_wei_scales.shape == (e, k_hidden, n_inter // 32)
+    assert moe.gemm1_wei_scales.is_contiguous()
+    assert moe.gemm2_wei_scales.is_contiguous()
+    assert torch.equal(moe.gemm1_wei_scales, s13_kn.transpose(-1, -2))
+    assert torch.equal(moe.gemm2_wei_scales, s2_kn.transpose(-1, -2))
+
+    # Square N == K // 32 must not be double-transposed.
+    from vllm_xpu_kernels.fused_moe_interface import _to_xe2_layout
+    w_sq = torch.randn((2, 64, 2048), dtype=torch.bfloat16,
+                       device=DEVICE).to(torch.float8_e4m3fn)
+    s_sq = torch.randint(123, 129, (2, 64, 64), dtype=torch.uint8,
+                         device=DEVICE)
+    _, s_sq_out = _to_xe2_layout(w_sq, s_sq)
+    assert torch.equal(s_sq_out, s_sq)
+
+
 @pytest.mark.parametrize("m,n,k", [(4, 256, 256)])
 @pytest.mark.parametrize("e", [4])
 @pytest.mark.parametrize("topk", [2])
