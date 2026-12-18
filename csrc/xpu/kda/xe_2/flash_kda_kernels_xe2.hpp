@@ -484,18 +484,17 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
   // Log2-domain gate step: lb2 * sigmoid(a * (x + b)) = lb2 / (1 + 2^z),
   // z = -a * log2(e) * (x + b).
   const float coef = -sycl::exp(p.a_log[head]) * log2e;
-  float z_off[V];
+  float bias[V];
 #pragma unroll
   for (int e = 0; e < V; ++e) {
-    z_off[e] = p.dt_bias == nullptr
-                   ? 0.0f
-                   : coef * p.dt_bias[head_off + sub_group_size * e + lane];
+    bias[e] = p.dt_bias == nullptr
+                  ? 0.0f
+                  : p.dt_bias[head_off + sub_group_size * e + lane];
   }
   const float lb2 = p.lower_bound_log2;
   auto gate_step = [&](uint16_t raw, int e) {
-    return lb2 * sycl::native::recip(
-                     1.0f + sycl::native::exp2(
-                                sycl::fma(coef, from_bf16(raw), z_off[e])));
+    const float z = coef * (from_bf16(raw) + bias[e]);
+    return lb2 * sycl::native::recip(1.0f + sycl::native::exp2(z));
   };
 
   // Every row of the tile is read twice (gate pass and main pass), so the
