@@ -19,3 +19,6 @@ This inventory tracks Python-visible custom operators added to this repository.
 | `_C` | `hisparse_gather_compact` | Copy the compact decode swap list from host KV rows into the hot buffer. |
 | `_C` | `hisparse_gather_plan` | Copy the rows marked in a prefill miss mask from host KV rows into the hot buffer. |
 | `_C` | `hisparse_invalidate_written_slots` | Drop hot-buffer entries whose device slots were just overwritten. |
+| `_xpu_C` | `kda_prefill` | Kimi Delta Attention varlen prefill from raw gate/beta projections with per-sequence initial/final states and optional prefill checkpoints; matches vLLM's Triton `chunk_kda_with_fused_gate`, wrapped by `vllm_xpu_kernels.kda_interface.chunk_kda_with_fused_gate`. |
+| `_xpu_C` | `kda_recurrent` | Kimi Delta Attention decode and speculative decode in place on the state pool; matches vLLM's Triton `fused_recurrent_kda` (and `fused_recurrent_kda_packed_decode` via strided q/k/v views), wrapped by the functions of the same names in `vllm_xpu_kernels.kda_interface`. |
+| `_C` | `fused_rms_norm_gated` | Gated RMSNorm `rms_norm(x) * weight * act(g)` with `sigmoid` or `swish` gate; reads row-strided input and gate in place. |
