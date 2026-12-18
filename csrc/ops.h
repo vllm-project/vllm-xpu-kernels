@@ -385,7 +385,13 @@ void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
     const torch::Tensor& dst_ptrs,
     const torch::Tensor& sizes,
-    bool snapshot_src);
+    bool is_src_access_order_any);
+
+std::tuple<int64_t, int64_t> memcpy_batch_async(
+    const torch::Tensor& dst_ptrs,
+    const torch::Tensor& src_ptrs,
+    const torch::Tensor& sizes,
+    int64_t src_access_order);
 
 void hisparse_resolve_residency(
     const torch::Tensor& host_cache,

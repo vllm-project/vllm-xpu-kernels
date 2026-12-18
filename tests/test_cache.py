@@ -194,6 +194,9 @@ MINI_PYTEST_PARAMS = {
     "test_swap_blocks_batch_h2d_registered_partial": {
         "device": ["xpu:0"],
     },
+    "test_swap_blocks_batch_d2h_registered_partial": {
+        "device": ["xpu:0"],
+    },
     "test_gather_and_maybe_dequant_cache_mla": {
         "block_size": [8],
         "num_blocks": [8],
@@ -1404,7 +1407,9 @@ def test_swap_blocks_batch(
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
-    """Verify staging buffer protects against caller mutation for H2D batch."""
+    """Verify staging buffer protects against caller mutation for pageable
+    H2D batches."""
+    torch.xpu.set_device(device)
     num_mappings = 16
     num_heads = 8
     head_size = 8
@@ -1419,11 +1424,11 @@ def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
     dst_blocks = random.sample(range(num_blocks), num_mappings)
     block_mapping = list(zip(src_blocks, dst_blocks))
 
-    # Source: pinned CPU memory
-    src_key, src_val = create_kv_caches_with_pinned(num_blocks, block_size, 1,
+    # Source: pageable CPU memory (staged by swap_blocks_batch)
+    src_key, src_val = create_kv_caches_with_random(num_blocks, block_size, 1,
                                                     num_heads, head_size,
                                                     "auto", dtype, seed, "cpu")
-    assert src_key[0].is_pinned()
+    assert not src_key[0].is_pinned()
 
     # Destination: XPU
     dst_key, dst_val = create_kv_caches_with_random(num_blocks, block_size, 1,
@@ -1463,9 +1468,9 @@ def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
-    """With snapshot_src=False, H2D from pinned memory reads the source in
-    stream order: it must see a non-blocking D2H copy into the same pinned
-    buffer that was queued just before it."""
+    """H2D from pinned memory reads the source in stream order: it must see
+    a non-blocking D2H copy into the same pinned buffer that was queued just
+    before it."""
     torch.xpu.set_device(device)
 
     n_blocks = 32
@@ -1500,7 +1505,7 @@ def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
             c = torch.mm(c, b)
         src.fill_(value + t)
         host.copy_(src, non_blocking=True)
-        ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+        ops.swap_blocks_batch(sp, dp, sz)
         torch.xpu.synchronize(device)
         assert torch.all(dst == value + t), (
             f"trial {t}: H2D copy did not see the preceding D2H copy")
@@ -1510,14 +1515,10 @@ def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
     """Host memory registered with xpu_host_register is reported by SYCL as
-    usm::alloc::unknown, not USM host. With snapshot_src=False it must still
-    be copied directly, in stream order: the H2D copy must see a D2H copy
-    into the same registered range that was queued just before it. The order
-    comes from the in-order queue, not from timing.
-
-    Negative control: with snapshot_src=True the source is snapshotted at
-    call time, while the D2H copy still waits behind other work, so the
-    poison arrives. That shows the test tells the two paths apart."""
+    usm::alloc::unknown, not USM host. swap_blocks_batch must still copy it
+    directly, in stream order: the H2D copy must see a D2H copy into the
+    same registered range that was queued just before it. The order comes
+    from the in-order queue, not from timing."""
     torch.xpu.set_device(device)
 
     n_blocks = 32
@@ -1547,7 +1548,7 @@ def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
             h2d = _build_batch_args(host.view(n_blocks, block_elems),
                                     dst.view(n_blocks, block_elems),
                                     mapping, block_bytes)
-            for snapshot in (False, True):
+            for order_any in (False, True):
                 for t in range(trials):
                     host.fill_(poison)
                     dst.fill_(0.0)
@@ -1559,27 +1560,27 @@ def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
                         c = torch.mm(c, b)
                     src.fill_(value + t)
                     ops.swap_blocks_batch(*d2h)
-                    ops.swap_blocks_batch(*h2d, snapshot_src=snapshot)
+                    ops.swap_blocks_batch(*h2d,
+                                          is_src_access_order_any=order_any)
                     torch.xpu.synchronize(device)
                     got = ("value" if torch.all(dst == value + t) else
                            "poison" if torch.all(dst == poison) else "mixed")
-                    seen[snapshot].append(got)
+                    seen[order_any].append(got)
         finally:
             assert ops.xpu_host_unregister(host.data_ptr())
             del host
 
-    assert seen[False] == ["value"] * trials, (
-        f"snapshot_src=False: {seen[False]}; the registered source was not "
-        "read in stream order")
-    assert "poison" in seen[True], (
-        f"snapshot_src=True: {seen[True]}; the staged copy never ran ahead "
-        "of the D2H copy, so this test cannot tell staged from direct")
+    for order_any in (False, True):
+        assert seen[order_any] == ["value"] * trials, (
+            f"is_src_access_order_any={order_any}: {seen[order_any]}; "
+            "the registered source was not read in stream order")
 
 
-# Source spans (offset, size) in bytes, given the range size R and a block
+# Host spans (offset, size) in bytes, given the range size R and a block
 # size B, inside a 3R-byte mmap whose middle third [R, 2R) is registered.
 # "direct": every span lies wholly inside the registered range. "staged": at
-# least one span reaches outside it, so the whole batch must be staged.
+# least one span reaches outside it, so the whole batch must be staged (H2D)
+# or copied synchronously (D2H).
 _REG_PARTIAL_CASES = {
     # Whole range, and the first and last block: both edges inclusive.
     "whole": ("direct", lambda R, B: [(R, R)]),
@@ -1590,7 +1591,8 @@ _REG_PARTIAL_CASES = {
     "before_start": ("staged", lambda R, B: [(R - 1, B)]),
     # Covers the range and one byte on each side.
     "superset": ("staged", lambda R, B: [(R - 1, R + 2)]),
-    # One partly covered source stages the whole batch.
+    # One partly covered source: the partly covered span is staged while the
+    # wholly covered spans can still copy directly.
     "mixed_batch": ("staged",
                     lambda R, B: [(R, B), (R + B, B), (2 * R - B, B + 1)]),
     # Control: pageable, never registered.
@@ -1603,17 +1605,17 @@ _REG_PARTIAL_CASES = {
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_registered_partial(device: str,
                                                   case: str) -> None:
-    """With snapshot_src=False, a source counts as registered only if all of
-    it lies inside one xpu_host_register'd range. A source only partly
-    covered must be staged (snapshot at call time), and so must the rest of
-    its batch.
+    """A source counts as registered only if all of it lies inside one
+    xpu_host_register'd range. Any source only partly covered must be staged
+    (snapshot at call time).
 
     Staged vs direct is read from the data, with the copy queued behind
     other work. "direct": a D2H copy into the same spans, queued just before
     the call, must be what arrives in every trial (stream order; a snapshot
     at call time would hold the old bytes). "staged": the CPU rewrites the
     source right after the call, which the staged path allows, and every
-    trial must deliver the old bytes."""
+    trial must deliver the old bytes for every span extending outside the
+    registered range."""
     torch.xpu.set_device(device)
 
     block = 1 << 16
@@ -1635,10 +1637,12 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
             spans = spans_of(reg, block)
             total = sum(size for _, size in spans)
             dst = torch.empty(total, device=device, dtype=torch.uint8)
-            src_ptrs, dst_ptrs, offset = [], [], 0
+            src_ptrs, dst_ptrs, outside_slices, offset = [], [], [], 0
             for off, size in spans:
                 src_ptrs.append(base + off)
                 dst_ptrs.append(dst.data_ptr() + offset)
+                if off < reg or off + size > 2 * reg:
+                    outside_slices.append((offset, offset + size))
                 offset += size
             sp = torch.tensor(np.array(src_ptrs, dtype=np.uint64))
             dp = torch.tensor(np.array(dst_ptrs, dtype=np.uint64))
@@ -1660,13 +1664,15 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
                     c = torch.mm(c, b)
                 if expect == "direct":
                     ops.swap_blocks_batch(*produce)
-                    ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+                    ops.swap_blocks_batch(sp, dp, sz)
                 else:
-                    ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+                    ops.swap_blocks_batch(sp, dp, sz)
                     host.fill_(new)
                 torch.xpu.synchronize(device)
                 seen_new += bool(torch.all(dst == new))
-                seen_old += bool(torch.all(dst == old))
+                seen_old += all(
+                    bool(torch.all(dst[s:e] == old))
+                    for s, e in outside_slices)
         finally:
             assert ops.xpu_host_unregister(base + reg)
             del host
@@ -1681,6 +1687,259 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
             f"{case}: {trials - seen_new} of {trials} trials missed the "
             "preceding D2H copy; a source wholly inside the registered range "
             "was not read in stream order")
+
+
+def _u64(values: list[int]) -> torch.Tensor:
+    return torch.tensor(np.array(values, dtype=np.uint64))
+
+
+def _busy(device: str) -> None:
+    a = torch.randn(4096, 4096, device=device)
+    for _ in range(12):
+        a = torch.mm(a, a)
+
+
+@pytest.mark.parametrize("case", list(_REG_PARTIAL_CASES))
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_d2h_registered_partial(device: str,
+                                                  case: str) -> None:
+    """A D2H batch is asynchronous only if every destination lies inside one
+    xpu_host_register'd range; otherwise it is copied synchronously, so the
+    data is in place when the call returns even with the queue busy.
+    "direct" cases must be asynchronous in at least one trial, which shows
+    the test tells the two paths apart."""
+    torch.xpu.set_device(device)
+    block, reg, trials = 1 << 16, 16 << 16, 8
+    expect, spans_of = _REG_PARTIAL_CASES[case]
+    spans = spans_of(reg, block)
+    total = sum(size for _, size in spans)
+    src = torch.full((total, ), 7, device=device, dtype=torch.uint8)
+    offsets = np.cumsum([0] + [size for _, size in spans])[:-1].tolist()
+
+    with mmap.mmap(-1, 3 * reg) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = host.data_ptr()
+        assert ops.xpu_host_register(base + reg, reg)
+        try:
+            args = (_u64([src.data_ptr() + o for o in offsets]),
+                    _u64([base + off for off, _ in spans]),
+                    _u64([size for _, size in spans]))
+            dst = [host[off:off + size] for off, size in spans]
+            ready_at_return = 0
+            for _ in range(trials):
+                host.fill_(3)
+                _busy(device)
+                ops.swap_blocks_batch(*args)
+                ready_at_return += all(bool(torch.all(d == 7)) for d in dst)
+                torch.xpu.synchronize(device)
+                assert all(bool(torch.all(d == 7)) for d in dst)
+        finally:
+            assert ops.xpu_host_unregister(base + reg)
+            del host, dst
+
+    if expect == "staged":
+        assert ready_at_return == trials, (
+            f"{case}: a destination outside the registered range was "
+            "copied asynchronously")
+    else:
+        assert ready_at_return < trials, (
+            f"{case}: destinations inside the registered range were never "
+            "copied asynchronously")
+
+
+@pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPUs")
+@torch.inference_mode()
+def test_swap_blocks_batch_registered_other_device() -> None:
+    """A range registered for xpu:0 is not pinned for copies on xpu:1, where
+    Level Zero rejects any DMA to/from it: both H2D and D2H must be staged."""
+    size, trials = 1 << 20, 8
+    with mmap.mmap(-1, size) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        torch.xpu.set_device("xpu:0")
+        assert ops.xpu_host_register(host.data_ptr(), size)
+        try:
+            torch.xpu.set_device("xpu:1")
+            dev = torch.empty(size, device="xpu:1", dtype=torch.uint8)
+            h2d = (_u64([host.data_ptr()]), _u64([dev.data_ptr()]),
+                   _u64([size]))
+            d2h = (_u64([dev.data_ptr()]), _u64([host.data_ptr()]),
+                   _u64([size]))
+            for _ in range(trials):
+                host.fill_(7)
+                _busy("xpu:1")
+                ops.swap_blocks_batch(*h2d)
+                host.fill_(5)
+                torch.xpu.synchronize("xpu:1")
+                assert torch.all(dev == 7), "H2D source was not staged"
+
+                dev.fill_(9)
+                host.fill_(0)
+                _busy("xpu:1")
+                ops.swap_blocks_batch(*d2h)
+                assert torch.all(host == 9), "D2H destination was not staged"
+        finally:
+            torch.xpu.synchronize("xpu:1")
+            assert ops.xpu_host_unregister(host.data_ptr())
+            del host
+
+
+_STREAM, _DURING_API_CALL, _ANY = 1, 2, 3
+
+
+@pytest.mark.parametrize("order", [_STREAM, _DURING_API_CALL, _ANY])
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async_copies(device: str, order: int) -> None:
+    """One batch mixing H2D from registered memory, D2H to pinned memory
+    and D2D."""
+    torch.xpu.set_device(device)
+    size = 1 << 20
+    expected = torch.randint(0, 256, (3, size), dtype=torch.uint8)
+    with mmap.mmap(-1, size) as region:
+        registered = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        assert ops.xpu_host_register(registered.data_ptr(), size)
+        try:
+            registered.copy_(expected[0])
+            pinned = torch.zeros(size, dtype=torch.uint8, pin_memory=True)
+            dev = torch.zeros((3, size), dtype=torch.uint8, device=device)
+            dev[1] = expected[1].to(device)
+            dev[2] = expected[2].to(device)
+            d2d_dst = torch.zeros(size, dtype=torch.uint8, device=device)
+            result = ops.memcpy_batch_async(
+                _u64([dev[0].data_ptr(), pinned.data_ptr(),
+                      d2d_dst.data_ptr()]),
+                _u64([registered.data_ptr(), dev[1].data_ptr(),
+                      dev[2].data_ptr()]),
+                _u64([size] * 3), order)
+            torch.xpu.synchronize()
+            assert result == (0, 0)
+            assert torch.equal(dev[0].cpu(), expected[0])
+            assert torch.equal(pinned, expected[1])
+            assert torch.equal(d2d_dst.cpu(), expected[2])
+        finally:
+            torch.xpu.synchronize()
+            assert ops.xpu_host_unregister(registered.data_ptr())
+            del registered
+
+
+@pytest.mark.parametrize("order", [_STREAM, _ANY])
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async_pageable(device: str, order: int) -> None:
+    """Pageable sources, including ones only partly inside a registered
+    range, are read during the call; a pageable destination is written
+    before the call returns, after the work queued before it."""
+    torch.xpu.set_device(device)
+    size, trials = 1 << 20, 8
+    stored, overwritten = 2, 3
+    with mmap.mmap(-1, 2 * size) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        assert ops.xpu_host_register(host.data_ptr(), size)
+        try:
+            partly_registered = host[size // 2:size // 2 + size]
+            pageable = torch.empty(size, dtype=torch.uint8)
+            src = torch.empty(size, dtype=torch.uint8, device=device)
+            dst = torch.empty((2, size), dtype=torch.uint8, device=device)
+            for _ in range(trials):
+                host.fill_(stored)
+                pageable.fill_(stored)
+                _busy(device)
+                assert ops.memcpy_batch_async(
+                    _u64([dst[0].data_ptr(), dst[1].data_ptr()]),
+                    _u64([pageable.data_ptr(),
+                          partly_registered.data_ptr()]),
+                    _u64([size] * 2), order) == (0, 0)
+                host.fill_(overwritten)
+                pageable.fill_(overwritten)
+                _busy(device)
+                src.fill_(stored + 2)
+                assert ops.memcpy_batch_async(_u64([pageable.data_ptr()]),
+                                              _u64([src.data_ptr()]),
+                                              _u64([size]), order) == (0, 0)
+                assert torch.all(pageable == stored + 2)
+                torch.xpu.synchronize()
+                assert torch.all(dst == stored)
+        finally:
+            torch.xpu.synchronize()
+            assert ops.xpu_host_unregister(host.data_ptr())
+            del host, partly_registered
+
+
+@torch.inference_mode()
+def test_memcpy_batch_async_rejects_invalid_order() -> None:
+    torch.xpu.set_device("xpu:0")
+    src = torch.ones(16, dtype=torch.uint8, device="xpu:0")
+    dst = torch.zeros_like(src)
+    args = (_u64([dst.data_ptr()]), _u64([src.data_ptr()]), _u64([16]))
+    for order in (0, 4):
+        assert ops.memcpy_batch_async(*args, order) == (1, 0)
+    torch.xpu.synchronize()
+    assert torch.all(dst == 0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async_source_access_order(device: str) -> None:
+    """STREAM reads a registered source after the D2H queued before it on the
+    same stream; DURING_API_CALL reads it during the call, before that D2H.
+    """
+    torch.xpu.set_device(device)
+    size, trials = 1 << 20, 8
+    stale, stored = 1, 2
+    src = torch.full((size, ), stored, dtype=torch.uint8, device=device)
+    dst = torch.empty_like(src)
+    with mmap.mmap(-1, size) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        assert ops.xpu_host_register(host.data_ptr(), size)
+        try:
+            to_host = (_u64([host.data_ptr()]), _u64([src.data_ptr()]),
+                       _u64([size]))
+            to_dev = (_u64([dst.data_ptr()]), _u64([host.data_ptr()]),
+                      _u64([size]))
+            for order, expected in ((_STREAM, stored),
+                                    (_DURING_API_CALL, stale)):
+                for _ in range(trials):
+                    host.fill_(stale)
+                    _busy(device)
+                    assert ops.memcpy_batch_async(*to_host) == (0, 0)
+                    assert ops.memcpy_batch_async(*to_dev, order) == (0, 0)
+                    torch.xpu.synchronize()
+                    assert torch.all(dst == expected), order
+        finally:
+            torch.xpu.synchronize()
+            assert ops.xpu_host_unregister(host.data_ptr())
+            del host
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async_null_and_pageable_roundtrip(device: str) -> None:
+    """Null pointers with nonzero sizes return (INVALID_VALUE, fail_idx),
+    zero-sized null entries are ignored, and D2H->H2D through the same
+    pageable host buffer in one batch preserves batch order."""
+    torch.xpu.set_device(device)
+    size = 1 << 16
+    dev_src = torch.randint(0, 256, (size, ), dtype=torch.uint8, device=device)
+    dev_dst = torch.zeros_like(dev_src)
+    pageable = torch.zeros(size, dtype=torch.uint8)
+
+    # Zero-sized null entry is skipped; nonzero null src/dst fails with index.
+    assert ops.memcpy_batch_async(_u64([0]), _u64([0]), _u64([0])) == (0, 0)
+    assert ops.memcpy_batch_async(_u64([dev_dst.data_ptr(), 0]),
+                                  _u64([pageable.data_ptr(),
+                                        dev_src.data_ptr()]),
+                                  _u64([0, size])) == (1, 1)
+    assert ops.memcpy_batch_async(_u64([dev_dst.data_ptr()]), _u64([0]),
+                                  _u64([size])) == (1, 0)
+
+    # D2H to pageable host followed by H2D from the same buffer in one batch.
+    assert ops.memcpy_batch_async(
+        _u64([pageable.data_ptr(), dev_dst.data_ptr()]),
+        _u64([dev_src.data_ptr(), pageable.data_ptr()]),
+        _u64([size, size])) == (0, 0)
+    torch.xpu.synchronize()
+    assert torch.equal(dev_dst.cpu(), dev_src.cpu())
 
 
 @pytest.mark.skipif(torch.xpu.device_count() < 2,

@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
-"""H2D swap_blocks_batch: staged vs direct copy from pinned host memory.
+"""H2D swap_blocks_batch throughput across host memory source classes.
 
 Sources, one host pool per run:
   registered  shared mmap page-locked with xpu_host_register (the vLLM XPU
-              KV-offload pool on /dev/shm); SYCL reports it as "unknown"
-  pinned      torch pin_memory tensor (USM host)
-  pageable    the same mmap, not registered: always staged, in both
-              columns (baseline; checks the fallback)
-
-Providers: snapshot_src=True (staged: host memcpy into a pinned staging
-buffer, then DMA) and snapshot_src=False (direct DMA from the source).
+              KV-offload pool on /dev/shm); direct DMA
+  pinned      torch pin_memory tensor (USM host); direct DMA
+  pageable    the same mmap, not registered; staged fallback baseline
 
 Per (source, block size, blocks per batch) it reports the median over
 --iters of:
@@ -84,13 +80,12 @@ def batch_args(pool: HostPool, dst: torch.Tensor, block: int, n: int,
             torch.from_numpy(sizes))
 
 
-def run_one(args3, snapshot_src: bool, iters: int,
-            warmup: int) -> tuple[float, float]:
+def run_one(args3, iters: int, warmup: int) -> tuple[float, float]:
     call, e2e = [], []
     for i in range(warmup + iters):
         torch.xpu.synchronize()
         t0 = time.perf_counter()
-        ops.swap_blocks_batch(*args3, snapshot_src=snapshot_src)
+        ops.swap_blocks_batch(*args3)
         t1 = time.perf_counter()
         torch.xpu.synchronize()
         t2 = time.perf_counter()
@@ -127,8 +122,7 @@ def main() -> None:
     print(f"device {torch.xpu.get_device_name(args.device)}, "
           f"torch {torch.__version__}, pool {args.pool_gib} GiB")
     hdr = (f"{'source':<11}{'block':>8}{'n':>6}{'MiB':>9}  "
-           f"{'staged call/e2e us':>22}{'GB/s':>7}  "
-           f"{'direct call/e2e us':>22}{'GB/s':>7}  {'e2e x':>6}")
+           f"{'call/e2e us':>22}{'GB/s':>7}")
     print(hdr)
     print("-" * len(hdr))
     with torch.inference_mode():
@@ -141,17 +135,11 @@ def main() -> None:
                     for n in args.blocks:
                         a3 = batch_args(pool, dst, block, n, seed=n + kib)
                         nbytes = block * n
-                        s_call, s_e2e = run_one(a3, True, args.iters,
-                                                args.warmup)
-                        d_call, d_e2e = run_one(a3, False, args.iters,
-                                                args.warmup)
+                        call_us, e2e_us = run_one(a3, args.iters, args.warmup)
                         print(f"{source:<11}{kib:>6}Ki{n:>6}"
                               f"{nbytes / (1 << 20):>9.1f}  "
-                              f"{s_call:>10.0f} /{s_e2e:>10.0f}"
-                              f"{nbytes / s_e2e / 1e3:>7.2f}  "
-                              f"{d_call:>10.0f} /{d_e2e:>10.0f}"
-                              f"{nbytes / d_e2e / 1e3:>7.2f}  "
-                              f"{s_e2e / d_e2e:>6.2f}")
+                              f"{call_us:>10.0f} /{e2e_us:>10.0f}"
+                              f"{nbytes / e2e_us / 1e3:>7.2f}")
             finally:
                 pool.close()
 

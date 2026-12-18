@@ -2335,37 +2335,75 @@ void swap_blocks(
   return;
 }
 
+namespace {
+
+void validate_batch_copy_args(
+    const torch::Tensor& dst_ptrs,
+    const torch::Tensor& src_ptrs,
+    const torch::Tensor& sizes) {
+  for (const auto* t : {&dst_ptrs, &src_ptrs, &sizes}) {
+    TORCH_CHECK(
+        t->device().is_cpu() && t->dtype() == torch::kUInt64 &&
+            t->is_contiguous() && t->numel() == sizes.numel(),
+        "dst_ptrs, src_ptrs and sizes must be contiguous CPU uint64 tensors "
+        "of equal length");
+  }
+}
+
+}  // namespace
+
 /**
  * @brief Batch version of swap_blocks: copies N independent (src, dst, size)
  *        triples in a single call, amortising per-copy overhead.
  *
  * Thin wrapper that validates the CPU tensor inputs and delegates to
- * vllm::xpu::xpuAsyncMemcpyBatch for the actual copy logic.
+ * vllm::xpu::xpuMemcpyBatchAsync for the actual copy logic.
  */
 void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
     const torch::Tensor& dst_ptrs,
     const torch::Tensor& sizes,
-    bool snapshot_src) {
-  TORCH_CHECK(src_ptrs.device().is_cpu(), "src_ptrs must be on CPU");
-  TORCH_CHECK(dst_ptrs.device().is_cpu(), "dst_ptrs must be on CPU");
-  TORCH_CHECK(sizes.device().is_cpu(), "sizes must be on CPU");
-  TORCH_CHECK(src_ptrs.dtype() == torch::kUInt64, "src_ptrs must be uint64");
-  TORCH_CHECK(dst_ptrs.dtype() == torch::kUInt64, "dst_ptrs must be uint64");
-  TORCH_CHECK(sizes.dtype() == torch::kUInt64, "sizes must be uint64");
-
-  const int64_t n = src_ptrs.size(0);
-  TORCH_CHECK(dst_ptrs.size(0) == n, "dst_ptrs length must match src_ptrs");
-  TORCH_CHECK(sizes.size(0) == n, "sizes length must match src_ptrs");
-
+    bool is_src_access_order_any) {
+  validate_batch_copy_args(dst_ptrs, src_ptrs, sizes);
+  const int64_t n = sizes.numel();
   if (n == 0) return;
 
-  vllm::xpu::xpuAsyncMemcpyBatch(
-      src_ptrs.data_ptr<uint64_t>(),
+  int64_t fail_idx = 0;
+  const int64_t order = is_src_access_order_any
+                            ? vllm::xpu::kSrcAccessOrderAny
+                            : vllm::xpu::kSrcAccessOrderStream;
+  const int64_t err = vllm::xpu::xpuMemcpyBatchAsync(
       dst_ptrs.data_ptr<uint64_t>(),
+      src_ptrs.data_ptr<uint64_t>(),
       sizes.data_ptr<uint64_t>(),
       n,
-      snapshot_src);
+      order,
+      fail_idx,
+      /*infer_device=*/true);
+  TORCH_CHECK(
+      err == vllm::xpu::kMemcpySuccess,
+      "swap_blocks_batch failed at index ",
+      fail_idx,
+      " (err=",
+      err,
+      ")");
+}
+
+std::tuple<int64_t, int64_t> memcpy_batch_async(
+    const torch::Tensor& dst_ptrs,
+    const torch::Tensor& src_ptrs,
+    const torch::Tensor& sizes,
+    int64_t src_access_order) {
+  validate_batch_copy_args(dst_ptrs, src_ptrs, sizes);
+  int64_t fail_idx = 0;
+  int64_t err = vllm::xpu::xpuMemcpyBatchAsync(
+      dst_ptrs.data_ptr<uint64_t>(),
+      src_ptrs.data_ptr<uint64_t>(),
+      sizes.data_ptr<uint64_t>(),
+      sizes.numel(),
+      src_access_order,
+      fail_idx);
+  return {err, fail_idx};
 }
 
 namespace vllm {
