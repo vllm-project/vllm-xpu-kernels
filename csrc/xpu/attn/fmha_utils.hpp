@@ -94,15 +94,33 @@ struct chunk_policy_head128 {
   using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
 #endif
 #ifdef VLLM_XPU_ENABLE_XE3P
-  using ShapeQK = Shape<_512, _64, _64>;
-  using ShapePV = Shape<_512, _64, _64>;
-  using ShapeOut = Shape<_512, _128>;
-  using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
+  using ShapeQK = Shape<_256, _64, _64>;
+  using ShapePV = Shape<_256, _64, _64>;
+  using ShapeOut = Shape<_256, _128>;
+  using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
+
+  // Non-causal tile for long K/V, picked per launch by long_kv_tile().
+  using ShapeQK_LongKV = Shape<_512, _64, _64>;
+  using ShapePV_LongKV = Shape<_512, _64, _64>;
+  using ShapeOut_LongKV = Shape<_512, _128>;
+  using SubgroupLayoutQK_LongKV = Layout<Shape<_32, _1, _1>>;
 
   using ShapeQK_Causal = Shape<_256, _64, _64>;
   using ShapePV_Causal = Shape<_256, _64, _64>;
   using ShapeOut_Causal = Shape<_256, _128>;
   using SubgroupLayoutQK_Causal = Layout<Shape<_16, _1, _1>>;
+
+  // Causal tiles picked per launch by causal_tile_rows(): 128 rows.
+  using ShapeQK_CausalMidQ = Shape<_128, _64, _64>;
+  using ShapePV_CausalMidQ = Shape<_128, _64, _64>;
+  using ShapeOut_CausalMidQ = Shape<_128, _128>;
+  using SubgroupLayoutQK_CausalMidQ = Layout<Shape<_8, _1, _1>>;
+
+  // 64 rows of 8 subgroups x 8 rows on 32-key K tiles.
+  using ShapeQK_CausalSmallQ = Shape<_64, _32, _64>;
+  using ShapePV_CausalSmallQ = Shape<_64, _64, _32>;
+  using ShapeOut_CausalSmallQ = Shape<_64, _128>;
+  using SubgroupLayoutQK_CausalSmallQ = Layout<Shape<_8, _1, _1>>;
 #endif
 };
 
@@ -126,6 +144,15 @@ struct chunk_policy_head256 {
   using ShapePV_Causal = Shape<_128, _64, _16>;
   using ShapeOut_Causal = Shape<_128, _256>;
   using SubgroupLayoutQK_Causal = Layout<Shape<_8, _1, _1>>;
+
+  // Causal tile for short queries (rule in policy_dispatch_impl).
+  using ShapeQK_CausalSmallQ = Shape<_64, _16, _64>;
+  using ShapePV_CausalSmallQ = Shape<_64, _64, _16>;
+  using ShapeOut_CausalSmallQ = Shape<_64, _256>;
+  using SubgroupLayoutQK_CausalSmallQ = Layout<Shape<_4, _1, _1>>;
+
+  // Causal tiles may pack GQA query heads (rule in policy_dispatch_impl).
+  static constexpr bool GqaFusion = true;
 #else
   using ShapeQK = Shape<_256, _32, _32>;
   using ShapePV = Shape<_256, _32, _32>;
@@ -137,7 +164,7 @@ struct chunk_policy_head256 {
 struct chunk_policy_head512 {
   using ShapeQK = Shape<_256, _32, _32>;
   using ShapePV = Shape<_256, _32, _32>;
-  using ShapeOut = Shape<_256, _256>;
+  using ShapeOut = Shape<_256, _512>;
   using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
 };
 
@@ -181,6 +208,7 @@ struct fp8_chunk_policy_head256 {
   using ShapeOut = Shape<_256, _256>;
   using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
 
+  // Causal tile for short queries (rule in fp8_policy_dispatch_impl).
   using ShapeQK_CausalSmallQ = Shape<_64, _32, _128>;
   using ShapePV_CausalSmallQ = Shape<_64, _64, _32>;
   using ShapeOut_CausalSmallQ = Shape<_64, _256>;
@@ -270,7 +298,7 @@ struct chunk_policy_head256_b16 {
 struct chunk_policy_head512_b16 {
   using ShapeQK = Shape<_256, _16, _32>;
   using ShapePV = Shape<_256, _32, _16>;
-  using ShapeOut = Shape<_256, _256>;
+  using ShapeOut = Shape<_256, _512>;
   using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
 };
 

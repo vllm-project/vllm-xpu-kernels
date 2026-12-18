@@ -76,9 +76,6 @@ void cutlass_chunk_prefill_interface(
 #ifdef VLLM_XPU_ENABLE_XE3P
   else if (force_xe3p || vllm::xpu::is_xe3p_arch()) {
     TORCH_CHECK(
-        !bidir_range.has_value(),
-        "bidir_range is only supported by the XE2 chunk prefill kernel");
-    TORCH_CHECK(
         !dynamic_causal.has_value(),
         "dynamic_causal is not supported by the XE3P attention kernel");
     // Use XE3 cutlass kernel
@@ -106,7 +103,9 @@ void cutlass_chunk_prefill_interface(
         is_local,
         is_sink,
         softmax_lse,
-        is_prefill);
+        is_prefill,
+        bidir_range,
+        bidir_clamp);
   }
 #endif
   else {
@@ -144,9 +143,26 @@ void cutlass_paged_decode_interface(
     std::optional<const at::Tensor>& is_prefill,
     std::optional<at::Tensor>& splits_per_seq,
     std::optional<at::Tensor>& work_list,
-    std::optional<at::Tensor>& softmax_lse) {
+    std::optional<at::Tensor>& softmax_lse,
+    int spec_q_len,
+    int num_sink_tokens,
+    bool split_seq_major,
+    const at::Tensor* q_prepacked) {
   const bool force_xe3p = vllm::xpu::force_xe3p_kernel();
   if (!force_xe3p && (vllm::xpu::is_xe2_arch() || vllm::xpu::is_xe3_arch())) {
+    TORCH_CHECK(
+        spec_q_len == 1,
+        "Packed speculative decode is only supported by the XE3 kernel.");
+    TORCH_CHECK(
+        num_sink_tokens == 0,
+        "num_sink_tokens > 0 is only supported by the XE3 paged decode "
+        "kernel.");
+    if (split_seq_major) {
+      TORCH_WARN_ONCE(
+          "split_seq_major is only implemented by the XE3P paged decode "
+          "kernel (CRI / NVL_P); it is ignored on this device and the "
+          "default split-major order is used.");
+    }
 #ifdef VLLM_XPU_ENABLE_XE2
     // Use XE2 cutlass kernel (also used as WA for XE3/XE3P)
     vllm::xpu::xe2::cutlass_paged_decode_xe2(
@@ -214,10 +230,64 @@ void cutlass_paged_decode_interface(
         is_prefill,
         splits_per_seq,
         work_list,
-        softmax_lse);
+        softmax_lse,
+        spec_q_len,
+        num_sink_tokens,
+        split_seq_major,
+        q_prepacked);
   }
 #endif
   else {
     TORCH_CHECK(false, "Only XE2/XE3 cutlass kernel is supported currently.");
   }
+}
+
+bool paged_decode_uses_q32_q64_tile(
+    const at::Tensor& query,
+    const at::Tensor& key_cache,
+    int max_seqlen_k,
+    bool is_local,
+    bool is_sink,
+    int spec_q_len,
+    int batch_size) {
+#ifdef VLLM_XPU_ENABLE_XE3P
+  if (vllm::xpu::force_xe3p_kernel() ||
+      vllm::xpu::is_xe3p_arch(query.device().index())) {
+    return vllm::xpu::xe3::paged_decode_uses_q32_q64_tile(
+        query,
+        key_cache,
+        max_seqlen_k,
+        /*is_causal=*/false,
+        is_local,
+        is_sink,
+        spec_q_len,
+        batch_size);
+  }
+#endif
+  return false;
+}
+
+int paged_decode_tile_rows(
+    const at::Tensor& query,
+    const at::Tensor& key_cache,
+    int max_seqlen_k,
+    bool is_local,
+    bool is_sink,
+    int spec_q_len,
+    int batch_size) {
+#ifdef VLLM_XPU_ENABLE_XE3P
+  if (vllm::xpu::force_xe3p_kernel() ||
+      vllm::xpu::is_xe3p_arch(query.device().index())) {
+    return vllm::xpu::xe3::paged_decode_tile_rows(
+        query,
+        key_cache,
+        max_seqlen_k,
+        /*is_causal=*/false,
+        is_local,
+        is_sink,
+        spec_q_len,
+        batch_size);
+  }
+#endif
+  return 0;
 }

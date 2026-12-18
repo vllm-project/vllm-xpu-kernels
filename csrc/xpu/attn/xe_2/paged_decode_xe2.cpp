@@ -183,7 +183,7 @@ void cutlass_paged_decode_impl(
       value_cache.data_ptr(),
       out.data_ptr(),
       temp_out.data_ptr(),
-      softmax_lse_accum.data_ptr(),
+      softmax_lse_accum.defined() ? softmax_lse_accum.data_ptr() : nullptr,
       block_table.data_ptr(),
       cu_seqlens_q.data_ptr(),
       cu_seqlens_k.data_ptr(),

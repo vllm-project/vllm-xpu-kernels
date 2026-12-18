@@ -53,14 +53,48 @@ using decode_policy_q8_h512_p64 = decode_policy_qpacked_head<_8, _512, _64>;
 using decode_policy_q16_h64_p64 = decode_policy_qpacked_head<_16, _64, _64>;
 using decode_policy_q16_h96_p64 = decode_policy_qpacked_head<_16, _96, _64>;
 using decode_policy_q16_h128_p64 = decode_policy_qpacked_head<_16, _128, _64>;
+// head_dim 128, 17..32 rows per KV head (packed speculative decode, e.g.
+// q_len 3..4 x GQA 8): one 32-row work-group reads each K/V tile once for all
+// rows instead of two 16-row work-groups each streaming it. Subgroups are 4 (Q
+// rows) x 2 (KV slices), so each keeps an 8 x 128 accumulator and cross-SG
+// reduction SLM stays at 8 SGs x 8 x 128 x 4 B = 32 KB (both 16-bit Q and full
+// fp8).
+struct decode_policy_q32_h128_p64 : decode_policy_qpacked_head<_32, _128, _64> {
+  using SubgroupLayoutQK = Layout<Shape<_4, _2, _1>>;
+};
+// head_dim 128, 33..64 rows per KV head (e.g. GQA 10 x q_len 4 or GQA 8 x
+// q_len 5..8): 8 subgroups each own 8 Q rows and the full 64-wide KV tile
+// (ReduceK = 1, no cross-SG SLM reduction). Full fp8 uses it too, switching to
+// 4 subgroups of 16 Q rows on throughput-bound grids (split_q_rows); both
+// layouts keep ReduceK = 1 and 0 KB SLM.
+struct decode_policy_q64_h128_p64 : decode_policy_qpacked_head<_64, _128, _64> {
+  using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+};
 using decode_policy_q16_h192_p64 = decode_policy_qpacked_head<_16, _192, _64>;
-// head_dim 256, GQA ratio 9..16 (see paged_decode_xe3.cpp for the exceptions):
-// one 16-row work-group reads each K/V tile once for all 16 query heads, where
-// two 8-row work-groups would each stream it. Subgroups are 2 (Q rows) x 4 (KV
+// head_dim 256, more than 8 rows per KV head (GQA ratio, times spec_q_len for
+// packed speculative decode; see paged_decode_xe3.cpp for the exceptions): one
+// 16-row work-group reads each K/V tile once for 16 rows, where two 8-row
+// work-groups would each stream it. Subgroups are 2 (Q rows) x 4 (KV
 // slices), so each keeps the 8 x 256 accumulator of the 8-row policy (full
 // fp8: 2 x 2, see fp8_decode_subgroup_layout).
 struct decode_policy_q16_h256_p64 : decode_policy_qpacked_head<_16, _256, _64> {
   using SubgroupLayoutQK = Layout<Shape<_2, _4, _1>>;
+};
+// head_dim 256, 17..32 rows per KV head (packed speculative decode, e.g.
+// Qwen3.8 24/4 q_len=3..4 or Qwen3.5/3.6 16/2 q_len=3..4): one 32-row
+// work-group reads each K/V tile once instead of two 16-row work-groups
+// re-reading K/V from DRAM. Subgroups are 4 (Q rows) x 4 (KV slices) = 16 SGs
+// for 16-bit/FP8-KV (or 4 x 2 = 8 SGs for full fp8 via
+// fp8_decode_subgroup_layout_t), with per-a_tile multi-pass SLM reduction
+// keeping SLM <= 34 KiB (16-bit/FP8-KV) or <= 17 KiB (full fp8, 2 WGs/core).
+struct decode_policy_q32_h256_p64 : decode_policy_qpacked_head<_32, _256, _64> {
+  using SubgroupLayoutQK = Layout<Shape<_4, _4, _1>>;
+};
+// head_dim 256, 33..64 rows per KV head (q_len 5..8 x GQA 8): 8 subgroups each
+// own 8 Q rows and the whole 64-wide KV tile (ReduceK = 1, no cross-SG SLM
+// reduction), keeping the 8 x 256 accumulator of the 8-row policy.
+struct decode_policy_q64_h256_p64 : decode_policy_qpacked_head<_64, _256, _64> {
+  using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
 };
 using decode_policy_q16_h512_p64 = decode_policy_qpacked_head<_16, _512, _64>;
 using decode_policy_q8_h576_p64 = decode_policy_qpacked_head<_8, _576, _64>;
@@ -172,6 +206,21 @@ struct paged_decode_args_t {
   // pass), otherwise by the ReduceSplitK kernel.
   float* softmax_lse = nullptr;
   int lse_stride = 0;  // stride along the head dim (= total_seqlen_q)
+  // Packed speculative decode (see DecodeFwdMainloop::Arguments). 1 = off.
+  int spec_q_len = 1;
+  // StreamingLLM attention-sink tokens: with a sliding window, the first
+  // num_sink_tokens KV positions stay visible as well. 0 = off.
+  int num_sink_tokens = 0;
+  // Sequence-major split grid order (see DecodeTileScheduler::Params).
+  bool split_seq_major = false;
+  // Native unpacked varlen speculative decode: query and out are
+  // [total_q, Hq_real, D] with per-request q_len from device cu_seqlens_q.
+  bool unpacked_spec_q = false;
+  int64_t o_stride_seq = 0;
+  int64_t o_stride_heads = 0;
+  // With unpacked_spec_q: query is the packed [batch, Hq * spec_q_len, D]
+  // gather of the native query (left-aligned positions, zero padding).
+  bool q_prepacked = false;
 };
 
 template <class FMHAKernel, class ReductionSplitKernel, bool isVarLen>
@@ -348,6 +397,11 @@ struct DecodeKernelLauncher {
             args.splits_per_seq,
             args.softmax_lse,
             args.lse_stride,
+            args.unpacked_spec_q,
+            args.spec_q_len,
+            args.o_stride_seq,
+            args.o_stride_heads,
+            args.q_prepacked,
         },
         {args.sm_scale,
          args.q_scale,
@@ -361,7 +415,14 @@ struct DecodeKernelLauncher {
          args.window_size_right,
          // page_stride_elements: physical stride between paged blocks in
          // seq-position units. It includes interleaved and cross-layer gaps.
-         args.page_stride_elements},
+         args.page_stride_elements,
+         args.spec_q_len,
+         args.num_heads_q / args.num_heads_k / args.spec_q_len,
+         args.num_sink_tokens,
+         args.unpacked_spec_q,
+         args.q_stride_seq,
+         args.q_stride_heads,
+         args.q_prepacked},
         {},
         hw_info,
         args.num_kv_splits};
@@ -377,8 +438,14 @@ struct DecodeKernelLauncher {
          args.window_size_left,
          static_cast<const bool*>(args.is_prefill),
          args.splits_per_seq,
+         args.work_list != nullptr && args.total_wgs > 0,
          args.softmax_lse,
-         args.lse_stride},
+         args.lse_stride,
+         args.num_sink_tokens,
+         args.unpacked_spec_q,
+         args.spec_q_len,
+         args.o_stride_seq,
+         args.o_stride_heads},
         hw_info,
         args.num_kv_splits};
 
@@ -417,9 +484,21 @@ struct DecodeKernelLauncher {
       params.scheduler.grid.z = args.total_wgs * args.num_heads_k;
     }
 
+    if (args.split_seq_major && args.work_list == nullptr) {
+      cutlass::fmha::kernel::DecodeTileScheduler::set_split_seq_major(
+          params.scheduler, args.num_heads_k);
+    }
+
     ReductionSplitKernel::initialize_workspace(
         reduce_arg, workspace.get() + workspace_size);
-    run(queue, params, reduce_params, args.num_kv_splits > 1);
+    const int64_t kv_token_stride_bytes = std::max<int64_t>(
+        args.k_stride_seq * int64_t{sizeof(ElementK)},
+        args.v_stride_seq * int64_t{sizeof(ElementV)});
+    run(queue,
+        params,
+        reduce_params,
+        args.num_kv_splits > 1,
+        kv_token_stride_bytes);
 
     return cutlass::Status::kSuccess;
   }
@@ -428,12 +507,13 @@ struct DecodeKernelLauncher {
   run(sycl::queue& queue,
       typename FMHAKernel::Params params,
       typename ReductionSplitKernel::Params reduce_params,
-      bool need_reduce) {
+      bool need_reduce,
+      int64_t kv_token_stride_bytes = 0) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
     dim3 const block = FMHAKernel::get_block_shape();
-    dim3 const grid = FMHAKernel::get_grid_shape(params);
+    dim3 grid = FMHAKernel::get_grid_shape(params);
 
     // cute::print("Launching FMHAKernel with grid: "); cute::print("%d x %d x
     // %d ", grid.x, grid.y, grid.z); cute::print("and block: ");
@@ -441,11 +521,12 @@ struct DecodeKernelLauncher {
 
     // configure smem size and carveout
     int smem_size = FMHAKernel::SharedStorageSize;
+    bool use_persistent = false;
     if constexpr (FMHAKernel::kTunedDecode) {
-      // Cap work-groups per Xe core by reserving SLM (paged_decode_tuning.h).
-      // grid.y is the number of q-tiles per KV head. Device limits are read
-      // per launch, like the host split heuristic: the queue's device can
-      // change between calls.
+      // Cap work-groups per Xe core (paged_decode_tuning.h). For eligible q8
+      // non-FP8 kernels, enforce multi-wave caps via a specialized persistent
+      // kernel (capped grid.z, zero dummy SLM) so the L1 cache is not given
+      // up to dummy SLM.
       const auto device = queue.get_device();
       const int local_mem_size = static_cast<int>(
           device.get_info<sycl::info::device::local_mem_size>());
@@ -454,21 +535,68 @@ struct DecodeKernelLauncher {
           device.get_info<
               sycl::ext::intel::info::device::gpu_subslices_per_slice>();
       constexpr int kv_tile = get<1>(typename FMHAKernel::TileShapeQK{});
-      const int max_seqlen_kv = params.kernel.shape.seq_len_kv;
+      int max_seqlen_kv = params.kernel.shape.seq_len_kv;
+      if constexpr (CollectiveMainloop::LocalMask) {
+        // A sliding window bounds the KV a work-group streams; match the
+        // host split heuristic (flash_api.cpp), which sees the same length.
+        max_seqlen_kv = static_cast<int>(std::min<int64_t>(
+            max_seqlen_kv,
+            int64_t{params.mainloop.window_size_left} + 1 +
+                params.mainloop.num_sink_tokens));
+      }
       const int kv_tiles =
           static_cast<int>((int64_t{max_seqlen_kv} + kv_tile - 1) / kv_tile);
+      const int64_t total_grid_wgs =
+          int64_t{grid.x} * int64_t{grid.y} * int64_t{grid.z};
       const int wgs_per_core = vllm::xpu::paged_decode_tuning::occupancy_cap(
           FMHAKernel::kHeadDimBucket,
           FMHAKernel::kPrecision,
           cute::ceil_div(
               kv_tiles, std::max(params.scheduler.num_kv_splits_, 1)),
-          int64_t{grid.x} * int64_t{grid.y} * int64_t{grid.z},
+          total_grid_wgs,
           num_xe_cores,
           grid.y,
-          FMHAKernel::SGPerWG::value);
-      if (wgs_per_core > 0) {
-        smem_size =
-            std::max(smem_size, (local_mem_size / wgs_per_core) & ~1023);
+          FMHAKernel::SGPerWG::value,
+          kv_token_stride_bytes);
+      const int max_wgs_per_core =
+          std::max(1, 32 / std::max(1, int{FMHAKernel::SGPerWG::value}));
+      // Compact WorkList grids have variable per-WG tile counts, so a
+      // multi-wave SLM cap amplifies ragged tail waves; skip dummy SLM
+      // whenever a WorkList grid fits inside one hardware wave.
+      const bool skip_worklist_slm =
+          params.scheduler.work_list != nullptr &&
+          total_grid_wgs <= int64_t{num_xe_cores} * max_wgs_per_core;
+      if (wgs_per_core > 0 && !skip_worklist_slm) {
+        // Token-major packed FP8-KV with Hkv <= 2 (packed_kv_prefetch) suffers
+        // strided bank conflicts if the HW dispatcher packs >4 WGs onto one
+        // Xe core without SLM; head-major (lb2hnc, lbhn2c) and 16-bit/SWA
+        // caches do not.
+        const bool is_packed_fp8kv_small_hkv =
+            FMHAKernel::kPrecision ==
+                vllm::xpu::paged_decode_tuning::Precision::kFp8KV &&
+            params.kernel.shape.num_heads_kv <= 2 &&
+            get<0>(params.kernel.dK) >=
+                2 * FMHAKernel::CollectiveMainloop::kHeadDim &&
+            get<2>(params.kernel.dK) <= get<0>(params.kernel.dK);
+        const int xy = std::max<int>(
+            1, static_cast<int>(grid.x) * static_cast<int>(grid.y));
+        const int cap_z = std::max<int>(1, (num_xe_cores * wgs_per_core) / xy);
+        if constexpr (
+            FMHAKernel::kCanSpecializePersistent && !FMHAKernel::Persistent) {
+          if (!is_packed_fp8kv_small_hkv) {
+            if (static_cast<int>(grid.z) > cap_z) {
+              params.scheduler.total_grid_z = static_cast<int>(grid.z);
+              grid.z = static_cast<uint32_t>(cap_z);
+              use_persistent = true;
+            }
+          } else {
+            smem_size =
+                std::max(smem_size, (local_mem_size / wgs_per_core) & ~1023);
+          }
+        } else {
+          smem_size =
+              std::max(smem_size, (local_mem_size / wgs_per_core) & ~1023);
+        }
       }
     }
 
@@ -485,8 +613,27 @@ struct DecodeKernelLauncher {
         intelex::maximum_registers<VLLM_GRF_SIZE>};
     compat::experimental::launch_policy policy{
         sycl_grid, sycl_block, launch_props, kernel_props};
-    compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(
-        policy, queue, params);
+    if constexpr (
+        FMHAKernel::kCanSpecializePersistent && !FMHAKernel::Persistent) {
+      if (use_persistent) {
+        using PersistentKernel = cutlass::fmha::kernel::XeFMHAFwdSplitKVKernel<
+            typename FMHAKernel::ProblemShape,
+            typename FMHAKernel::CollectiveMainloop,
+            typename FMHAKernel::CollectiveEpilogue,
+            typename FMHAKernel::TileScheduler,
+            FMHAKernel::LargeSurface,
+            true>;
+        auto p_params = PersistentKernel::from_params(params);
+        compat::experimental::launch<cutlass::device_kernel<PersistentKernel>>(
+            policy, queue, p_params);
+      } else {
+        compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(
+            policy, queue, params);
+      }
+    } else {
+      compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(
+          policy, queue, params);
+    }
 
     // event.wait();
 
@@ -502,6 +649,21 @@ struct DecodeKernelLauncher {
       compat::experimental::launch_properties launch_props_reduce{
           syclex::work_group_scratch_size(reduce_smem_size),
       };
+      if constexpr (ReductionSplitKernel::kSubgroupCombine) {
+        // A handful of registers per work-item: the default GRF mode keeps
+        // more threads resident than the FMHA kernel's 512-GRF mode.
+        compat::experimental::kernel_properties reduce_kernel_props{
+            syclex::sub_group_size<cute::intel::sg_size>};
+        compat::experimental::launch_policy reduce_policy{
+            reduce_sycl_grid,
+            reduce_sycl_block,
+            launch_props_reduce,
+            reduce_kernel_props};
+        compat::experimental::launch<
+            cutlass::device_kernel<ReductionSplitKernel>>(
+            reduce_policy, queue, reduce_params);
+        return;
+      }
       compat::experimental::launch_policy reduce_policy{
           reduce_sycl_grid,
           reduce_sycl_block,
@@ -556,10 +718,7 @@ struct PagedDecodeConfig {
   static void run(sycl::queue& queue, const paged_decode_args_t& args) {
     constexpr bool VarLen = true;
     constexpr bool Paged = true;
-    cutlass::KernelHardwareInfo hw_info;
-    hw_info.sm_count =
-        cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
-            hw_info.device_id);
+    cutlass::KernelHardwareInfo hw_info{};
 
     using ProblemShapeType = cutlass::fmha::kernel::DecodeProblemShape<VarLen>;
 
@@ -624,7 +783,7 @@ struct PagedDecodeConfig {
     using ReduceSplitKernel = cutlass::fmha::kernel::ReduceSplitK<
         ProblemShapeType,
         cutlass::fmha::kernel::XeReduceSplitKTileScheduler,
-        FMHAKernel>;
+        cutlass::fmha::kernel::decode_reduce_traits_t<FMHAKernel>>;
 
     // A K/V pool taller than one Xe 2D block-load surface needs the kernel
     // variant that splits it into sub-surfaces. The split-K reduction does not
@@ -670,36 +829,55 @@ struct PagedDecodeConfig {
 // kv_tile == 16 cannot reach K = 32 within a single tile; those policies are
 // rejected for fp8 by the kPVContract % 32 guard in the dispatch below, so the
 // (clamped) layout produced here is never instantiated for them.
-template <typename ShapeQK, typename SubgroupLayoutQK>
+template <typename ShapeQK, typename SubgroupLayoutQK, int QSplitOverride = 0>
 struct fp8_decode_subgroup_layout {
+  static constexpr int kQPacked = cute::size<0>(ShapeQK{});
   static constexpr int kKvTile = cute::size<1>(ShapeQK{});
-  static constexpr int kKvSplit = (kKvTile >= 32) ? (kKvTile / 32) : 1;
-  static constexpr int kQSplit = cute::size<0>(SubgroupLayoutQK{});
+  // Keep kKvSplit = 1 on 64-row tiles (64 KV tokens/SG = two 32-deep fp8 DPAS
+  // blocks) so ReduceK == 1 avoids a >= 64 KB cross-SG SLM allocation.
+  static constexpr int kKvSplit =
+      (kQPacked >= 64) ? 1 : ((kKvTile >= 32) ? (kKvTile / 32) : 1);
+  static constexpr int kQSplit =
+      (QSplitOverride > 0) ? QSplitOverride : cute::size<0>(SubgroupLayoutQK{});
   using type =
       cute::Layout<cute::Shape<cute::C<kQSplit>, cute::C<kKvSplit>, cute::_1>>;
 };
 
-template <typename ShapeQK, typename SubgroupLayoutQK>
-using fp8_decode_subgroup_layout_t =
-    typename fp8_decode_subgroup_layout<ShapeQK, SubgroupLayoutQK>::type;
+template <typename ShapeQK, typename SubgroupLayoutQK, int QSplitOverride = 0>
+using fp8_decode_subgroup_layout_t = typename fp8_decode_subgroup_layout<
+    ShapeQK,
+    SubgroupLayoutQK,
+    QSplitOverride>::type;
 
-// bf16 Q with an fp8 KV cache on a tile whose subgroups split the Q rows
-// (decode_policy_q16_h256_p64): every Q-row subgroup converts each K/V slice,
-// which bounds the kernel, and fp8 -> bf16 takes three times the instructions
-// of fp8 -> fp16 on XE3. Run both GEMMs in fp16, like SYCL-TLA's fp8 KV
-// decode: bf16 Q converts exactly within the fp16 range, and P in [0, 1] keeps
-// more mantissa bits.
+// bf16 Q with an fp8 KV cache on 8-row-per-subgroup tuned tiles
+// (decode_policy_q16_h256_p64 and decode_policy_q8_h128_p64): fp8 -> bf16
+// takes over three times the ALU instructions of fp8 -> fp16 on XE3, so run
+// both GEMMs in fp16 with a range-guarded hoisted Q (see NarrowQToHalf in
+// DecodeFwdMainloop). Never enable on 16-row-per-subgroup tiles, where fp16
+// MMA with fp8 KV hangs on XE3 (see paged_decode_xe3.cpp).
 template <typename decode_policy>
-using fp8_kv_mma_t = cute::conditional_t<
-    (cute::size<0>(typename decode_policy::SubgroupLayoutQK{}) > 1),
-    XE_DPAS_TT<
-        cute::gcd(
-            cute::size<0>(typename decode_policy::ShapeQK{}) /
-                cute::size<0>(typename decode_policy::SubgroupLayoutQK{}),
-            8),
-        float,
-        half_t>,
-    void>;
+inline constexpr bool kUseHalfMmaForFp8Kv =
+    (cute::size<0>(typename decode_policy::SubgroupLayoutQK{}) > 1) ||
+    (cute::size<0>(typename decode_policy::ShapeQK{}) == 8 &&
+     cute::size<1>(typename decode_policy::ShapeOut{}) == 128 &&
+     cute::size<1>(typename decode_policy::ShapeQK{}) == 64);
+
+template <typename decode_policy>
+struct fp8_kv_mma_selector {
+  static constexpr int kSGTileQ =
+      cute::size<0>(typename decode_policy::ShapeQK{}) /
+      cute::size<0>(typename decode_policy::SubgroupLayoutQK{});
+  static_assert(
+      !kUseHalfMmaForFp8Kv<decode_policy> || kSGTileQ <= 8,
+      "fp16 MMA with fp8 KV must not be enabled on 16-row-per-subgroup tiles");
+  using type = cute::conditional_t<
+      kUseHalfMmaForFp8Kv<decode_policy>,
+      XE_DPAS_TT<cute::gcd(kSGTileQ, 8), float, half_t>,
+      void>;
+};
+
+template <typename decode_policy>
+using fp8_kv_mma_t = typename fp8_kv_mma_selector<decode_policy>::type;
 
 // Template function for explicit instantiation
 template <
@@ -778,38 +956,84 @@ void decode_policy_dispatch_impl(
             bfloat16_t,
             bfloat16_t,
             bfloat16_t>::kernel_dispatch(queue, args);
-      } else if (cuQKType.k_type == CutlassDType::float8_e4m3) {
-        return PagedDecodeConfig<
-            typename decode_policy::ShapeQK,
-            typename decode_policy::ShapePV,
-            typename decode_policy::ShapeOut,
-            typename decode_policy::SubgroupLayoutQK,
-            void,
-            PipelineStages,
-            Causal,
-            Local,
-            Sink,
-            bfloat16_t,
-            float_e4m3_t,
-            float_e4m3_t,
-            bfloat16_t,
-            fp8_kv_mma_t<decode_policy>>::kernel_dispatch(queue, args);
-      } else if (cuQKType.k_type == CutlassDType::float8_e5m2) {
-        return PagedDecodeConfig<
-            typename decode_policy::ShapeQK,
-            typename decode_policy::ShapePV,
-            typename decode_policy::ShapeOut,
-            typename decode_policy::SubgroupLayoutQK,
-            void,
-            PipelineStages,
-            Causal,
-            Local,
-            Sink,
-            bfloat16_t,
-            float_e5m2_t,
-            float_e5m2_t,
-            bfloat16_t,
-            fp8_kv_mma_t<decode_policy>>::kernel_dispatch(queue, args);
+      } else if (
+          cuQKType.k_type == CutlassDType::float8_e4m3 ||
+          cuQKType.k_type == CutlassDType::float8_e5m2) {
+        // On decode_policy_q8_h256_p64 (GQA <= 8, head_dim 256, page >= 64),
+        // token-major KV caches (k_stride_heads <= k_stride_seq, including
+        // vLLM's default [num_blocks, block_size, kv_heads, 2 * head_dim]
+        // layout) and compact WorkList variable-length split-K launches decode
+        // faster with fp16 MMA + hoisted fp16 Q, whereas uniform head-major
+        // caches (k_stride_heads > k_stride_seq, e.g. lb2hnc and lbhn2c
+        // without work_list) run faster with bf16 MMA.
+        constexpr bool kStrideAwareHalfMma =
+            cute::size<0>(typename decode_policy::ShapeQK{}) == 8 &&
+            cute::size<1>(typename decode_policy::ShapeOut{}) == 256 &&
+            cute::size<1>(typename decode_policy::ShapeQK{}) == 64 &&
+            cute::size<0>(typename decode_policy::SubgroupLayoutQK{}) == 1;
+        // On decode_policy_q16_h128_p64, SubgroupLayoutQK defaults to <_1, _4,
+        // _1> (16 Q rows per subgroup), which cannot use fp16 MMA on XE3 and
+        // falls back to slow fp8->bf16 conversion without hoisted Q. Splitting
+        // into <_2, _2, _1> (4 subgroups, 8 Q rows x 32 KV tokens per subgroup,
+        // 16 KB SLM) keeps 4 subgroups/WG while enabling fp16 MMA + hoisted Q.
+        constexpr bool kSplitQ16H128Fp8Kv =
+            cute::size<0>(typename decode_policy::ShapeQK{}) == 16 &&
+            cute::size<1>(typename decode_policy::ShapeOut{}) == 128 &&
+            cute::size<1>(typename decode_policy::ShapeQK{}) == 64 &&
+            cute::size<0>(typename decode_policy::SubgroupLayoutQK{}) == 1;
+        using Fp8KvSubgroupLayout = cute::conditional_t<
+            kSplitQ16H128Fp8Kv,
+            Layout<Shape<_2, _2, _1>>,
+            typename decode_policy::SubgroupLayoutQK>;
+        using Fp8KvMma = cute::conditional_t<
+            kSplitQ16H128Fp8Kv,
+            XE_DPAS_TT<8, float, half_t>,
+            fp8_kv_mma_t<decode_policy>>;
+        auto dispatch_bf16_fp8kv = [&]<typename ElemKV>() {
+          if constexpr (kStrideAwareHalfMma) {
+            const bool is_token_major =
+                args.k_stride_heads <= args.k_stride_seq;
+            if (args.is_paged &&
+                (args.work_list != nullptr ||
+                 (is_token_major && (args.k_stride_seq >= 2 * args.head_size ||
+                                     args.k_stride_heads <= args.head_size)))) {
+              return PagedDecodeConfig<
+                  typename decode_policy::ShapeQK,
+                  typename decode_policy::ShapePV,
+                  typename decode_policy::ShapeOut,
+                  typename decode_policy::SubgroupLayoutQK,
+                  void,
+                  PipelineStages,
+                  Causal,
+                  Local,
+                  Sink,
+                  bfloat16_t,
+                  ElemKV,
+                  ElemKV,
+                  bfloat16_t,
+                  XE_DPAS_TT<8, float, half_t>>::kernel_dispatch(queue, args);
+            }
+          }
+          return PagedDecodeConfig<
+              typename decode_policy::ShapeQK,
+              typename decode_policy::ShapePV,
+              typename decode_policy::ShapeOut,
+              Fp8KvSubgroupLayout,
+              void,
+              PipelineStages,
+              Causal,
+              Local,
+              Sink,
+              bfloat16_t,
+              ElemKV,
+              ElemKV,
+              bfloat16_t,
+              Fp8KvMma>::kernel_dispatch(queue, args);
+        };
+        if (cuQKType.k_type == CutlassDType::float8_e4m3) {
+          return dispatch_bf16_fp8kv.template operator()<float_e4m3_t>();
+        }
+        return dispatch_bf16_fp8kv.template operator()<float_e5m2_t>();
       }
     }
   } else {
@@ -831,12 +1055,20 @@ void decode_policy_dispatch_impl(
     // Instantiated only in the generated *_fp8_ translation units.
     if (cuQKType.q_type == CutlassDType::float8_e4m3 ||
         cuQKType.q_type == CutlassDType::float8_e5m2) {
+      constexpr int kQPacked = cute::size<0>(typename decode_policy::ShapeQK{});
       constexpr int kHeadDim =
           cute::size<1>(typename decode_policy::ShapeOut{});
       if constexpr (kHeadDim != 128 && kHeadDim != 256) {
         TORCH_CHECK(
             false,
             "Full fp8 paged_decode only supports head dimension 128 or 256.");
+      } else if constexpr (
+          kQPacked > 16 && kHeadDim != 128 &&
+          !(kHeadDim == 256 && (kQPacked == 32 || kQPacked == 64))) {
+        TORCH_CHECK(
+            false,
+            "Full fp8 > 16-row paged_decode only supports head dimension 128 "
+            "or 32/64x256.");
       } else {
         constexpr int kPVContract =
             cute::size<2>(typename decode_policy::ShapePV{});
@@ -845,79 +1077,100 @@ void decode_policy_dispatch_impl(
               cuQKType.q_type == cuQKType.k_type,
               "Full fp8 paged_decode requires Q and K/V to share the same fp8 "
               "type (both e4m3 or both e5m2).");
+          // Full fp8 16/32/64x128 p64 without sink: adaptive 16-row-per-SG
+          // (throughput-bound grids) vs 8-row-per-SG (latency-bound grids,
+          // <= 4 work-groups per Xe core). On 64x128, kKvSplit = 1 (64 KV
+          // tokens = two 32-deep fp8 DPAS blocks per SG) keeps SLM at 0 KB.
+          // Instantiate the 16-row-per-SG kernel BEFORE the 8-row-per-SG
+          // kernel so IGC preserves identical register allocation on 16x128.
+          constexpr bool kCanSplitFp8QRows =
+              (kQPacked == 16 || kQPacked == 32 || kQPacked == 64) &&
+              kHeadDim == 128 && kPVContract == 64 &&
+              (kQPacked > 16 ||
+               cute::size<0>(typename decode_policy::SubgroupLayoutQK{}) ==
+                   1) &&
+              !Sink;
+          auto dispatch_fp8 = [&]<typename ElemFP8, typename ElemO>() {
+            if constexpr (kCanSplitFp8QRows) {
+              const auto dev = queue.get_device();
+              const int num_xe_cores =
+                  dev.get_info<sycl::ext::intel::info::device::gpu_slices>() *
+                  dev.get_info<sycl::ext::intel::info::device::
+                                   gpu_subslices_per_slice>();
+              const int64_t q_wgs =
+                  (args.num_heads_q / args.num_heads_k + kQPacked - 1) /
+                  kQPacked;
+              const int64_t z_wgs =
+                  (args.work_list != nullptr && args.total_wgs > 0)
+                      ? int64_t{args.total_wgs} * args.num_heads_k
+                      : int64_t{args.batch_size} * args.num_heads_k *
+                            std::max(args.num_kv_splits, 1);
+              if (!vllm::xpu::paged_decode_tuning::split_q_rows(
+                      q_wgs * z_wgs, num_xe_cores)) {
+                return PagedDecodeConfig<
+                    typename decode_policy::ShapeQK,
+                    typename decode_policy::ShapePV,
+                    typename decode_policy::ShapeOut,
+                    fp8_decode_subgroup_layout_t<
+                        typename decode_policy::ShapeQK,
+                        typename decode_policy::SubgroupLayoutQK,
+                        kQPacked / 16>,
+                    void,
+                    PipelineStages,
+                    Causal,
+                    Local,
+                    Sink,
+                    ElemFP8,
+                    ElemFP8,
+                    ElemFP8,
+                    ElemO>::kernel_dispatch(queue, args);
+              }
+              return PagedDecodeConfig<
+                  typename decode_policy::ShapeQK,
+                  typename decode_policy::ShapePV,
+                  typename decode_policy::ShapeOut,
+                  fp8_decode_subgroup_layout_t<
+                      typename decode_policy::ShapeQK,
+                      typename decode_policy::SubgroupLayoutQK,
+                      kQPacked / 8>,
+                  void,
+                  PipelineStages,
+                  Causal,
+                  Local,
+                  Sink,
+                  ElemFP8,
+                  ElemFP8,
+                  ElemFP8,
+                  ElemO>::kernel_dispatch(queue, args);
+            } else {
+              return PagedDecodeConfig<
+                  typename decode_policy::ShapeQK,
+                  typename decode_policy::ShapePV,
+                  typename decode_policy::ShapeOut,
+                  fp8_decode_subgroup_layout_t<
+                      typename decode_policy::ShapeQK,
+                      typename decode_policy::SubgroupLayoutQK>,
+                  void,
+                  PipelineStages,
+                  Causal,
+                  Local,
+                  Sink,
+                  ElemFP8,
+                  ElemFP8,
+                  ElemFP8,
+                  ElemO>::kernel_dispatch(queue, args);
+            }
+          };
           if (cuQKType.q_type == CutlassDType::float8_e4m3) {
             if (cuQKType.o_type == CutlassDType::half) {
-              return PagedDecodeConfig<
-                  typename decode_policy::ShapeQK,
-                  typename decode_policy::ShapePV,
-                  typename decode_policy::ShapeOut,
-                  fp8_decode_subgroup_layout_t<
-                      typename decode_policy::ShapeQK,
-                      typename decode_policy::SubgroupLayoutQK>,
-                  void,
-                  PipelineStages,
-                  Causal,
-                  Local,
-                  Sink,
-                  float_e4m3_t,
-                  float_e4m3_t,
-                  float_e4m3_t,
-                  half_t>::kernel_dispatch(queue, args);
-            } else {
-              return PagedDecodeConfig<
-                  typename decode_policy::ShapeQK,
-                  typename decode_policy::ShapePV,
-                  typename decode_policy::ShapeOut,
-                  fp8_decode_subgroup_layout_t<
-                      typename decode_policy::ShapeQK,
-                      typename decode_policy::SubgroupLayoutQK>,
-                  void,
-                  PipelineStages,
-                  Causal,
-                  Local,
-                  Sink,
-                  float_e4m3_t,
-                  float_e4m3_t,
-                  float_e4m3_t,
-                  bfloat16_t>::kernel_dispatch(queue, args);
+              return dispatch_fp8.template operator()<float_e4m3_t, half_t>();
             }
-          } else {  // float8_e5m2
-            if (cuQKType.o_type == CutlassDType::half) {
-              return PagedDecodeConfig<
-                  typename decode_policy::ShapeQK,
-                  typename decode_policy::ShapePV,
-                  typename decode_policy::ShapeOut,
-                  fp8_decode_subgroup_layout_t<
-                      typename decode_policy::ShapeQK,
-                      typename decode_policy::SubgroupLayoutQK>,
-                  void,
-                  PipelineStages,
-                  Causal,
-                  Local,
-                  Sink,
-                  float_e5m2_t,
-                  float_e5m2_t,
-                  float_e5m2_t,
-                  half_t>::kernel_dispatch(queue, args);
-            } else {
-              return PagedDecodeConfig<
-                  typename decode_policy::ShapeQK,
-                  typename decode_policy::ShapePV,
-                  typename decode_policy::ShapeOut,
-                  fp8_decode_subgroup_layout_t<
-                      typename decode_policy::ShapeQK,
-                      typename decode_policy::SubgroupLayoutQK>,
-                  void,
-                  PipelineStages,
-                  Causal,
-                  Local,
-                  Sink,
-                  float_e5m2_t,
-                  float_e5m2_t,
-                  float_e5m2_t,
-                  bfloat16_t>::kernel_dispatch(queue, args);
-            }
+            return dispatch_fp8.template operator()<float_e4m3_t, bfloat16_t>();
           }
+          if (cuQKType.o_type == CutlassDType::half) {
+            return dispatch_fp8.template operator()<float_e5m2_t, half_t>();
+          }
+          return dispatch_fp8.template operator()<float_e5m2_t, bfloat16_t>();
         } else {
           TORCH_CHECK(
               false,

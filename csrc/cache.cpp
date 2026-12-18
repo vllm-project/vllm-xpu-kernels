@@ -128,7 +128,8 @@ class reshape_and_cache_flash_strided_kernel {
   reshape_and_cache_flash_strided_kernel(
       const scalar_t* __restrict__ key,
       const scalar_t* __restrict__ value,
-      cache_t* __restrict__ cache,
+      cache_t* key_cache,
+      cache_t* value_cache,
       const int64_t* __restrict__ slot_mapping,
       const int64_t block_stride,
       const int64_t page_stride,
@@ -142,7 +143,8 @@ class reshape_and_cache_flash_strided_kernel {
       const float* v_scale)
       : key_(key),
         value_(value),
-        cache_(cache),
+        key_cache_(key_cache),
+        value_cache_(value_cache),
         slot_mapping_(slot_mapping),
         block_stride_(block_stride),
         page_stride_(page_stride),
@@ -179,15 +181,18 @@ class reshape_and_cache_flash_strided_kernel {
     // Base pointers for this token (head offset applied per-slot below).
     const scalar_t* k_base = key_ + token_idx * key_stride_;
     const scalar_t* v_base = value_ + token_idx * value_stride_;
-    // kv_cache base for this (block_idx, block_offset); head offset added
-    // per-slot.
-    cache_t* kv_base =
-        cache_ + block_idx * block_stride_ + block_offset * page_stride_;
+    // K/V cache bases for this (block_idx, block_offset); head offset added
+    // per-slot. Supports both token-interleaved head-major (lbhnc, where
+    // value_cache == key_cache + head_size) and dense head-major layouts
+    // (lb2hnc [num_blocks, 2, num_heads, block_size, head_size],
+    //  2lbhnc [2, num_blocks, num_heads, block_size, head_size], or separate
+    //  head-major K/V caches sharing identical strides).
+    const int64_t slot_offset =
+        block_idx * block_stride_ + block_offset * page_stride_;
+    cache_t* k_out_base = key_cache_ + slot_offset;
+    cache_t* v_out_base = value_cache_ + slot_offset;
 
     // Partition all (head, vec) pairs across work-items.
-    // vecs_per_head is always a power-of-two (head_size is a power-of-two
-    // multiple of VEC_SIZE), so division/modulo below can be optimised by the
-    // compiler into shifts/masks.
     const int vecs_per_head = head_size_ / VEC_SIZE;
     const int total_vecs = num_heads_ * vecs_per_head;
 
@@ -197,14 +202,16 @@ class reshape_and_cache_flash_strided_kernel {
     DefaultVecOp<VEC_SIZE, scalar_t, cache_t, KVOp> v_vec_op{v_op};
 
     // Check alignment once for head_idx=0; all other heads are offset by
-    // multiples of head_size_ which is VEC_SIZE-aligned by construction.
+    // multiples of head_stride_ which is checked for VEC_SIZE alignment below.
     constexpr int WIDTH = VEC_SIZE * sizeof(scalar_t);
     constexpr int WIDTH_CACHE = VEC_SIZE * sizeof(cache_t);
     const bool can_vec =
         ((reinterpret_cast<uintptr_t>(k_base) & (WIDTH - 1)) == 0) &&
         ((reinterpret_cast<uintptr_t>(v_base) & (WIDTH - 1)) == 0) &&
-        ((reinterpret_cast<uintptr_t>(kv_base) & (WIDTH_CACHE - 1)) == 0) &&
-        ((head_size_ & (VEC_SIZE - 1)) == 0);
+        ((reinterpret_cast<uintptr_t>(k_out_base) & (WIDTH_CACHE - 1)) == 0) &&
+        ((reinterpret_cast<uintptr_t>(v_out_base) & (WIDTH_CACHE - 1)) == 0) &&
+        ((head_size_ & (VEC_SIZE - 1)) == 0) &&
+        ((head_stride_ & (VEC_SIZE - 1)) == 0);
 
     if (can_vec) {
       for (int slot = local_idx; slot < total_vecs; slot += local_range) {
@@ -215,17 +222,15 @@ class reshape_and_cache_flash_strided_kernel {
             reinterpret_cast<const vin_t*>(k_base + head_idx * head_size_);
         const vin_t* v_vec_in =
             reinterpret_cast<const vin_t*>(v_base + head_idx * head_size_);
-        // K occupies [0, vecs_per_head), V occupies [vecs_per_head,
-        // 2*vecs_per_head) in the fused kv_cache row (guaranteed adjacent by
-        // TORCH_CHECK in dispatch).
-        vout_t* kv_vec_out =
-            reinterpret_cast<vout_t*>(kv_base + head_idx * head_stride_);
+        const int64_t head_off = head_idx * head_stride_;
+        vout_t* k_vec_out = reinterpret_cast<vout_t*>(k_out_base + head_off);
+        vout_t* v_vec_out = reinterpret_cast<vout_t*>(v_out_base + head_off);
 
         vout_t k_tmp, v_tmp;
         k_vec_op(k_tmp, k_vec_in[vec_idx]);
         v_vec_op(v_tmp, v_vec_in[vec_idx]);
-        kv_vec_out[vec_idx] = k_tmp;                  // K
-        kv_vec_out[vec_idx + vecs_per_head] = v_tmp;  // V
+        k_vec_out[vec_idx] = k_tmp;
+        v_vec_out[vec_idx] = v_tmp;
       }
       return;
     }
@@ -238,18 +243,22 @@ class reshape_and_cache_flash_strided_kernel {
 
       const scalar_t* k_src = k_base + head_idx * head_size_;
       const scalar_t* v_src = v_base + head_idx * head_size_;
-      cache_t* kv_dst = kv_base + head_idx * head_stride_;
+      const int64_t head_off = head_idx * head_stride_;
+      cache_t* k_dst = k_out_base + head_off;
+      cache_t* v_dst = v_out_base + head_off;
 
-      k_op(kv_dst[elem_idx], k_src[elem_idx]);
-      v_op(kv_dst[elem_idx + head_size_], v_src[elem_idx]);
+      k_op(k_dst[elem_idx], k_src[elem_idx]);
+      v_op(v_dst[elem_idx], v_src[elem_idx]);
     }
   }
 
  private:
   const scalar_t* __restrict__ key_;    // [num_tokens, num_heads, head_size]
   const scalar_t* __restrict__ value_;  // [num_tokens, num_heads, head_size]
-  cache_t* __restrict__ cache_;         // [num_blocks, block_size, num_heads,
-                                        // 2 * head_size]
+  cache_t* key_cache_;    // strided [num_blocks, block_size, num_heads,
+                          // head_size]
+  cache_t* value_cache_;  // strided [num_blocks, block_size, num_heads,
+                          // head_size]
   const int64_t* __restrict__ slot_mapping_;  // [num_tokens]
   const int64_t block_stride_;
   const int64_t page_stride_;
@@ -1290,6 +1299,7 @@ namespace VLLM_QUANT_NS {
           reinterpret_cast<KV_T*>(key.data_ptr()),                           \
           reinterpret_cast<KV_T*>(value.data_ptr()),                         \
           reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                  \
+          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                \
           slot_mapping.data_ptr<int64_t>(),                                  \
           block_stride,                                                      \
           page_stride,                                                       \
@@ -1342,8 +1352,10 @@ void reshape_and_cache_flash(
   auto& queue = vllm::xpu::vllmGetQueue();
 
   // cache: [num_blocks, block_size, num_heads, head_size]
-  // old layout strides: [B * N * D, N * D, D, 1]
-  // new layout strides: [2 * B * N * D, 2 * D, 2 * B * D, 1]
+  // token-major strides: [B * N * D, N * D, D, 1]
+  // head-major strides:  lbhnc  [2 * B * N * D, 2 * D, 2 * B * D, 1]
+  //                      lb2hnc [2 * B * N * D, D, B * D, 1]
+  //                      2lbhnc [B * N * D, D, B * D, 1]
   int block_size = key_cache.size(1);
 
   int64_t key_stride = key.stride(0);
@@ -1354,13 +1366,14 @@ void reshape_and_cache_flash(
   bool is_strided_head = (head_stride != head_size);
   if (is_strided_head) {
     TORCH_CHECK(
-        reinterpret_cast<uint8_t*>(value_cache.data_ptr()) ==
-            reinterpret_cast<uint8_t*>(key_cache.data_ptr()) +
-                head_size * key_cache.element_size(),
-        "new layout requires value_cache to be adjacent to key_cache");
+        key_cache.strides() == value_cache.strides() &&
+            key_cache.stride(3) == 1,
+        "strided head layout requires key_cache and value_cache to share "
+        "identical strides with contiguous head_size");
     const int vec_size = (key.element_size() == 2) ? 8 : 4;
     sycl::range<1> grid(num_tokens);
-    sycl::range<1> block(std::min(head_size * num_heads / vec_size, 512));
+    sycl::range<1> block(
+        std::max(1, std::min(head_size * num_heads / vec_size, 512)));
 
     DISPATCH_BY_KV_CACHE_DTYPE(
         key.scalar_type(),
