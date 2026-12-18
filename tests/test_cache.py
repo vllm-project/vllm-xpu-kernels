@@ -1752,7 +1752,7 @@ def test_swap_blocks_batch_d2h_registered_partial(device: str,
 @torch.inference_mode()
 def test_swap_blocks_batch_registered_other_device() -> None:
     """A range registered for xpu:0 is not pinned for copies on xpu:1, where
-    Level Zero rejects any DMA from it: an H2D copy from it must be staged."""
+    Level Zero rejects any DMA to/from it: both H2D and D2H must be staged."""
     size, trials = 1 << 20, 8
     with mmap.mmap(-1, size) as region:
         host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
@@ -1761,15 +1761,23 @@ def test_swap_blocks_batch_registered_other_device() -> None:
         try:
             torch.xpu.set_device("xpu:1")
             dev = torch.empty(size, device="xpu:1", dtype=torch.uint8)
-            args = (_u64([host.data_ptr()]), _u64([dev.data_ptr()]),
-                    _u64([size]))
+            h2d = (_u64([host.data_ptr()]), _u64([dev.data_ptr()]),
+                   _u64([size]))
+            d2h = (_u64([dev.data_ptr()]), _u64([host.data_ptr()]),
+                   _u64([size]))
             for _ in range(trials):
                 host.fill_(7)
                 _busy("xpu:1")
-                ops.swap_blocks_batch(*args)
+                ops.swap_blocks_batch(*h2d)
                 host.fill_(5)
                 torch.xpu.synchronize("xpu:1")
                 assert torch.all(dev == 7), "H2D source was not staged"
+
+                dev.fill_(9)
+                host.fill_(0)
+                _busy("xpu:1")
+                ops.swap_blocks_batch(*d2h)
+                assert torch.all(host == 9), "D2H destination was not staged"
         finally:
             torch.xpu.synchronize("xpu:1")
             assert ops.xpu_host_unregister(host.data_ptr())
@@ -1902,6 +1910,36 @@ def test_memcpy_batch_async_source_access_order(device: str) -> None:
             torch.xpu.synchronize()
             assert ops.xpu_host_unregister(host.data_ptr())
             del host
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async_null_and_pageable_roundtrip(device: str) -> None:
+    """Null pointers with nonzero sizes return (INVALID_VALUE, fail_idx),
+    zero-sized null entries are ignored, and D2H->H2D through the same
+    pageable host buffer in one batch preserves batch order."""
+    torch.xpu.set_device(device)
+    size = 1 << 16
+    dev_src = torch.randint(0, 256, (size, ), dtype=torch.uint8, device=device)
+    dev_dst = torch.zeros_like(dev_src)
+    pageable = torch.zeros(size, dtype=torch.uint8)
+
+    # Zero-sized null entry is skipped; nonzero null src/dst fails with index.
+    assert ops.memcpy_batch_async(_u64([0]), _u64([0]), _u64([0])) == (0, 0)
+    assert ops.memcpy_batch_async(_u64([dev_dst.data_ptr(), 0]),
+                                  _u64([pageable.data_ptr(),
+                                        dev_src.data_ptr()]),
+                                  _u64([0, size])) == (1, 1)
+    assert ops.memcpy_batch_async(_u64([dev_dst.data_ptr()]), _u64([0]),
+                                  _u64([size])) == (1, 0)
+
+    # D2H to pageable host followed by H2D from the same buffer in one batch.
+    assert ops.memcpy_batch_async(
+        _u64([pageable.data_ptr(), dev_dst.data_ptr()]),
+        _u64([dev_src.data_ptr(), pageable.data_ptr()]),
+        _u64([size, size])) == (0, 0)
+    torch.xpu.synchronize()
+    assert torch.equal(dev_dst.cpu(), dev_src.cpu())
 
 
 @pytest.mark.skipif(torch.xpu.device_count() < 2,

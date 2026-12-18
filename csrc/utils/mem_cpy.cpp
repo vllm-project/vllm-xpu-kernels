@@ -196,6 +196,14 @@ int64_t xpuMemcpyBatchAsync(
   }
   if (n == 0) return kMemcpySuccess;
 
+  for (int64_t i = 0; i < n; i++) {
+    if (sizes[i] == 0) continue;
+    if (src_ptrs[i] == 0 || dst_ptrs[i] == 0) {
+      fail_idx = i;
+      return kMemcpyErrorInvalidValue;
+    }
+  }
+
   std::optional<at::DeviceGuard> device_guard;
   if (infer_device) {
     bool has_nonzero = false;
@@ -230,7 +238,7 @@ int64_t xpuMemcpyBatchAsync(
   const bool snapshot_all = src_access_order == kSrcAccessOrderDuringApiCall;
   std::vector<uint8_t> stage_src(n), sync_dst(n);
   size_t staging_bytes = 0;
-  bool has_sync_dst = false;
+  size_t max_sync_dst_bytes = 0;
   for (int64_t i = 0; i < n; i++) {
     if (sizes[i] == 0) continue;
     const auto src_kind = classifyPointer(
@@ -241,20 +249,29 @@ int64_t xpuMemcpyBatchAsync(
                                 : (src_kind == PointerKind::PageableHost);
     sync_dst[i] = (dst_kind == PointerKind::PageableHost);
     if (stage_src[i]) staging_bytes += sizes[i];
-    if (sync_dst[i]) has_sync_dst = true;
+    if (sync_dst[i]) {
+      max_sync_dst_bytes =
+          std::max(max_sync_dst_bytes, static_cast<size_t>(sizes[i]));
+    }
   }
 
-  at::DataPtr staging;
+  at::DataPtr staging, d2h_staging;
   char* staging_ptr = nullptr;
+  char* d2h_ptr = nullptr;
   if (staging_bytes > 0) {
     staging = at::getHostAllocator(at::kXPU)->allocate(staging_bytes);
     staging_ptr = static_cast<char*>(staging.get());
     TORCH_CHECK(staging_ptr, "Failed to allocate pinned staging buffer");
   }
+  if (max_sync_dst_bytes > 0) {
+    d2h_staging = at::getHostAllocator(at::kXPU)->allocate(max_sync_dst_bytes);
+    d2h_ptr = static_cast<char*>(d2h_staging.get());
+    TORCH_CHECK(d2h_ptr, "Failed to allocate pinned D2H staging buffer");
+  }
 
   // Snapshot all staged sources up front when there are no synchronous D2H
   // copies in the batch, avoiding interleaved CPU work during DMA submission.
-  const bool pre_stage = staging_bytes > 0 && !has_sync_dst;
+  const bool pre_stage = staging_bytes > 0 && max_sync_dst_bytes == 0;
   if (pre_stage) {
     size_t offset = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -284,9 +301,14 @@ int64_t xpuMemcpyBatchAsync(
         src = staging_ptr + offset;
         offset += size;
       }
-      auto event = queue.memcpy(dst, src, size);
-      // The device may only write pageable memory synchronously.
-      if (sync_dst[i]) event.wait();
+      if (sync_dst[i]) {
+        // Stage pageable/cross-device destinations through queue-accessible
+        // host memory so DMA never targets a mapping owned by another device.
+        queue.memcpy(d2h_ptr, src, size).wait();
+        std::memcpy(dst, d2h_ptr, size);
+      } else {
+        queue.memcpy(dst, src, size);
+      }
     }
   } catch (const sycl::exception&) {
     fail_idx = i;
@@ -294,6 +316,8 @@ int64_t xpuMemcpyBatchAsync(
   }
   // Copies already submitted may still read the staging buffer.
   record_host_alloc_event_if_possible(staging.get(), staging.get_context());
+  record_host_alloc_event_if_possible(
+      d2h_staging.get(), d2h_staging.get_context());
   return err;
 }
 
