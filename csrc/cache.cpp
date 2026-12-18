@@ -2346,7 +2346,7 @@ void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
     const torch::Tensor& dst_ptrs,
     const torch::Tensor& sizes,
-    bool snapshot_src) {
+    bool is_src_access_order_any) {
   TORCH_CHECK(src_ptrs.device().is_cpu(), "src_ptrs must be on CPU");
   TORCH_CHECK(dst_ptrs.device().is_cpu(), "dst_ptrs must be on CPU");
   TORCH_CHECK(sizes.device().is_cpu(), "sizes must be on CPU");
@@ -2361,8 +2361,9 @@ void swap_blocks_batch(
   if (n == 0) return;
 
   int64_t fail_idx = 0;
-  const int64_t order = snapshot_src ? vllm::xpu::kSrcAccessOrderDuringApiCall
-                                     : vllm::xpu::kSrcAccessOrderStream;
+  const int64_t order = is_src_access_order_any
+                            ? vllm::xpu::kSrcAccessOrderAny
+                            : vllm::xpu::kSrcAccessOrderStream;
   const int64_t err = vllm::xpu::xpuMemcpyBatchAsync(
       dst_ptrs.data_ptr<uint64_t>(),
       src_ptrs.data_ptr<uint64_t>(),

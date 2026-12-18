@@ -385,7 +385,7 @@ void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
     const torch::Tensor& dst_ptrs,
     const torch::Tensor& sizes,
-    bool snapshot_src);
+    bool is_src_access_order_any);
 
 std::tuple<int64_t, int64_t> memcpy_batch_async(
     const torch::Tensor& dst_ptrs,

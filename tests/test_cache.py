@@ -1407,7 +1407,9 @@ def test_swap_blocks_batch(
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
-    """Verify staging buffer protects against caller mutation for H2D batch."""
+    """Verify staging buffer protects against caller mutation for pageable
+    H2D batches."""
+    torch.xpu.set_device(device)
     num_mappings = 16
     num_heads = 8
     head_size = 8
@@ -1422,11 +1424,11 @@ def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
     dst_blocks = random.sample(range(num_blocks), num_mappings)
     block_mapping = list(zip(src_blocks, dst_blocks))
 
-    # Source: pinned CPU memory
-    src_key, src_val = create_kv_caches_with_pinned(num_blocks, block_size, 1,
+    # Source: pageable CPU memory (staged by swap_blocks_batch)
+    src_key, src_val = create_kv_caches_with_random(num_blocks, block_size, 1,
                                                     num_heads, head_size,
                                                     "auto", dtype, seed, "cpu")
-    assert src_key[0].is_pinned()
+    assert not src_key[0].is_pinned()
 
     # Destination: XPU
     dst_key, dst_val = create_kv_caches_with_random(num_blocks, block_size, 1,
@@ -1466,9 +1468,9 @@ def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
-    """With snapshot_src=False, H2D from pinned memory reads the source in
-    stream order: it must see a non-blocking D2H copy into the same pinned
-    buffer that was queued just before it."""
+    """H2D from pinned memory reads the source in stream order: it must see
+    a non-blocking D2H copy into the same pinned buffer that was queued just
+    before it."""
     torch.xpu.set_device(device)
 
     n_blocks = 32
@@ -1503,7 +1505,7 @@ def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
             c = torch.mm(c, b)
         src.fill_(value + t)
         host.copy_(src, non_blocking=True)
-        ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+        ops.swap_blocks_batch(sp, dp, sz)
         torch.xpu.synchronize(device)
         assert torch.all(dst == value + t), (
             f"trial {t}: H2D copy did not see the preceding D2H copy")
@@ -1513,14 +1515,10 @@ def test_swap_blocks_batch_h2d_pinned_no_snapshot(device: str) -> None:
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
     """Host memory registered with xpu_host_register is reported by SYCL as
-    usm::alloc::unknown, not USM host. With snapshot_src=False it must still
-    be copied directly, in stream order: the H2D copy must see a D2H copy
-    into the same registered range that was queued just before it. The order
-    comes from the in-order queue, not from timing.
-
-    Negative control: with snapshot_src=True the source is snapshotted at
-    call time, while the D2H copy still waits behind other work, so the
-    poison arrives. That shows the test tells the two paths apart."""
+    usm::alloc::unknown, not USM host. swap_blocks_batch must still copy it
+    directly, in stream order: the H2D copy must see a D2H copy into the
+    same registered range that was queued just before it. The order comes
+    from the in-order queue, not from timing."""
     torch.xpu.set_device(device)
 
     n_blocks = 32
@@ -1550,7 +1548,7 @@ def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
             h2d = _build_batch_args(host.view(n_blocks, block_elems),
                                     dst.view(n_blocks, block_elems),
                                     mapping, block_bytes)
-            for snapshot in (False, True):
+            for order_any in (False, True):
                 for t in range(trials):
                     host.fill_(poison)
                     dst.fill_(0.0)
@@ -1562,21 +1560,20 @@ def test_swap_blocks_batch_h2d_registered_no_snapshot(device: str) -> None:
                         c = torch.mm(c, b)
                     src.fill_(value + t)
                     ops.swap_blocks_batch(*d2h)
-                    ops.swap_blocks_batch(*h2d, snapshot_src=snapshot)
+                    ops.swap_blocks_batch(*h2d,
+                                          is_src_access_order_any=order_any)
                     torch.xpu.synchronize(device)
                     got = ("value" if torch.all(dst == value + t) else
                            "poison" if torch.all(dst == poison) else "mixed")
-                    seen[snapshot].append(got)
+                    seen[order_any].append(got)
         finally:
             assert ops.xpu_host_unregister(host.data_ptr())
             del host
 
-    assert seen[False] == ["value"] * trials, (
-        f"snapshot_src=False: {seen[False]}; the registered source was not "
-        "read in stream order")
-    assert "poison" in seen[True], (
-        f"snapshot_src=True: {seen[True]}; the staged copy never ran ahead "
-        "of the D2H copy, so this test cannot tell staged from direct")
+    for order_any in (False, True):
+        assert seen[order_any] == ["value"] * trials, (
+            f"is_src_access_order_any={order_any}: {seen[order_any]}; "
+            "the registered source was not read in stream order")
 
 
 # Host spans (offset, size) in bytes, given the range size R and a block
@@ -1607,10 +1604,9 @@ _REG_PARTIAL_CASES = {
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_registered_partial(device: str,
                                                   case: str) -> None:
-    """With snapshot_src=False, a source counts as registered only if all of
-    it lies inside one xpu_host_register'd range. A source only partly
-    covered must be staged (snapshot at call time), and so must the rest of
-    its batch.
+    """A source counts as registered only if all of it lies inside one
+    xpu_host_register'd range. A source only partly covered must be staged
+    (snapshot at call time), and so must the rest of its batch.
 
     Staged vs direct is read from the data, with the copy queued behind
     other work. "direct": a D2H copy into the same spans, queued just before
@@ -1664,9 +1660,9 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
                     c = torch.mm(c, b)
                 if expect == "direct":
                     ops.swap_blocks_batch(*produce)
-                    ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+                    ops.swap_blocks_batch(sp, dp, sz)
                 else:
-                    ops.swap_blocks_batch(sp, dp, sz, snapshot_src=False)
+                    ops.swap_blocks_batch(sp, dp, sz)
                     host.fill_(new)
                 torch.xpu.synchronize(device)
                 seen_new += bool(torch.all(dst == new))
@@ -1750,8 +1746,7 @@ def test_swap_blocks_batch_d2h_registered_partial(device: str,
 @torch.inference_mode()
 def test_swap_blocks_batch_registered_other_device() -> None:
     """A range registered for xpu:0 is not pinned for copies on xpu:1, where
-    Level Zero rejects any DMA from it: an H2D copy from it with
-    snapshot_src=False must be staged."""
+    Level Zero rejects any DMA from it: an H2D copy from it must be staged."""
     size, trials = 1 << 20, 8
     with mmap.mmap(-1, size) as region:
         host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
@@ -1765,7 +1760,7 @@ def test_swap_blocks_batch_registered_other_device() -> None:
             for _ in range(trials):
                 host.fill_(7)
                 _busy("xpu:1")
-                ops.swap_blocks_batch(*args, snapshot_src=False)
+                ops.swap_blocks_batch(*args)
                 host.fill_(5)
                 torch.xpu.synchronize("xpu:1")
                 assert torch.all(dev == 7), "H2D source was not staged"
