@@ -13,11 +13,21 @@ Scenarios:
 - top_k only (whole batch, partial batch)
 - top_p only (whole batch, partial batch)
 - mix of top_k and top_p
+
+Use --mode filter --filter-baseline triton or --mode filter --filter-baseline
+torch to compare filtering without sampling, one baseline per run. Put a vLLM
+checkout at e87f2af7a56295e0ada7df45ca9ef681f033bc83 (the parent of #66792) on
+PYTHONPATH, with its XPU runtime dependencies and the filter extension built.
+For the published sampler shapes, pass --vocab-sizes 131072 to both runs.
 """
 
 import argparse
 import gc
+import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
 
 import torch
 from utils import bootstrap_benchmark_env
@@ -430,6 +440,196 @@ def print_summary_table(results: list[dict]):
     print("=" * 130)
 
 
+FILTER_BASELINE_COMMIT = "e87f2af7a56295e0ada7df45ca9ef681f033bc83"
+Filter = Callable[
+    [torch.Tensor, torch.Tensor | None, torch.Tensor | None],
+    torch.Tensor | None,
+]
+
+
+def verify_filter_baseline(source: Path, expected_sha: str) -> None:
+    if hashlib.sha256(source.read_bytes()).hexdigest() != expected_sha:
+        raise RuntimeError(
+            f"Unexpected filter baseline: {source}. Put vLLM "
+            f"{FILTER_BASELINE_COMMIT} on PYTHONPATH."
+        )
+    print(f"vLLM baseline verified: {source}")
+
+
+def load_filter_baseline(
+    baseline: str,
+) -> tuple[Filter, Callable[[], None] | None]:
+    if baseline == "triton":
+        from vllm.platforms import current_platform
+        from vllm.v1.sample.ops import topk_topp_triton
+
+        verify_filter_baseline(
+            Path(topk_topp_triton.__file__),
+            "0a0976c21b48626f6fb53a1de9b425c9f7a89c21de3c30af7aa42edf2724db98",
+        )
+        if not current_platform.is_xpu():
+            raise RuntimeError("Triton requires the vLLM XPU platform.")
+        current_platform.register_triton_kernel_overrides()
+        return (
+            topk_topp_triton.apply_top_k_top_p_triton,
+            topk_topp_triton.reset_buffer_cache,
+        )
+
+    from vllm.v1.sample.ops import topk_topp_sampler
+
+    verify_filter_baseline(
+        Path(topk_topp_sampler.__file__),
+        "11b95fe299ff5b23a05e19e3cc81593a7a2f5aed5f74259f343d40d9e633b5d4",
+    )
+    return (
+        partial(
+            topk_topp_sampler.apply_top_k_top_p_pytorch, allow_cpu_sync=False
+        ),
+        None,
+    )
+
+
+def filter_cases(batch_size: int, vocab_size: int):
+    k = torch.full((batch_size,), 50, device="xpu", dtype=torch.int32)
+    p = torch.full((batch_size,), 0.9, device="xpu", dtype=torch.float32)
+    half, third = batch_size // 2, batch_size // 3
+    k_partial, p_partial = k.clone(), p.clone()
+    k_partial[half:], p_partial[half:] = vocab_size, 1.0
+    k_both = torch.full_like(k, 100)
+    k_mixed, p_mixed = k_both.clone(), p.clone()
+    k_mixed[:third], p_mixed[:third] = 50, 1.0
+    k_mixed[third : 2 * third], p_mixed[third : 2 * third] = vocab_size, 0.5
+    return (
+        ("topk_whole", k, None),
+        ("topk_partial", k_partial, None),
+        ("topp_whole", None, p),
+        ("topp_partial", None, p_partial),
+        ("topk_topp_whole", k_both, p),
+        ("mixed_partial", k_mixed, p_mixed),
+    )
+
+
+def measure_filter(
+    apply_filter: Filter,
+    source: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+    warmups: int,
+    iterations: int,
+) -> tuple[float, int]:
+    for _ in range(warmups):
+        logits_copy = source.clone()
+        apply_filter(logits_copy, k, p)
+    torch.xpu.synchronize()
+    reset_memory_stats()
+
+    events = [
+        (
+            torch.xpu.Event(enable_timing=True),
+            torch.xpu.Event(enable_timing=True),
+        )
+        for _ in range(iterations)
+    ]
+    for start, end in events:
+        logits_copy = source.clone()
+        start.record()
+        apply_filter(logits_copy, k, p)
+        end.record()
+    torch.xpu.synchronize()
+    times = [start.elapsed_time(end) for start, end in events]
+    _, peak_memory = measure_memory()
+    return sum(times) / len(times), peak_memory
+
+
+@torch.inference_mode()
+def run_filter_benchmark(args: argparse.Namespace) -> None:
+    if not torch.xpu.is_available():
+        raise RuntimeError("The filter benchmark requires an XPU.")
+    baseline = args.filter_baseline
+    baseline_filter, reset_workspace = load_filter_baseline(baseline)
+    sycl_filter = torch.ops._xpu_C.topk_topp_filter_
+
+    baseline_name = "Triton" if baseline == "triton" else "PyTorch"
+    backends = (("SYCL", sycl_filter), (baseline_name, baseline_filter))
+    generator = torch.Generator(device="xpu").manual_seed(args.filter_seed)
+    print(
+        f"Filter only: SYCL vs {baseline_name} | "
+        f"{torch.xpu.get_device_name(0)} | "
+        f"torch={torch.__version__} | seed={args.filter_seed} | "
+        f"vLLM baseline={FILTER_BASELINE_COMMIT}"
+    )
+    print("Speedup = baseline / SYCL; Mask diff = positions vs baseline")
+    header = (
+        f"{'Scenario':<19} {'Batch':>6} {'Vocab':>8} {'Ops%':>6} "
+        f"{'SYCL (ms)':>12} {baseline_name + ' (ms)':>13} {'Speedup':>8} "
+        f"{'SYCL Mem':>10} {baseline_name + ' Mem':>11} {'Mask diff':>10}"
+    )
+    print(header)
+    print("-" * len(header))
+    case_index = 0
+    for vocab_size in args.vocab_sizes:
+        weights = torch.arange(
+            1, vocab_size + 1, device="xpu", dtype=torch.float32
+        )
+        weights.pow_(-1.1)
+        base = (weights / weights.sum()).log()
+        for batch_size in args.batch_sizes:
+            source = torch.empty(
+                (batch_size, vocab_size), device="xpu", dtype=torch.float32
+            )
+            for row in source:
+                permutation = torch.randperm(
+                    vocab_size, device="xpu", generator=generator
+                )
+                row.copy_(base[permutation])
+            del row, permutation
+            for name, k, p in filter_cases(batch_size, vocab_size):
+                offset = case_index % len(backends)
+                order = backends[offset:] + backends[:offset]
+                measurements = {}
+                for label, fn in order:
+                    measurements[label] = measure_filter(
+                        fn,
+                        source,
+                        k,
+                        p,
+                        args.warmup_iters,
+                        args.benchmark_iters,
+                    )
+                    # Keep Triton's retained workspace out of other peaks.
+                    if fn is baseline_filter and reset_workspace is not None:
+                        reset_workspace()
+                work = source.clone()
+                sycl_filter(work, k, p)
+                baseline_input = source.clone()
+                reference = baseline_filter(baseline_input, k, p)
+                if reference is None:
+                    reference = baseline_input
+                mismatches = sum(
+                    (a.isneginf() != b.isneginf()).sum().item()
+                    for a, b in zip(
+                        work.split(32), reference.split(32), strict=True
+                    )
+                )
+                del work, reference, baseline_input
+                if reset_workspace is not None:
+                    reset_workspace()
+
+                ops_pct = calculate_ops_pct(k, p, vocab_size, batch_size)
+                sycl_ms, sycl_mem = measurements["SYCL"]
+                baseline_ms, baseline_mem = measurements[baseline_name]
+                speedup = baseline_ms / sycl_ms if sycl_ms else float("inf")
+                print(
+                    f"{name:<19} {batch_size:>6} {vocab_size:>8} "
+                    f"{ops_pct:>5.0f}% "
+                    f"{sycl_ms:>12.3f} {baseline_ms:>13.3f} {speedup:>7.2f}x "
+                    f"{format_memory(sycl_mem):>10} "
+                    f"{format_memory(baseline_mem):>11} {mismatches:>10}"
+                )
+                case_index += 1
+            del source
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=
@@ -465,8 +665,36 @@ def main():
         action="store_true",
         help="Only print summary table",
     )
+    parser.add_argument(
+        "--mode",
+        choices=("sampler", "filter"),
+        default="sampler",
+        help="Benchmark sampling (default) or in-place filtering only",
+    )
+    parser.add_argument("--filter-seed", type=int, default=42)
+    parser.add_argument(
+        "--filter-baseline",
+        choices=("triton", "torch"),
+        help="Select one baseline for --mode filter",
+    )
 
     args = parser.parse_args()
+    if args.mode == "filter":
+        if args.filter_baseline is None:
+            parser.error("filter mode requires --filter-baseline")
+        if (
+            min(args.batch_sizes) < 1
+            or min(args.vocab_sizes) < 100
+            or max(args.vocab_sizes) > 2**24
+            or args.warmup_iters < 0
+            or args.benchmark_iters < 1
+        ):
+            parser.error(
+                "filter mode requires positive batch sizes, vocab sizes in "
+                "[100, 2**24], nonnegative warmups, and positive iterations"
+            )
+        run_filter_benchmark(args)
+        return
 
     # Print configuration
     print(f"Batch sizes: {args.batch_sizes}")

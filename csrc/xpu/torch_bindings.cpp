@@ -399,6 +399,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "Tensor! logits, Tensor? k, Tensor? p, str logprobs_mode, Tensor! seeds, "
       "float lambda) -> ()");
   xpu_ops.impl("topk_topp_sampler", torch::kXPU, &topk_topp_sampler);
+  xpu_ops.def("topk_topp_filter_(Tensor(a!) logits, Tensor? k, Tensor? p) -> ()");
+  xpu_ops.impl("topk_topp_filter_", torch::kXPU, &topk_topp_filter);
 
 #ifdef VLLM_MQA_LOGITS_ENABLED
   xpu_ops.def(
