@@ -4,7 +4,6 @@ import torch
 
 import vllm_xpu_kernels._xpu_C  # noqa: F401
 
-
 SAMPLER_TEST_SHAPES = [
     (rows, vocab)
     for rows in (1, 32, 1024)

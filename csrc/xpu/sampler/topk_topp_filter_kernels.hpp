@@ -187,7 +187,8 @@ inline Cutoff select_cutoff(
     uint32_t min_keys[kBuckets];
     uint32_t max_keys[kBuckets] = {};
 #pragma unroll
-    for (int i = 0; i < kBuckets; ++i) min_keys[i] = UINT32_MAX;
+    for (int i = 0; i < kBuckets; ++i)
+      min_keys[i] = UINT32_MAX;
     const auto visit = [&](float value, int col) {
       const uint32_t key = ordered_key(value);
       if ((key & prefix_mask) != prefix || !lower.keeps(key, col) ||
@@ -252,18 +253,26 @@ inline Cutoff select_cutoff(
         prefix = max_key;
         break;
       }
-      // Skip common digits without dropping fixed bits when the next digit overlaps.
+      // Skip common digits without dropping fixed bits when the next digit
+      // overlaps.
       shift = sycl::max(
           32 - kRadixBits - static_cast<int>(sycl::clz(min_key ^ max_key)), 0);
       prefix_mask |= ~((kBucketMask << shift) | ((1u << shift) - 1u));
       prefix = max_key & prefix_mask;
       if (!candidate_count && shift >= 4 && vocab > kCandidateCapacity) {
         // Avoid another global scan unless the selected bin fits in scratch.
-        const int population = sycl::reduce_over_group(
-            group, populations[choice], sycl::plus<>());
+        const int population =
+            sycl::reduce_over_group(group, populations[choice], sycl::plus<>());
         if (population <= kCandidateCapacity) {
           const int candidates_found = compact(
-              item, row, vocab, min_key, max_key, lower, candidates, indices,
+              item,
+              row,
+              vocab,
+              min_key,
+              max_key,
+              lower,
+              candidates,
+              indices,
               count);
           if (candidates_found <= kCandidateCapacity)
             candidate_count = candidates_found;
@@ -395,7 +404,8 @@ inline RowCandidates prepare_row_candidates(
     sycl::group_barrier(group);
   } else {
     for_each_logit(item, row, vocab, [&](float value, int) {
-      if (value != -INFINITY) result.min_val = sycl::fmin(result.min_val, value);
+      if (value != -INFINITY)
+        result.min_val = sycl::fmin(result.min_val, value);
       result.max_val = sycl::fmax(result.max_val, value);
     });
   }
@@ -416,9 +426,17 @@ inline Cutoff select_top_k_cutoff(
     RowCandidates& candidates) {
   const auto select = [&] {
     return select_cutoff(
-        item, row, vocab, ordered_key(candidates.min_val),
-        ordered_key(candidates.max_val), top_k_value, unfiltered,
-        scratch.candidates, scratch.indices, candidates.count, scratch.count);
+        item,
+        row,
+        vocab,
+        ordered_key(candidates.min_val),
+        ordered_key(candidates.max_val),
+        top_k_value,
+        unfiltered,
+        scratch.candidates,
+        scratch.indices,
+        candidates.count,
+        scratch.count);
   };
   Cutoff cutoff = select();
   // The candidate list is exact only above the largest discarded logit.
@@ -448,7 +466,10 @@ inline void filter_row(
   if (!use_k && !use_p) return;
 
   auto candidates = prepare_row_candidates(
-      item, row, vocab, use_k && top_k_value <= kMaxKForCandidateSearch,
+      item,
+      row,
+      vocab,
+      use_k && top_k_value <= kMaxKForCandidateSearch,
       scratch);
   if (candidates.max_val == -INFINITY) return;
 
@@ -462,13 +483,25 @@ inline void filter_row(
   if (use_p) {
     // When both are active, compute the probability mass after top-k.
     cutoff = select_cutoff(
-        item, row, vocab, sycl::max(ordered_key(candidates.min_val), cutoff.key),
+        item,
+        row,
+        vocab,
+        sycl::max(ordered_key(candidates.min_val), cutoff.key),
         ordered_key(candidates.max_val),
-        ProbabilityTarget{top_p_value, candidates.max_val}, cutoff,
-        scratch.candidates, scratch.indices, candidates.count, scratch.count);
+        ProbabilityTarget{top_p_value, candidates.max_val},
+        cutoff,
+        scratch.candidates,
+        scratch.indices,
+        candidates.count,
+        scratch.count);
   }
   mask_row(
-      item, row, vocab, cutoff, scratch.candidates, scratch.indices,
+      item,
+      row,
+      vocab,
+      cutoff,
+      scratch.candidates,
+      scratch.indices,
       candidates.count);
 }
 
@@ -486,17 +519,17 @@ inline void launch_filter_mode(
     sycl::local_accessor<int, 1> count(1, cgh);
     cgh.parallel_for(
         sycl::nd_range<1>(batch_size * group_size, group_size),
-        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(
-            sub_group_size)]] {
-          const auto batch_id = item.get_group_linear_id();
-          filter_row<has_k, has_p>(
-              item,
-              logits + batch_id * vocab_size,
-              vocab_size,
-              has_k ? top_k[batch_id] : vocab_size,
-              has_p ? top_p[batch_id] : 1.0f,
-              {&candidates[0], &indices[0], &count[0]});
-        });
+        [=](sycl::nd_item<1> item)
+            [[sycl::reqd_sub_group_size(sub_group_size)]] {
+              const auto batch_id = item.get_group_linear_id();
+              filter_row<has_k, has_p>(
+                  item,
+                  logits + batch_id * vocab_size,
+                  vocab_size,
+                  has_k ? top_k[batch_id] : vocab_size,
+                  has_p ? top_p[batch_id] : 1.0f,
+                  {&candidates[0], &indices[0], &count[0]});
+            });
   });
 }
 
