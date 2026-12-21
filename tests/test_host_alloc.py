@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import gc
+import os
 
+import numpy as np
 import pytest
 import torch
 
@@ -101,6 +103,48 @@ def test_host_alloc_rejects_empty(n_bytes: int) -> None:
         ops.xpu_host_alloc(n_bytes)
 
 
-def test_host_alloc_reports_device_limit() -> None:
-    with pytest.raises(RuntimeError, match="max_mem_alloc_size"):
+def test_host_alloc_rejects_more_than_physical_memory() -> None:
+    with pytest.raises(RuntimeError, match="physical memory"):
         ops.xpu_host_alloc(1 << 50)
+
+
+def test_host_alloc_beyond_device_memory() -> None:
+    """The op adds no limit of its own: a block larger than the device memory,
+    and so than max_mem_alloc_size, works if the driver supports it."""
+    width = 4096
+    rows = torch.xpu.get_device_properties().total_memory // width + 1024
+    page = os.sysconf("SC_PAGE_SIZE")
+    if os.sysconf("SC_AVPHYS_PAGES") * page < 2 * rows * width:
+        pytest.skip("not enough free host memory")
+    try:
+        host = ops.xpu_host_alloc(rows * width).view(rows, width)
+    except RuntimeError as e:
+        assert "max_mem_alloc_size" in str(e)
+        pytest.skip("the driver limits the size of a host allocation")
+    last = torch.arange(rows - 16, rows, dtype=torch.int32, device="cpu")
+    host[last.long()] = torch.arange(16, dtype=torch.uint8,
+                                     device="cpu")[:, None]
+    out = _gather(host, last.to("xpu"))
+    assert torch.equal(out.cpu(), host[last.long()])
+
+
+def test_host_alloc_swap_blocks_batch() -> None:
+    """Batched copies accept the buffer in both directions."""
+    blocks, size = 16, 1 << 16
+    host = ops.xpu_host_alloc(blocks * size)
+    expected = torch.randint(0, 256, (blocks * size, ), dtype=torch.uint8,
+                             device="cpu")
+    src = expected.to("xpu")
+    dst = torch.zeros_like(src)
+    offsets = np.arange(blocks, dtype=np.uint64) * np.uint64(size)
+
+    def pointers(t: torch.Tensor) -> torch.Tensor:
+        return torch.from_numpy(offsets + np.uint64(t.data_ptr()))
+
+    sizes = torch.from_numpy(np.full(blocks, size, dtype=np.uint64))
+    ops.swap_blocks_batch(pointers(src), pointers(host), sizes)
+    torch.xpu.synchronize()
+    assert torch.equal(host, expected)
+    ops.swap_blocks_batch(pointers(host), pointers(dst), sizes)
+    torch.xpu.synchronize()
+    assert torch.equal(dst.cpu(), expected)
