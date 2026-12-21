@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import functools
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -479,6 +479,28 @@ def ref_fused_moe_activation(act_output, gemm1_output, activation):
     moe_activation_op(activation)(act_output, gemm1_output)
 
 
+class UnfinalizedMoeOutput(NamedTuple):
+    """Fused MoE result before the weighted top-k reduction.
+
+    Returned by ``XpuFusedMoe.apply(..., finalize=False)``. The weighted
+    reduction of the routed rows is
+    ``output[t] = sum_j topk_weights[t, j] * gemm2_output[row_map[t, j]]``
+    over the entries with ``row_map[t, j] >= 0``.
+
+    Attributes:
+        gemm2_output: ``[num_tokens * top_k, hidden_size]`` GEMM2 output in
+            expert-grouped row order, before routing weights are applied.
+            ``hidden_size`` is the logical hidden size of ``output``; the
+            dtype is the grouped GEMM's output dtype, which may differ from
+            ``output.dtype``. Rows not referenced by ``row_map`` hold
+            unspecified values.
+        row_map: ``[num_tokens, top_k]`` int32 row of each token/top-k pair
+            in ``gemm2_output``; -1 denotes a non-local or invalid expert.
+    """
+    gemm2_output: torch.Tensor
+    row_map: torch.Tensor
+
+
 def ref_fused_moe(recipe,
                   output,
                   hidden_states,
@@ -499,12 +521,17 @@ def ref_fused_moe(recipe,
                   a1q_scale=None,
                   a2_scale=None,
                   gemm1_clamp_limit: Optional[float] = None,
+                  finalize: bool = True,
 ):
     """
     Reference fused MoE implementation with quantization simulation.
 
     Weights and scales are taken in the loaded [E, N, K] / [E, N, K // group]
     layout, not in any grouped-GEMM layout.
+
+    Returns ``output`` when ``finalize`` is True. Otherwise the weighted top-k
+    reduction is skipped, ``output`` is left unwritten and an
+    ``UnfinalizedMoeOutput`` is returned instead.
 
     Supported recipes:
         bf16          - no quantization (direct matmul)
@@ -666,6 +693,10 @@ def ref_fused_moe(recipe,
             out_i = out_i + w2_bias[i].to(compute_dtype)
         gemm2_output[offset:offset + n_tokens] = out_i
         offset += n_tokens
+
+    if not finalize:
+        return UnfinalizedMoeOutput(gemm2_output,
+                                    unpermuted_row_to_permuted_row)
 
     # ---- moe_gather (unchanged from _apply_kernel) ----
     torch.ops._moe_C.moe_gather(output, gemm2_output, topk_weights,
