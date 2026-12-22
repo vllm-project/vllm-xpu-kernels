@@ -363,8 +363,10 @@ class XeFMHAFwdSplitKVKernel {
         // Compact grid: use pre-computed tile range from work_list.
         // Python (build_decode_split_plan) has already folded the
         // single-split heuristic and balanced assignment into the plan.
+        // Clamp against windowed_k_blocks so empty KV rows never access cache.
         kv_split_offset = k_block0 + wl_tile_start;
-        num_effective_kv_blocks = wl_tile_count;
+        num_effective_kv_blocks =
+            cute::min(wl_tile_count, windowed_k_blocks - wl_tile_start);
         seq_num_kv_splits = (p.splits_per_seq != nullptr)
                                 ? p.splits_per_seq[idx_b]
                                 : num_kv_splits;
@@ -375,7 +377,7 @@ class XeFMHAFwdSplitKVKernel {
                                 ? p.splits_per_seq[idx_b]
                                 : num_kv_splits;
 
-        if (idx_kv_split >= seq_num_kv_splits) {
+        if (seq_num_kv_splits <= 0 || idx_kv_split >= seq_num_kv_splits) {
           continue;
         }
 
@@ -593,6 +595,7 @@ class ReduceSplitK {
     // per-batch mask: true = prefill, false = decode; nullptr = process all
     const bool* is_prefill;
     const int* splits_per_seq = nullptr;  // per-seq split counts
+    bool has_work_list = false;  // true when FMHAKernel ran compact work_list
     // softmax_lse output [num_heads_q, total_seqlen_q]; nullptr = disabled.
     float* softmax_lse = nullptr;
     int lse_stride = 0;
@@ -718,25 +721,17 @@ class ReduceSplitK {
                                   : num_kv_splits;
 
       int num_blocks_per_split =
-          cute::ceil_div(windowed_k_blocks, seq_num_kv_splits);
+          seq_num_kv_splits > 0
+              ? cute::ceil_div(windowed_k_blocks, seq_num_kv_splits)
+              : 0;
 
-      // is_single_split is a heuristic owned by the FMHA kernel; when the
-      // host provides splits_per_seq, the host has already applied the same
-      // policy (see build_decode_split_plan in flash_attn_interface.py), so
-      // trust it directly. Otherwise (legacy path), mirror the FMHA kernel.
-      //
-      // plan_driven also selects how empty splits are detected. In the legacy
-      // path the FMHA kernel derives each split's tile range from the same
-      // ceil_div(windowed_k_blocks, splits) formula, so
-      // "i * num_blocks_per_split >= windowed_k_blocks" identifies exactly the
-      // splits it skipped. The host plan instead partitions the tiles evenly
-      // (base / base+1) and guarantees every emitted split owns at least one
-      // tile, and that partition is *finer* than num_blocks_per_split; using
-      // the tile-derived guard there can therefore drop a split that really
-      // did produce output (e.g. 33 tiles over 8 splits).
-      const bool plan_driven = (p.splits_per_seq != nullptr);
+      // Only treat splits_per_seq as a complete work-list plan when an explicit
+      // work_list drove FMHAKernel's tile partitioning.
+      const bool plan_driven = p.has_work_list;
       int effective_splits;
-      if (plan_driven) {
+      if (windowed_k_blocks <= 0 || seq_num_kv_splits <= 0) {
+        effective_splits = 0;
+      } else if (plan_driven) {
         effective_splits = seq_num_kv_splits;
       } else {
         constexpr int tile_n = get<1>(typename FMHAKernel_::TileShapeQK{});
@@ -834,7 +829,9 @@ class ReduceSplitK {
       ElementLSE lse_exp_sum =
           reduce_over_group(get_work_group<1>(), local_weight, sycl::plus<>());
       lse_exp_sum = sycl::group_broadcast(get_work_group<1>(), lse_exp_sum, 0);
-      ElementLSE inv_lse_exp_sum = ElementLSE(1) / lse_exp_sum;
+      ElementLSE inv_lse_exp_sum = lse_exp_sum > ElementLSE(0)
+                                       ? ElementLSE(1) / lse_exp_sum
+                                       : ElementLSE(0);
 
       // Convert LSE values to normalized weights once per split. All output
       // elements reuse the SLM weights instead of recomputing exponentials.
@@ -851,8 +848,10 @@ class ReduceSplitK {
           global_q += idx_b * seq_len_qo;
         }
         p.softmax_lse[head_q * p.lse_stride + global_q] =
-            static_cast<float>(global_max_lse) +
-            sycl::log(static_cast<float>(lse_exp_sum));
+            lse_exp_sum > ElementLSE(0)
+                ? static_cast<float>(global_max_lse) +
+                      sycl::log(static_cast<float>(lse_exp_sum))
+                : -INFINITY;
       }
 
       sycl::group_barrier(get_work_group<3>());

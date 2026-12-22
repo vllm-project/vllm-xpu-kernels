@@ -8,7 +8,7 @@ import pytest
 import torch
 
 import vllm_xpu_kernels._xpu_C  # noqa: F401
-from tests.utils import format_tc, run_with_xpu_graph
+from tests.utils import REF_DEVICE, format_tc, run_with_xpu_graph
 from vllm_xpu_kernels.flash_attn_interface import flash_attn_varlen_func
 
 NUM_HEADS = [(8, 2)]
@@ -73,7 +73,8 @@ def ref_paged_attn(query: torch.Tensor,
                    v_descale: Optional[torch.Tensor] = None,
                    is_fp8kv: bool = False,
                    is_fp8_query: bool = False,
-                   dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+                   dtype: torch.dtype = torch.bfloat16,
+                   num_sink_tokens: int = 0) -> torch.Tensor:
     num_seqs = len(query_lens)
     block_tables = block_tables.cpu().numpy()
     if is_paged:
@@ -137,6 +138,7 @@ def ref_paged_attn(query: torch.Tensor,
             mask_left = torch.triu(empty_mask,
                                    diagonal=kv_len - query_len -
                                    window_size_left).bool().logical_not()
+            mask_left[:, :num_sink_tokens] = False
             mask_local = mask_right | mask_left
             attn.masked_fill_(mask_local, float("-inf"))
         if soft_cap is not None:
@@ -772,6 +774,56 @@ def test_decode_with_paged_kv(
     torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol), \
         f"{torch.max(torch.abs(output - ref_output))}"
     torch.xpu.empty_cache()
+
+
+# 16-bit query with 16-bit or fp8 KV, head_dim 128/256 decode tuned for CRI
+# (occupancy cap, split heuristic, per-subgroup split-K combine; head_dim 256
+# with GQA ratio > 8 uses the 16-row tile decode_policy_q16_h256_p64, ratio 18
+# in two work-groups, with fp16 GEMMs for bf16 Q and fp8 KV; fp16 Q with fp8
+# KV always uses 8-row tiles).
+# Long and batched sequences exercise the split-K path and the occupancy cap.
+# Requires the 8,{128,256},64 and 16,{128,256},64 tuples of
+# paged_decode_default.conf.
+@pytest.mark.parametrize("seq_lens", [
+    [(1, 523), (1, 37), (1, 2011)],
+    [(1, 13000)],
+    [(1, 700)] * 48,
+    [(1, 1), (1, 64), (1, 65)],
+])
+@pytest.mark.parametrize("num_heads", [(16, 2), (64, 4), (48, 4), (32, 2),
+                                       (72, 4)])
+@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("dtype,fp8_dtype,block_size", [
+    (torch.bfloat16, None, 64),
+    (torch.bfloat16, None, 128),
+    (torch.float16, None, 64),
+    (torch.float16, None, 128),
+    (torch.bfloat16, torch.float8_e4m3fn, 64),
+    (torch.bfloat16, torch.float8_e5m2, 64),
+    (torch.float16, torch.float8_e4m3fn, 64),
+],
+                         ids=format_tc)
+@torch.inference_mode()
+def test_decode_tuned(
+    seq_lens: list[tuple[int, int]],
+    num_heads: tuple[int, int],
+    head_size: int,
+    dtype: torch.dtype,
+    fp8_dtype: Optional[torch.dtype],
+    block_size: int,
+) -> None:
+    test_decode_with_paged_kv(seq_lens=seq_lens,
+                              num_heads=num_heads,
+                              head_size=head_size,
+                              dtype=dtype,
+                              block_size=block_size,
+                              soft_cap=None,
+                              num_blocks=2048,
+                              fa_version=2,
+                              q_dtype=None,
+                              is_sink=False,
+                              fp8_dtype=fp8_dtype,
+                              window_size=(-1, -1))
 
 
 # Head sizes whose per-head stride is not a multiple of 64 bytes (72/80 in
@@ -1557,6 +1609,7 @@ def ref_paged_decode_softmax_lse(
 @pytest.mark.parametrize("dtype", [torch.bfloat16], ids=format_tc)
 @pytest.mark.parametrize("num_splits_kv", [None, 1, 8])
 @pytest.mark.parametrize("use_split_plan", [False, True])
+@pytest.mark.parametrize("split_seq_major", [False, True])
 @pytest.mark.parametrize("extra", [(False, (-1, -1)), (True, (-1, -1)),
                                    (False, (127, -1))])
 @torch.inference_mode()
@@ -1568,6 +1621,7 @@ def test_decode_with_paged_kv_softmax_lse(
     dtype: torch.dtype,
     num_splits_kv: Optional[int],
     use_split_plan: bool,
+    split_seq_major: bool,
     extra: tuple[bool, tuple[int, int]],
 ) -> None:
     torch.set_default_device("xpu")
@@ -1577,6 +1631,9 @@ def test_decode_with_paged_kv_softmax_lse(
     is_sink, window_size = extra
     if use_split_plan and (num_splits_kv is None or num_splits_kv <= 1):
         pytest.skip("split plan requires num_splits_kv > 1")
+    if split_seq_major and (use_split_plan or num_splits_kv is None
+                            or num_splits_kv <= 1):
+        pytest.skip("split_seq_major only affects the uniform split grid")
     if window_size != (-1, -1) and os.getenv("SKIP_HANG_KERNEL") == "1":
         pytest.skip("skip local attn to avoid runtime hang on CI.")
 
@@ -1624,6 +1681,7 @@ def test_decode_with_paged_kv_softmax_lse(
         window_size=window_size,
         s_aux=sink,
         num_splits_kv=num_splits_kv,
+        split_seq_major=split_seq_major,
         return_softmax_lse=True,
         **kwargs,
     )
@@ -1691,6 +1749,28 @@ def test_decode_with_paged_kv_softmax_lse(
                      16,
                      32 * 16,
                      id="true-split-block16"),
+        # Tuned kernels (head-size buckets 128/256, 64-token tiles) combine
+        # splits per subgroup: 2 splits take the uniform-LSE fast path, 40
+        # splits take two 32-split steps, and head size 112 leaves the second
+        # 64-column slice partly empty.
+        pytest.param("true-tuned-two-splits",
+                     2,
+                     128,
+                     64,
+                     32 * 64 + 5,
+                     id="true-split-tuned-two-splits"),
+        pytest.param("true-tuned-steps",
+                     40,
+                     128,
+                     64,
+                     69 * 64 + 5,
+                     id="true-split-tuned-two-combine-steps"),
+        pytest.param("true-tuned-partial",
+                     8,
+                     112,
+                     64,
+                     40 * 64 + 3,
+                     id="true-split-tuned-partial-column-slice"),
     ],
 )
 @torch.inference_mode()
@@ -2350,6 +2430,7 @@ def test_decode_with_cross_layer_paged_kv(
 @pytest.mark.parametrize("is_sink", [False, True])
 @pytest.mark.parametrize("num_blocks", [4096])
 @pytest.mark.parametrize("use_graph", [False, True])
+@pytest.mark.parametrize("packed", [True, False])
 @torch.inference_mode()
 def test_spec_decode_uniform_qlen(
     q_len: int,
@@ -2362,8 +2443,16 @@ def test_spec_decode_uniform_qlen(
     is_sink: bool,
     num_blocks: int,
     use_graph: bool,
+    packed: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import vllm_xpu_kernels.flash_attn_interface as fai
+
+    # packed=True folds the q_len positions into the GQA head-group rows so KV
+    # is streamed once (kernel applies the per-position causal limit).
+    if packed and not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode needs CRI / NVL_P")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", packed)
 
     torch.set_default_device("xpu")
     torch.xpu.set_device("xpu:0")
@@ -2454,6 +2543,14 @@ def test_spec_decode_uniform_qlen(
     torch.xpu.empty_cache()
 
 
+def _spec_decode_packed(window_size=(-1, -1)) -> bool:
+    """Whether flash_attn_varlen_func runs spec decode as one packed XE3
+    launch (max_seqlen_q == spec_q_len) instead of q_len 1 decode rows."""
+    import vllm_xpu_kernels.flash_attn_interface as fai
+    return (fai._SPEC_DECODE_PACKED and tuple(window_size) == (-1, -1)
+            and fai._spec_decode_packed_supported(torch.xpu.current_device()))
+
+
 @pytest.mark.parametrize("query_lens", [(8, 1, 3, 4), (0, 8, 0, 3), (8, 0)])
 @pytest.mark.parametrize("window_size,is_sink", [((-1, -1), False),
                                                ((256, 0), False),
@@ -2480,10 +2577,11 @@ def test_spec_decode_varlen_graph_replay(query_lens, window_size, dtype,
     sink = torch.randn(4, dtype=dtype, device=device) if is_sink else None
     native_fwd = torch.ops._vllm_fa2_C.varlen_fwd
     launches = []
+    q_rows = 8 if _spec_decode_packed(window_size) else 1
 
     def checked_fwd(*args):
         launches.append(args[10])
-        assert args[10] == 1
+        assert args[10] == args[32] == q_rows
         return native_fwd(*args)
 
     monkeypatch.setattr(torch.ops._vllm_fa2_C, "varlen_fwd", checked_fwd)
@@ -2511,7 +2609,7 @@ def test_spec_decode_varlen_graph_replay(query_lens, window_size, dtype,
     graph = torch.xpu.XPUGraph()
     with torch.xpu.graph(graph):
         captured_output = run()
-    assert launches and all(length == 1 for length in launches)
+    assert launches and all(length == q_rows for length in launches)
 
     layouts = (query_lens, tuple(reversed(query_lens)),
                tuple(length // 2 for length in query_lens))
@@ -2565,7 +2663,7 @@ def test_spec_decode_varlen_kernel_error(provide_out, error_message,
 
     def missing_decode(*args):
         launches.append(args[10])
-        assert args[10] == 1
+        assert args[10] == args[32]
         raise error
 
     monkeypatch.setattr(torch.ops._vllm_fa2_C, "varlen_fwd", missing_decode)
@@ -2597,7 +2695,12 @@ def test_spec_decode_varlen_kernel_error(provide_out, error_message,
                                    atol=2e-2, rtol=1.5e-2)
         assert torch.count_nonzero(output[sum(query_lens):]).item() == 0
 
-    assert launches == [1]
+    # XE3 tries the packed launch first and retries q_len 1 decode rows only
+    # when the packed variant is not compiled.
+    expected = [1]
+    if _spec_decode_packed():
+        expected = [8, 1] if "not compiled" in error_message else [8]
+    assert launches == expected
     for actual, original in zip(metadata, original_metadata):
         torch.testing.assert_close(actual, original)
 
@@ -3329,6 +3432,33 @@ def test_varlen_bidir_fallback(seqs, window_size, clamp):
                                rtol=1e-2)
 
 
+# ---------------------------------------------------------------------------
+# XE3 attention coverage (paged decode tiles, speculative decode, sink tokens,
+# causal prefill tiles).
+# ---------------------------------------------------------------------------
+def ref_paged_attn_on_ref_device(**kwargs):
+    """Evaluate :func:`ref_paged_attn` entirely on REF_DEVICE.
+
+    ``ref_paged_attn`` is built from regular torch ops, so when it is handed
+    XPU tensors it is executed by the very backend that is under test.  Set
+    VLLM_XPU_TEST_REF_DEVICE=cpu to pin the whole reference computation to CPU
+    so that any misbehaviour of that backend cannot corrupt the reference as
+    well.  The result is returned on REF_DEVICE.
+    """
+    ref_kwargs = {
+        k: (v.to(REF_DEVICE) if isinstance(v, torch.Tensor) else v)
+        for k, v in kwargs.items()
+    }
+    # ref_paged_attn allocates helper tensors (masks) without an explicit
+    # device, so the default device has to follow the inputs.
+    default_device = torch.get_default_device()
+    torch.set_default_device(REF_DEVICE)
+    try:
+        return ref_paged_attn(**ref_kwargs)
+    finally:
+        torch.set_default_device(default_device)
+
+
 # Pages of 192 and 576 keys hold a non-power-of-two number of K tiles.
 NON_POW2_PAGE_SIZES = [192, 576]
 
@@ -3381,6 +3511,216 @@ GQA_FUSED_HEAD256_CASES = [
     # short prompts: the fused tiles fill one wave
     ((16, 2), [(16, 16)] * 63 + [(9, 9)]),
 ]
+
+
+def _ref_ragged_active(query, key_cache, value_cache, query_lens, kv_lens,
+                       block_tables, scale, window_size, dtype,
+                       sink=None, q_descale=None, k_descale=None,
+                       v_descale=None, is_fp8kv=False, is_fp8_query=False):
+    """Run ref_paged_attn over the active (query_len > 0) entries in order."""
+    active_q = []
+    active_kv = []
+    active_bt = []
+    for i, (ql, kvl) in enumerate(zip(query_lens, kv_lens)):
+        if ql > 0:
+            active_q.append(ql)
+            active_kv.append(kvl)
+            active_bt.append(block_tables[i])
+    total_active = sum(active_q)
+    if total_active == 0:
+        return torch.empty((0, query.shape[1], value_cache.shape[-1]),
+                           dtype=dtype,
+                           device=REF_DEVICE)
+    return ref_paged_attn_on_ref_device(
+        query=query[:total_active].contiguous(),
+        key_cache=key_cache.contiguous(),
+        value_cache=value_cache.contiguous(),
+        query_lens=active_q,
+        kv_lens=active_kv,
+        block_tables=torch.stack(active_bt, dim=0),
+        scale=scale,
+        window_size_left=window_size[0],
+        window_size_right=window_size[1],
+        casual=True,
+        is_paged=True,
+        sink=sink,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        is_fp8kv=is_fp8kv,
+        is_fp8_query=is_fp8_query,
+        dtype=dtype,
+    )
+
+
+# StreamingLLM attention-sink tokens with a sliding window: the
+# decode query sees KV positions [0, num_sink_tokens) and the window, and the
+# kernel skips the blocks in between. Sequences shorter than window + sinks
+# overlap the two ranges; 70 sinks span two 64-token tiles; forced splits put
+# the sink tile in a split of its own. Requires the local tuples of
+# paged_decode_default.conf (8,{64,128,256},64 and 8,128,16; s_aux with h64).
+@pytest.mark.parametrize("seq_lens", [[(1, 13000), (1, 523), (1, 37),
+                                       (1, 1100), (1, 2011)]])
+@pytest.mark.parametrize("head_size,block_size,num_heads,use_s_aux", [
+    pytest.param(128, 64, (32, 4), False, id="h128-b64"),
+    pytest.param(128, 16, (32, 4), False, id="h128-b16"),
+    pytest.param(256, 64, (32, 4), False, id="h256-b64"),
+    pytest.param(256, 1024, (32, 4), False, id="h256-b1024"),
+    pytest.param(64, 64, (8, 2), True, id="h64-b64-s_aux"),
+])
+@pytest.mark.parametrize("window_left", [127, 1023])
+@pytest.mark.parametrize("num_sink_tokens", [0, 4, 70])
+@pytest.mark.parametrize("fp8_dtype", [None, torch.float8_e4m3fn],
+                         ids=format_tc)
+@pytest.mark.parametrize("num_splits_kv", [None, 8])
+@torch.inference_mode()
+def test_decode_sink_tokens_sliding_window(
+    seq_lens: list[tuple[int, int]],
+    head_size: int,
+    block_size: int,
+    num_heads: tuple[int, int],
+    use_s_aux: bool,
+    window_left: int,
+    num_sink_tokens: int,
+    fp8_dtype: Optional[torch.dtype],
+    num_splits_kv: Optional[int],
+) -> None:
+    if os.getenv("SKIP_HANG_KERNEL") == "1":
+        pytest.skip("skip local attn to avoid runtime hang on CI.")
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    # Only the XE3 paged decode kernel (CRI / NVL_P) supports sinks.
+    if num_sink_tokens > 0 and not fai._spec_decode_packed_supported(0):
+        pytest.skip("num_sink_tokens > 0 needs CRI / NVL_P")
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    num_seqs = len(seq_lens)
+    query_lens = [x[0] for x in seq_lens]
+    kv_lens = [x[1] for x in seq_lens]
+    num_query_heads, num_kv_heads = num_heads
+    scale = head_size**-0.5
+    max_blocks_per_seq = (max(kv_lens) + block_size - 1) // block_size
+    num_blocks = num_seqs * max_blocks_per_seq
+
+    query = torch.randn(num_seqs, num_query_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(num_blocks,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.arange(num_seqs + 1, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32).view(
+        num_seqs, max_blocks_per_seq)
+    sink = (torch.randn(num_query_heads, dtype=dtype) if use_s_aux else None)
+
+    k_descale = v_descale = None
+    if fp8_dtype is not None:
+        k_descale = (key_cache.abs().max() / 200).to(torch.float32)
+        v_descale = (value_cache.abs().max() / 200).to(torch.float32)
+        key_cache = (key_cache / k_descale).to(fp8_dtype)
+        value_cache = (value_cache / v_descale).to(fp8_dtype)
+    scale_shape = (num_seqs, num_kv_heads)
+
+    output = flash_attn_varlen_func(
+        query,
+        key_cache,
+        value_cache,
+        1,
+        cu_query_lens,
+        max(kv_lens),
+        seqused_k=seq_k,
+        softmax_scale=scale,
+        causal=False,
+        block_table=block_tables,
+        k_descale=(k_descale.expand(scale_shape)
+                   if k_descale is not None else None),
+        v_descale=(v_descale.expand(scale_shape)
+                   if v_descale is not None else None),
+        window_size=(window_left, -1),
+        s_aux=sink,
+        num_splits_kv=num_splits_kv,
+        num_sink_tokens=num_sink_tokens)
+
+    ref_output = ref_paged_attn_on_ref_device(query=query,
+                                              key_cache=key_cache,
+                                              value_cache=value_cache,
+                                              query_lens=query_lens,
+                                              kv_lens=kv_lens,
+                                              block_tables=block_tables,
+                                              scale=scale,
+                                              casual=False,
+                                              is_paged=True,
+                                              sink=sink,
+                                              k_descale=k_descale,
+                                              v_descale=v_descale,
+                                              window_size_left=window_left,
+                                              window_size_right=-1,
+                                              is_fp8kv=fp8_dtype is not None,
+                                              dtype=dtype,
+                                              num_sink_tokens=num_sink_tokens)
+    tol = 1.5e-2 if fp8_dtype is not None else 1e-2
+    torch.testing.assert_close(output.to(REF_DEVICE),
+                               ref_output,
+                               atol=tol,
+                               rtol=tol)
+
+
+@torch.inference_mode()
+def test_sink_tokens_rejected_for_prefill() -> None:
+    torch.set_default_device("xpu")
+    q = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+    k = torch.randn(4, 64, 2, 64, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="num_sink_tokens"):
+        flash_attn_varlen_func(q,
+                               k,
+                               k,
+                               2,
+                               torch.tensor([0, 2, 4], dtype=torch.int32),
+                               128,
+                               seqused_k=torch.tensor([128, 128],
+                                                      dtype=torch.int32),
+                               causal=True,
+                               block_table=torch.arange(
+                                   4, dtype=torch.int32).view(2, 2),
+                               window_size=(31, 0),
+                               num_sink_tokens=4)
+
+
+@torch.inference_mode()
+def test_sink_tokens_ignored_without_window(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    # Sinks are a no-op without a sliding window, so they must not keep a
+    # spec-decode batch off the split-K decode path.
+    torch.set_default_device("xpu")
+    q = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+    k = torch.randn(4, 64, 2, 64, dtype=torch.bfloat16)
+    calls = []
+
+    def _spec(q, *args, **kwargs):
+        calls.append(1)
+        return torch.empty_like(q)
+
+    monkeypatch.setattr(fai, "_spec_decode_varlen_fwd", _spec)
+    flash_attn_varlen_func(q,
+                           k,
+                           k,
+                           2,
+                           torch.tensor([0, 2, 4], dtype=torch.int32),
+                           128,
+                           seqused_k=torch.tensor([128, 128],
+                                                  dtype=torch.int32),
+                           causal=True,
+                           block_table=torch.arange(4,
+                                                    dtype=torch.int32).view(
+                                                        2, 2),
+                           num_sink_tokens=4)
+    assert calls == [1]
 
 
 @pytest.mark.parametrize("block_size", NON_POW2_PAGE_SIZES)
@@ -3609,3 +3949,1802 @@ def test_varlen_causal_gqa_fused_head256(
                               fp8_dtype=None,
                               stride_pad=stride_pad,
                               nonpaged_gqa=True)
+
+
+# Graph-padded decode batch: trailing requests have seqused_k == 0. This is
+# the case split_seq_major targets. Active rows must match the reference and
+# padded rows must stay finite and be identical for both split orders.
+@pytest.mark.parametrize("num_real", [1, 2, 3])
+@pytest.mark.parametrize("num_splits_kv", [None, 8])
+@pytest.mark.parametrize("split_seq_major", [False, True])
+@pytest.mark.parametrize("num_heads,head_size", [((8, 2), 128),
+                                                 ((24, 4), 256)])
+@torch.inference_mode()
+def test_decode_paged_kv_padded_empty_seqs(
+    num_real: int,
+    num_splits_kv: Optional[int],
+    split_seq_major: bool,
+    num_heads: tuple[int, int],
+    head_size: int,
+) -> None:
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(42)
+
+    batch = 4
+    kv_len = 13000
+    block_size = 64
+    dtype = torch.bfloat16
+    num_query_heads, num_kv_heads = num_heads
+    kv_lens = [kv_len] * num_real + [0] * (batch - num_real)
+    scale = head_size**-0.5
+    max_num_blocks_per_seq = (kv_len + block_size - 1) // block_size
+    num_blocks = max_num_blocks_per_seq * batch
+
+    query = torch.randn(batch, num_query_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(num_blocks,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.arange(batch + 1, dtype=torch.int32)
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32).view(
+        batch, max_num_blocks_per_seq)
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+
+    def run(seq_major: bool):
+        return flash_attn_varlen_func(
+            query,
+            key_cache,
+            value_cache,
+            1,  # max_seqlen_q
+            cu_query_lens,
+            kv_len,
+            seqused_k=seqused_k,
+            softmax_scale=scale,
+            causal=False,
+            block_table=block_tables,
+            num_splits_kv=num_splits_kv,
+            split_seq_major=seq_major,
+            return_softmax_lse=True,
+        )
+
+    out, softmax_lse = run(split_seq_major)
+    assert softmax_lse.shape == (num_query_heads, batch)
+
+    ref_output = ref_paged_attn(query=query[:num_real],
+                                key_cache=key_cache,
+                                value_cache=value_cache,
+                                query_lens=[1] * num_real,
+                                kv_lens=kv_lens[:num_real],
+                                block_tables=block_tables[:num_real],
+                                scale=scale,
+                                window_size_left=-1,
+                                window_size_right=-1,
+                                casual=False,
+                                is_paged=True,
+                                dtype=dtype)
+    ref_lse = ref_paged_decode_softmax_lse(
+        query=query[:num_real],
+        key_cache=key_cache,
+        kv_lens=kv_lens[:num_real],
+        block_tables=block_tables[:num_real],
+        scale=scale,
+    )
+    torch.testing.assert_close(out[:num_real],
+                               ref_output,
+                               atol=1e-2,
+                               rtol=1e-2)
+    torch.testing.assert_close(softmax_lse[:, :num_real].float(),
+                               ref_lse.float(),
+                               atol=5e-2,
+                               rtol=5e-2)
+
+    # Padded rows: no NaN / Inf in the output and no NaN in the LSE.
+    assert torch.isfinite(out[num_real:]).all()
+    assert not torch.isnan(softmax_lse[:, num_real:]).any()
+
+    # The split order must not change any row, active or padded.
+    out_other, lse_other = run(not split_seq_major)
+    torch.testing.assert_close(out, out_other, atol=0, rtol=0)
+    torch.testing.assert_close(softmax_lse, lse_other, atol=0, rtol=0)
+    torch.xpu.empty_cache()
+
+
+# Host-plan (WorkList) variant of the padded-empty-sequence decode test.
+# Empty rows (kv_len == 0) must not dereference padded block-table entries or
+# read unwritten partials, and must emit exact zero output and -inf LSE on both
+# subgroup-combine (head_size >= 128) and SLM (head_size == 64) reduce paths.
+@pytest.mark.parametrize(
+    "kv_lens,num_splits_kv",
+    [
+        ([1024, 0], 4),
+        ([13000, 0, 13000, 0], 8),
+        ([0, 0], 4),
+    ],
+)
+@pytest.mark.parametrize(
+    "num_heads,head_size",
+    [((8, 2), 64), ((8, 2), 128), ((24, 4), 256)],
+)
+@pytest.mark.parametrize("pad_block_id", [0, -1])
+@torch.inference_mode()
+def test_decode_paged_kv_padded_empty_seqs_host_plan(
+    kv_lens: list[int],
+    num_splits_kv: int,
+    num_heads: tuple[int, int],
+    head_size: int,
+    pad_block_id: int,
+) -> None:
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(42)
+
+    batch = len(kv_lens)
+    block_size = 64
+    dtype = torch.bfloat16
+    num_query_heads, num_kv_heads = num_heads
+    max_kv_len = max(kv_lens)
+    scale = head_size**-0.5
+    max_num_blocks_per_seq = max(1, (max_kv_len + block_size - 1) // block_size)
+    num_blocks = max_num_blocks_per_seq * batch
+
+    query = torch.randn(batch, num_query_heads, head_size, dtype=dtype)
+    # Bias V non-zero so accidental block-0 reads on empty rows are obvious.
+    key_cache = torch.randn(num_blocks,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache) + 2.0
+    cu_query_lens = torch.arange(batch + 1, dtype=torch.int32)
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32).view(
+        batch, max_num_blocks_per_seq)
+    active_idx = [i for i, kv_len in enumerate(kv_lens) if kv_len > 0]
+    empty_idx = [i for i, kv_len in enumerate(kv_lens) if kv_len == 0]
+    for i in empty_idx:
+        block_tables[i].fill_(pad_block_id)
+    host_kv_lens = torch.tensor(kv_lens, dtype=torch.int32, device="cpu")
+
+    # Poison caching-allocator slots matching tmp_out and softmax_lse_accum so
+    # any unwritten partial read on an empty row surfaces as NaN.
+    poison_o = torch.full((batch, num_query_heads * num_splits_kv, head_size),
+                          float("nan"),
+                          dtype=dtype)
+    poison_lse = torch.full((batch, num_query_heads, num_splits_kv),
+                            float("nan"),
+                            dtype=torch.float32)
+    del poison_o, poison_lse
+
+    out, softmax_lse = flash_attn_varlen_func(
+        query,
+        key_cache,
+        value_cache,
+        1,  # max_seqlen_q
+        cu_query_lens,
+        max(1, max_kv_len),
+        host_kv_lens=host_kv_lens,
+        softmax_scale=scale,
+        causal=False,
+        block_table=block_tables,
+        num_splits_kv=num_splits_kv,
+        return_softmax_lse=True,
+    )
+    assert softmax_lse.shape == (num_query_heads, batch)
+
+    if active_idx:
+        active_t = torch.tensor(active_idx, dtype=torch.long)
+        ref_output = ref_paged_attn(
+            query=query[active_t],
+            key_cache=key_cache,
+            value_cache=value_cache,
+            query_lens=[1] * len(active_idx),
+            kv_lens=[kv_lens[i] for i in active_idx],
+            block_tables=block_tables[active_t],
+            scale=scale,
+            window_size_left=-1,
+            window_size_right=-1,
+            casual=False,
+            is_paged=True,
+            dtype=dtype,
+        )
+        ref_lse = ref_paged_decode_softmax_lse(
+            query=query[active_t],
+            key_cache=key_cache,
+            kv_lens=[kv_lens[i] for i in active_idx],
+            block_tables=block_tables[active_t],
+            scale=scale,
+        )
+        torch.testing.assert_close(out[active_t],
+                                   ref_output,
+                                   atol=1e-2,
+                                   rtol=1e-2)
+        torch.testing.assert_close(softmax_lse[:, active_t].float(),
+                                   ref_lse.float(),
+                                   atol=5e-2,
+                                   rtol=5e-2)
+
+    empty_t = torch.tensor(empty_idx, dtype=torch.long)
+    assert torch.equal(out[empty_t], torch.zeros_like(out[empty_t]))
+    assert torch.isneginf(softmax_lse[:, empty_t]).all()
+    torch.xpu.empty_cache()
+
+
+# Direct varlen_fwd guard: even if a caller passes a WorkList entry targeting a
+# zero-length sequence, the kernel clamps against windowed_k_blocks before
+# touching block_table / cache and reduces zero partials for the empty row.
+@pytest.mark.parametrize("num_heads,head_size", [((8, 2), 64), ((8, 2), 128)])
+@torch.inference_mode()
+def test_decode_paged_kv_empty_row_manual_work_list(
+    num_heads: tuple[int, int],
+    head_size: int,
+) -> None:
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(42)
+
+    batch = 2
+    kv_lens = [1024, 0]
+    num_splits_kv = 4
+    block_size = 64
+    dtype = torch.bfloat16
+    num_query_heads, num_kv_heads = num_heads
+    scale = head_size**-0.5
+    max_blocks = kv_lens[0] // block_size
+    num_blocks = max_blocks * batch
+
+    query = torch.randn(batch, num_query_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(num_blocks,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache) + 2.0
+    cu_query_lens = torch.arange(batch + 1, dtype=torch.int32)
+    block_tables = torch.zeros((batch, max_blocks), dtype=torch.int32)
+    block_tables[0] = torch.arange(max_blocks, dtype=torch.int32)
+    block_tables[1].fill_(0)
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+
+    splits_per_seq = torch.tensor([1, 1], dtype=torch.int32)
+    work_list = torch.tensor([[0, 0, max_blocks, 0], [1, 0, 1, 0]],
+                             dtype=torch.int32)
+
+    out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
+        query,
+        key_cache,
+        value_cache,
+        None,
+        cu_query_lens,
+        cu_query_lens,
+        seqused_k,
+        None,
+        block_tables,
+        None,
+        1,
+        kv_lens[0],
+        0.0,
+        None,
+        None,
+        None,
+        scale,
+        None,
+        False,
+        False,
+        -1,
+        -1,
+        0.0,
+        True,
+        None,
+        num_splits_kv,
+        False,
+        splits_per_seq,
+        work_list,
+    )
+    ref_output = ref_paged_attn(
+        query=query[:1],
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[1],
+        kv_lens=[kv_lens[0]],
+        block_tables=block_tables[:1],
+        scale=scale,
+        window_size_left=-1,
+        window_size_right=-1,
+        casual=False,
+        is_paged=True,
+        dtype=dtype,
+    )
+    ref_lse = ref_paged_decode_softmax_lse(
+        query=query[:1],
+        key_cache=key_cache,
+        kv_lens=[kv_lens[0]],
+        block_tables=block_tables[:1],
+        scale=scale,
+    )
+    torch.testing.assert_close(out[:1], ref_output, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(softmax_lse[:, :1].float(),
+                               ref_lse.float(),
+                               atol=5e-2,
+                               rtol=5e-2)
+    assert torch.equal(out[1:], torch.zeros_like(out[1:]))
+    assert torch.isneginf(softmax_lse[:, 1:]).all()
+    torch.xpu.empty_cache()
+
+
+# Direct varlen_fwd with count-only splits_per_seq (work_list=None): FMHAKernel
+# uses the legacy ceil-div / single-split partitioning, so ReduceSplitK must
+# retain legacy valid-split guards and never read unwritten trailing splits
+# (e.g. 33 KV tiles with 8 splits leaves split 7 unwritten at tile 35; 16 KV
+# tiles < kMinBlocksForSplit leaves splits 1..7 unwritten).
+@pytest.mark.parametrize(
+    "kv_tiles,num_splits_kv",
+    [
+        pytest.param(33, 8, id="33tiles-8splits-trailing-empty"),
+        pytest.param(16, 8, id="16tiles-8splits-single-split-fallback"),
+    ],
+)
+@pytest.mark.parametrize("num_heads,head_size", [((8, 2), 64), ((8, 2), 128)])
+@torch.inference_mode()
+def test_decode_paged_kv_count_only_splits_per_seq(
+    kv_tiles: int,
+    num_splits_kv: int,
+    num_heads: tuple[int, int],
+    head_size: int,
+) -> None:
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(42)
+
+    batch = 1
+    block_size = 64
+    kv_len = kv_tiles * block_size
+    dtype = torch.bfloat16
+    num_query_heads, num_kv_heads = num_heads
+    scale = head_size**-0.5
+
+    query = torch.randn(batch, num_query_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(kv_tiles,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.arange(batch + 1, dtype=torch.int32)
+    block_tables = torch.randperm(kv_tiles, dtype=torch.int32).view(
+        batch, kv_tiles)
+    seqused_k = torch.tensor([kv_len], dtype=torch.int32)
+    splits_per_seq = torch.tensor([num_splits_kv], dtype=torch.int32)
+
+    # Poison caching-allocator buffers matching tmp_out / softmax_lse_accum so
+    # reading any unwritten split immediately surfaces as NaN.
+    poison_o = torch.full((batch, num_query_heads * num_splits_kv, head_size),
+                          float("nan"),
+                          dtype=dtype)
+    poison_lse = torch.full((batch, num_query_heads, num_splits_kv),
+                            float("nan"),
+                            dtype=torch.float32)
+    del poison_o, poison_lse
+
+    out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
+        query,
+        key_cache,
+        value_cache,
+        None,
+        cu_query_lens,
+        cu_query_lens,
+        seqused_k,
+        None,
+        block_tables,
+        None,
+        1,
+        kv_len,
+        0.0,
+        None,
+        None,
+        None,
+        scale,
+        None,
+        False,
+        False,
+        -1,
+        -1,
+        0.0,
+        True,
+        None,
+        num_splits_kv,
+        False,
+        splits_per_seq,
+        None,  # work_list=None -> count-only splits_per_seq
+    )
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[1],
+        kv_lens=[kv_len],
+        block_tables=block_tables,
+        scale=scale,
+        window_size_left=-1,
+        window_size_right=-1,
+        casual=False,
+        is_paged=True,
+        dtype=dtype,
+    )
+    ref_lse = ref_paged_decode_softmax_lse(
+        query=query,
+        key_cache=key_cache,
+        kv_lens=[kv_len],
+        block_tables=block_tables,
+        scale=scale,
+    )
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(softmax_lse).all()
+    torch.testing.assert_close(out, ref_output, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(softmax_lse.float(),
+                               ref_lse.float(),
+                               atol=5e-2,
+                               rtol=5e-2)
+    torch.xpu.empty_cache()
+
+
+# Packed speculative decode at head_dim 256 with a GQA ratio of 8: Qwen3.5/3.6
+# (16 Q / 2 KV heads) verifying 2..7 draft tokens packs 24..64 rows per KV
+# head. 17..32 rows run on the 32-row tile decode_policy_q32_h256_p64 and
+# 33..64 rows on the 64-row tile decode_policy_q64_h256_p64, each in one
+# work-group. Covers 16-bit and fp8 KV with a 16-bit query, short and split-K
+# lengths, and the hybrid-model block sizes (1088 for 16-bit KV, 2176 for fp8
+# KV). A sink keeps the 16-row tile and is checked as well.
+# Requires the 32,256,64 and 64,256,64 tuples of paged_decode_default.conf.
+@pytest.mark.parametrize("q_len", [3, 4, 5, 8])
+@pytest.mark.parametrize("kv_lens", [[1328, 18, 463], [5000] * 8])
+@pytest.mark.parametrize("block_size", [64, 1088, 2176])
+@pytest.mark.parametrize("fp8_kv,fp8_query,is_sink", [
+    (False, False, False),
+    (True, False, False),
+    (False, False, True),
+])
+@torch.inference_mode()
+def test_spec_decode_packed_hd256_32_64row(
+    q_len: int,
+    kv_lens: list[int],
+    block_size: int,
+    fp8_kv: bool,
+    fp8_query: bool,
+    is_sink: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode needs CRI / NVL_P")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", True)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(3236)
+
+    num_seqs = len(kv_lens)
+    query_lens = [q_len] * num_seqs
+    num_query_heads, num_kv_heads, head_size = 16, 2, 256
+    dtype, fp8 = torch.bfloat16, torch.float8_e4m3fn
+    max_kv_len = max(kv_lens)
+    scale = head_size**-0.5
+    max_num_blocks_per_seq = (max_kv_len + block_size - 1) // block_size
+    num_blocks = 2 * num_seqs * max_num_blocks_per_seq
+
+    q_in = torch.randn(sum(query_lens),
+                       num_query_heads,
+                       head_size,
+                       dtype=dtype)
+    k_in = torch.randn(num_blocks,
+                       block_size,
+                       num_kv_heads,
+                       head_size,
+                       dtype=dtype)
+    v_in = torch.randn_like(k_in)
+    q_descale = k_descale = v_descale = None
+    scale_shape = (num_seqs, num_kv_heads)
+    # Rebinding q_in/k_in/v_in to the fp8 copies frees the 16-bit originals,
+    # keeping peak memory bounded at the large block sizes.
+    if fp8_query:
+        q_descale = (q_in.abs().max() / 200).float()
+        q_in = (q_in / q_descale).to(fp8)
+    if fp8_kv:
+        k_descale = (k_in.abs().max() / 200).float()
+        k_in = (k_in / k_descale).to(fp8)
+        v_descale = (v_in.abs().max() / 200).float()
+        v_in = (v_in / v_descale).to(fp8)
+    sink = torch.randn(num_query_heads, dtype=dtype) if is_sink else None
+
+    cu_query_lens = torch.tensor([0] + query_lens,
+                                 dtype=torch.int32).cumsum(dim=0,
+                                                           dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    block_tables = torch.randperm(num_blocks).to(torch.int32)
+    block_tables = block_tables[:num_seqs * max_num_blocks_per_seq].view(
+        num_seqs, max_num_blocks_per_seq)
+
+    # The packed variant must run to completion, without falling back to the
+    # expanded one for a missing decode config.
+    calls = {"packed": 0}
+    orig_packed = fai._spec_decode_packed_varlen_fwd
+
+    def _packed(*args, **kwargs):
+        out = orig_packed(*args, **kwargs)
+        calls["packed"] += 1
+        return out
+
+    monkeypatch.setattr(fai, "_spec_decode_packed_varlen_fwd", _packed)
+
+    def _expand(d):
+        return None if d is None else d.expand(scale_shape)
+
+    output = flash_attn_varlen_func(q_in,
+                                    k_in,
+                                    v_in,
+                                    q_len,
+                                    cu_query_lens,
+                                    max_kv_len,
+                                    seqused_k=seq_k,
+                                    q_descale=_expand(q_descale),
+                                    k_descale=_expand(k_descale),
+                                    v_descale=_expand(v_descale),
+                                    softmax_scale=scale,
+                                    causal=True,
+                                    block_table=block_tables,
+                                    s_aux=sink)
+    assert calls["packed"] == 1, "packed spec-decode path was not taken"
+
+    ref_output = ref_paged_attn(query=q_in,
+                                key_cache=k_in,
+                                value_cache=v_in,
+                                query_lens=query_lens,
+                                kv_lens=kv_lens,
+                                block_tables=block_tables,
+                                scale=scale,
+                                casual=True,
+                                is_paged=True,
+                                sink=sink,
+                                q_descale=q_descale,
+                                k_descale=k_descale,
+                                v_descale=v_descale,
+                                window_size_left=-1,
+                                window_size_right=-1,
+                                is_fp8kv=fp8_kv,
+                                is_fp8_query=fp8_query,
+                                dtype=dtype)
+    if fp8_query:
+        atol = rtol = 1e-1
+    elif fp8_kv:
+        atol = rtol = 1.5e-2
+    else:
+        atol, rtol = 2e-2, 1e-2
+    torch.testing.assert_close(output.to(dtype),
+                               ref_output,
+                               atol=atol,
+                               rtol=rtol)
+    torch.xpu.empty_cache()
+
+
+# split_seq_major must reach the kernel on the speculative-decode fast path
+# (MTP), including graph-padded batches with empty trailing sequences.
+@pytest.mark.parametrize("q_len", [2, 4])
+@pytest.mark.parametrize("num_real", [1, 2, 4])
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("split_seq_major", [False, True])
+@torch.inference_mode()
+def test_spec_decode_split_seq_major_padded(
+    q_len: int,
+    num_real: int,
+    packed: bool,
+    split_seq_major: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", packed)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(4242)
+
+    batch = 4
+    kv_len = 13000
+    block_size = 64
+    head_size = 128
+    dtype = torch.bfloat16
+    num_query_heads, num_kv_heads = 8, 2
+    kv_lens = [kv_len] * num_real + [0] * (batch - num_real)
+    scale = head_size**-0.5
+    max_num_blocks_per_seq = (kv_len + block_size - 1) // block_size
+    num_blocks = max_num_blocks_per_seq * batch
+
+    query = torch.randn(batch * q_len,
+                        num_query_heads,
+                        head_size,
+                        dtype=dtype)
+    key_cache = torch.randn(num_blocks,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.arange(0, (batch + 1) * q_len,
+                                 q_len,
+                                 dtype=torch.int32)
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32).view(
+        batch, max_num_blocks_per_seq)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+
+    orig_spec = fai._spec_decode_varlen_fwd
+    seen = {}
+
+    def _traced(*args, **kwargs):
+        seen["split_seq_major"] = kwargs.get("split_seq_major")
+        return orig_spec(*args, **kwargs)
+
+    monkeypatch.setattr(fai, "_spec_decode_varlen_fwd", _traced)
+    output = flash_attn_varlen_func(query,
+                                    key_cache,
+                                    value_cache,
+                                    q_len,
+                                    cu_query_lens,
+                                    kv_len,
+                                    seqused_k=seq_k,
+                                    softmax_scale=scale,
+                                    causal=True,
+                                    block_table=block_tables,
+                                    split_seq_major=split_seq_major)
+    assert seen.get("split_seq_major") is split_seq_major, \
+        "split_seq_major was not forwarded to the spec-decode path"
+
+    num_real_q = num_real * q_len
+    ref_output = ref_paged_attn(query=query[:num_real_q].contiguous(),
+                                key_cache=key_cache,
+                                value_cache=value_cache,
+                                query_lens=[q_len] * num_real,
+                                kv_lens=kv_lens[:num_real],
+                                block_tables=block_tables[:num_real],
+                                scale=scale,
+                                window_size_left=-1,
+                                window_size_right=-1,
+                                casual=True,
+                                is_paged=True,
+                                dtype=dtype)
+    torch.testing.assert_close(output[:num_real_q],
+                               ref_output,
+                               atol=2e-2,
+                               rtol=1e-2)
+    assert torch.isfinite(output[num_real_q:]).all()
+    torch.xpu.empty_cache()
+
+
+# Packed speculative decode at head_dim 256 with more than 16 rows per KV head:
+# Qwen3.8 (24 Q / 4 KV heads) verifying 2 or 3 draft tokens packs 18 or 24
+# rows, which run on the 16-row tile decode_policy_q16_h256_p64 in two
+# work-groups. Covers 16-bit and fp8 KV with a 16-bit query
+# (with and without a sink), short and split-K lengths, and the
+# hybrid-model block size. Requires the 16,256,64 tuples of
+# paged_decode_default.conf.
+@pytest.mark.parametrize("q_len", [3, 4])
+@pytest.mark.parametrize("kv_lens", [[1328, 18, 463], [5000] * 8])
+@pytest.mark.parametrize("block_size", [64, 1600])
+@pytest.mark.parametrize("fp8_kv,fp8_query,is_sink", [
+    (False, False, False),
+    (False, False, True),
+    (True, False, False),
+    (True, False, True),
+])
+@torch.inference_mode()
+def test_spec_decode_packed_hd256_16row(
+    q_len: int,
+    kv_lens: list[int],
+    block_size: int,
+    fp8_kv: bool,
+    fp8_query: bool,
+    is_sink: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode needs CRI / NVL_P")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", True)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(3168)
+
+    num_seqs = len(kv_lens)
+    query_lens = [q_len] * num_seqs
+    num_query_heads, num_kv_heads, head_size = 24, 4, 256
+    dtype, fp8 = torch.bfloat16, torch.float8_e4m3fn
+    max_kv_len = max(kv_lens)
+    scale = head_size**-0.5
+    max_num_blocks_per_seq = (max_kv_len + block_size - 1) // block_size
+    num_blocks = 2 * num_seqs * max_num_blocks_per_seq
+
+    q_in = torch.randn(sum(query_lens),
+                       num_query_heads,
+                       head_size,
+                       dtype=dtype)
+    k_in = torch.randn(num_blocks,
+                       block_size,
+                       num_kv_heads,
+                       head_size,
+                       dtype=dtype)
+    v_in = torch.randn_like(k_in)
+    q_descale = k_descale = v_descale = None
+    scale_shape = (num_seqs, num_kv_heads)
+    # Rebinding q_in/k_in/v_in to the fp8 copies frees the 16-bit originals,
+    # keeping peak memory bounded at block_size 1600.
+    if fp8_query:
+        q_descale = (q_in.abs().max() / 200).float()
+        q_in = (q_in / q_descale).to(fp8)
+    if fp8_kv:
+        k_descale = (k_in.abs().max() / 200).float()
+        k_in = (k_in / k_descale).to(fp8)
+        v_descale = (v_in.abs().max() / 200).float()
+        v_in = (v_in / v_descale).to(fp8)
+    sink = torch.randn(num_query_heads, dtype=dtype) if is_sink else None
+
+    cu_query_lens = torch.tensor([0] + query_lens,
+                                 dtype=torch.int32).cumsum(dim=0,
+                                                           dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    block_tables = torch.randperm(num_blocks).to(torch.int32)
+    block_tables = block_tables[:num_seqs * max_num_blocks_per_seq].view(
+        num_seqs, max_num_blocks_per_seq)
+
+    # The packed variant must run to completion, without falling back to the
+    # expanded one for a missing decode config.
+    calls = {"packed": 0}
+    orig_packed = fai._spec_decode_packed_varlen_fwd
+
+    def _packed(*args, **kwargs):
+        out = orig_packed(*args, **kwargs)
+        calls["packed"] += 1
+        return out
+
+    monkeypatch.setattr(fai, "_spec_decode_packed_varlen_fwd", _packed)
+
+    def _expand(d):
+        return None if d is None else d.expand(scale_shape)
+
+    output = flash_attn_varlen_func(q_in,
+                                    k_in,
+                                    v_in,
+                                    q_len,
+                                    cu_query_lens,
+                                    max_kv_len,
+                                    seqused_k=seq_k,
+                                    q_descale=_expand(q_descale),
+                                    k_descale=_expand(k_descale),
+                                    v_descale=_expand(v_descale),
+                                    softmax_scale=scale,
+                                    causal=True,
+                                    block_table=block_tables,
+                                    s_aux=sink)
+    assert calls["packed"] == 1, "packed spec-decode path was not taken"
+
+    ref_output = ref_paged_attn(query=q_in,
+                                key_cache=k_in,
+                                value_cache=v_in,
+                                query_lens=query_lens,
+                                kv_lens=kv_lens,
+                                block_tables=block_tables,
+                                scale=scale,
+                                casual=True,
+                                is_paged=True,
+                                sink=sink,
+                                q_descale=q_descale,
+                                k_descale=k_descale,
+                                v_descale=v_descale,
+                                window_size_left=-1,
+                                window_size_right=-1,
+                                is_fp8kv=fp8_kv,
+                                is_fp8_query=fp8_query,
+                                dtype=dtype)
+    if fp8_query:
+        atol = rtol = 1e-1
+    elif fp8_kv:
+        atol = rtol = 1.5e-2
+    else:
+        atol, rtol = 2e-2, 1e-2
+    torch.testing.assert_close(output.to(dtype),
+                               ref_output,
+                               atol=atol,
+                               rtol=rtol)
+    torch.xpu.empty_cache()
+
+
+# Mixed batch: spec decodes first (q_len each), then prefills. With the host
+# counts the decode part must take the spec-decode path and the result must
+# match the all-chunk-prefill path, also with the KV lengths as host_kv_lens.
+@pytest.mark.parametrize("q_len", [2, 4])
+@pytest.mark.parametrize("prefill_lens", [[37], [128, 5]])
+@pytest.mark.parametrize("host_lens", [False, True])
+def test_spec_decode_mixed_batch(q_len, prefill_lens, host_lens, monkeypatch):
+    import vllm_xpu_kernels.flash_attn_interface as fai
+    torch.set_default_device("xpu")
+    torch.manual_seed(11)
+    block_size, head_size, num_blocks = 64, 128, 512
+    num_query_heads, num_kv_heads = 8, 2
+    dtype = torch.bfloat16
+    decode_kv = [300, 1025, 4097]
+    q_lens = [q_len] * len(decode_kv) + prefill_lens
+    kv_lens = decode_kv + [n + 64 for n in prefill_lens]
+    num_seqs, total = len(q_lens), sum(q_lens)
+    query = torch.randn(total, num_query_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(
+        0, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    kv_kw = (dict(host_kv_lens=seq_k.cpu())
+             if host_lens else dict(seqused_k=seq_k))
+    max_kv_len = max(kv_lens)
+    block_tables = torch.randint(0, num_blocks,
+                                 (num_seqs, (max_kv_len + block_size - 1) //
+                                  block_size),
+                                 dtype=torch.int32)
+
+    def run(**kw):
+        return flash_attn_varlen_func(query, key_cache, value_cache,
+                                      max(q_lens), cu_query_lens, max_kv_len,
+                                      softmax_scale=head_size**-0.5,
+                                      causal=True, block_table=block_tables,
+                                      **kv_kw, **kw)
+
+    ref = run()
+    orig = fai._spec_decode_varlen_fwd
+    called = {"n": 0}
+
+    def _spy(*args, **kwargs):
+        called["n"] += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(fai, "_spec_decode_varlen_fwd", _spy)
+    out = run(num_decodes=len(decode_kv),
+              num_decode_tokens=q_len * len(decode_kv))
+    assert called["n"] == 1, "spec-decode path was not taken"
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=1e-2)
+
+
+# Without out, a mixed batch allocates the output itself: contiguous rows with
+# V's head size, as the unsplit call returns. MLA's V is narrower than Q (its
+# short last request stays on the spec-decode path: chunk prefill supports
+# head sizes up to 512), and the expanded spec-decode path writes contiguous
+# rows even for a transposed query.
+@pytest.mark.parametrize("head_sizes,num_heads,transposed_q,last_q_len", [
+    ((576, 512), (8, 1), False, 7),
+    ((128, 128), (8, 2), True, 37),
+])
+@pytest.mark.parametrize("packed", [True, False])
+def test_spec_decode_mixed_batch_out_alloc(head_sizes, num_heads, transposed_q,
+                                           last_q_len, packed, monkeypatch):
+    import vllm_xpu_kernels.flash_attn_interface as fai
+    if packed and not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode needs CRI / NVL_P")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", packed)
+    torch.set_default_device("xpu")
+    torch.manual_seed(12)
+    head_qk, head_v = head_sizes
+    num_query_heads, num_kv_heads = num_heads
+    block_size, num_blocks, q_len = 64, 512, 2
+    dtype = torch.bfloat16
+    decode_kv = [300, 1025]
+    q_lens = [q_len] * len(decode_kv) + [last_q_len]
+    kv_lens = decode_kv + [last_q_len + 64]
+    total = sum(q_lens)
+    if transposed_q:
+        # Dense, with the heads outermost in memory.
+        query = torch.randn(num_query_heads, total, head_qk,
+                            dtype=dtype).transpose(0, 1)
+    else:
+        query = torch.randn(total, num_query_heads, head_qk, dtype=dtype)
+    key_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_qk,
+                            dtype=dtype)
+    # MLA reads V from the first head_v columns of the K cache.
+    value_cache = (key_cache[..., :head_v]
+                   if head_v < head_qk else torch.randn_like(key_cache))
+    cu_query_lens = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(
+        0, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    max_kv_len = max(kv_lens)
+    block_tables = torch.randint(0, num_blocks,
+                                 (len(q_lens), (max_kv_len + block_size - 1) //
+                                  block_size),
+                                 dtype=torch.int32)
+
+    def run(**kw):
+        return flash_attn_varlen_func(query, key_cache, value_cache,
+                                      max(q_lens), cu_query_lens, max_kv_len,
+                                      seqused_k=seq_k,
+                                      softmax_scale=head_qk**-0.5,
+                                      causal=True, block_table=block_tables,
+                                      **kw)
+
+    ref = run()
+    out = run(num_decodes=len(decode_kv),
+              num_decode_tokens=q_len * len(decode_kv))
+    assert out.shape == ref.shape == (total, num_query_heads, head_v)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=1e-2)
+
+
+# spec_decode_expand_meta reads one KV length and one block-table row per
+# request on the device: malformed metadata must fail before the launch.
+def test_spec_decode_expand_meta_rejects_bad_metadata():
+    torch.set_default_device("xpu")
+    op = torch.ops._vllm_fa2_C.spec_decode_expand_meta
+    cu = torch.tensor([0, 1, 2], dtype=torch.int32)
+    kv = torch.tensor([5, 7], dtype=torch.int32)
+    bt = torch.zeros(2, 4, dtype=torch.int32)
+    _, seq, _ = op(cu, kv, bt, 2)
+    assert seq.tolist() == [5, 7]
+    for args, message in [
+        ((cu, kv.cpu(), bt, 2), "must be on XPU"),
+        ((cu, kv[:1], bt, 2), "an entry per request"),
+        ((cu, kv, bt[:1], 2), "an entry per request"),
+        ((cu.view(1, 3), kv, bt, 2), "must be 1-D"),
+        ((cu, kv, bt, -1), "non-negative"),
+    ]:
+        with pytest.raises(RuntimeError, match=message):
+            op(*args)
+
+
+# Packed spec decode only exists on CRI / NVL_P. If the packed head group lacks
+# a compiled decode config, the expanded decode variant must be used, not the
+# PyTorch reference fallback.
+@torch.inference_mode()
+def test_spec_decode_packed_falls_back_to_expanded(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(456)
+
+    q_len, block_size, head_size = 4, 64, 128
+    kv_lens = [523, 37, 1025]
+    num_seqs = len(kv_lens)
+    query_lens = [q_len] * num_seqs
+    num_query_heads, num_kv_heads = 16, 2
+    num_blocks = 2048
+    dtype = torch.bfloat16
+    max_kv_len = max(kv_lens)
+    scale = head_size**-0.5
+
+    query = torch.randn(sum(query_lens),
+                        num_query_heads,
+                        head_size,
+                        dtype=dtype)
+    key_cache = torch.randn(num_blocks,
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.tensor([0] + query_lens,
+                                 dtype=torch.int32).cumsum(dim=0,
+                                                           dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    max_num_blocks_per_seq = (max_kv_len + block_size - 1) // block_size
+    block_tables = torch.randint(0,
+                                 num_blocks,
+                                 (num_seqs, max_num_blocks_per_seq),
+                                 dtype=torch.int32)
+
+    calls = {"packed": 0}
+
+    def _packed_not_compiled(*args, **kwargs):
+        calls["packed"] += 1
+        raise RuntimeError("Paged decode kernel not compiled for this config")
+
+    def _no_reference_fallback(*args, **kwargs):
+        raise AssertionError("fell back to the PyTorch reference attention")
+
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", True)
+    monkeypatch.setattr(fai, "_spec_decode_packed_supported", lambda _: True)
+    monkeypatch.setattr(fai, "_spec_decode_packed_varlen_fwd",
+                        _packed_not_compiled)
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_reference_fallback)
+
+    output = flash_attn_varlen_func(query,
+                                    key_cache,
+                                    value_cache,
+                                    q_len,
+                                    cu_query_lens,
+                                    max_kv_len,
+                                    seqused_k=seq_k,
+                                    softmax_scale=scale,
+                                    causal=True,
+                                    block_table=block_tables)
+    assert calls["packed"] == 1, "packed spec decode was not attempted"
+
+    ref_output = ref_paged_attn(query=query.contiguous(),
+                                key_cache=key_cache.contiguous(),
+                                value_cache=value_cache.contiguous(),
+                                query_lens=query_lens,
+                                kv_lens=kv_lens,
+                                block_tables=block_tables,
+                                scale=scale,
+                                casual=True,
+                                is_paged=True,
+                                sink=None,
+                                window_size_left=-1,
+                                window_size_right=-1,
+                                dtype=dtype)
+    torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=1e-2)
+    torch.xpu.empty_cache()
+
+
+@pytest.mark.parametrize(
+    "query_lens,kv_lens,num_splits_kv,window_size",
+    [
+        ([8, 4], [2, 5], 16, (63, 0)),
+        ([2, 8], [1, 65], 8, (255, 0)),
+        ([4, 4, 2], [2, 129, 2], 16, (63, 0)),
+        ([3, 8, 2, 8, 8, 4], [65, 1, 8193, 129, 2, 5], 8, (255, 0)),
+    ],
+)
+@torch.inference_mode()
+def test_spec_decode_fully_masked_row_no_nan(
+    query_lens: list[int],
+    kv_lens: list[int],
+    num_splits_kv: int,
+    window_size: tuple[int, int],
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(0)
+
+    head_size, block_size = 64, 64
+    num_query_heads, num_kv_heads = 8, 1  # MQA
+    dtype = torch.bfloat16
+    scale = head_size**-0.5
+
+    num_seqs = len(query_lens)
+    max_kv = max(kv_lens)
+    blocks_per_seq = (max_kv + block_size - 1) // block_size
+    num_blocks = num_seqs * blocks_per_seq + 4
+
+    query = torch.randn(sum(query_lens), num_query_heads, head_size,
+                        dtype=dtype)
+    key_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size,
+                            dtype=dtype)
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.tensor([0] + query_lens,
+                                 dtype=torch.int32).cumsum(0,
+                                                           dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    block_tables = torch.randint(0, num_blocks,
+                                 (num_seqs, blocks_per_seq), dtype=torch.int32)
+
+    # Skip (not fail) if the config did not compile this tuple: the PyTorch
+    # fallback is not the code under test and NaNs on a fully-masked row.
+    used_fallback = {"flag": False}
+    orig_fallback = fai._fallback_varlen_attn
+
+    def _spy_fallback(*args, **kwargs):
+        used_fallback["flag"] = True
+        return orig_fallback(*args, **kwargs)
+
+    fai._fallback_varlen_attn = _spy_fallback
+    try:
+        output = flash_attn_varlen_func(query,
+                                        key_cache,
+                                        value_cache,
+                                        max(query_lens),
+                                        cu_query_lens,
+                                        max_kv,
+                                        seqused_k=seq_k,
+                                        softmax_scale=scale,
+                                        causal=True,
+                                        block_table=block_tables,
+                                        num_splits_kv=num_splits_kv,
+                                        window_size=list(window_size))
+    finally:
+        fai._fallback_varlen_attn = orig_fallback
+
+    if used_fallback["flag"]:
+        pytest.skip("paged-decode tuple not compiled; kernel not exercised")
+
+    # The whole point of the fix: fully-masked rows must stay finite (O = 0),
+    # never NaN/Inf. Before the guards this tensor was full of NaN.
+    assert torch.isfinite(output).all(), \
+        "fully-masked row poisoned the output with NaN/Inf"
+    torch.xpu.empty_cache()
+
+
+@torch.inference_mode()
+def test_bidir_rejects_sink_tokens():
+    """bidir_range with num_sink_tokens raises instead of dropping the sinks."""
+    torch.set_default_device("xpu")
+    q = torch.randn(2, 8, 64, dtype=torch.bfloat16)
+    k = torch.randn(4, 64, 2, 64, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="bidir_range does not support"):
+        flash_attn_varlen_func(q,
+                               k,
+                               k,
+                               1,
+                               torch.tensor([0, 1, 2], dtype=torch.int32),
+                               128,
+                               seqused_k=torch.tensor([128, 128],
+                                                      dtype=torch.int32),
+                               causal=True,
+                               block_table=torch.arange(
+                                   4, dtype=torch.int32).view(2, 2),
+                               window_size=(31, 0),
+                               num_sink_tokens=4,
+                               bidir_range=torch.tensor([[0, 127], [-1, -1]],
+                                                        dtype=torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.half], ids=format_tc)
+@torch.inference_mode()
+def test_decode_paged_kv_large_batch_offsets(
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 64-bit Q and Oaccum batch offsets in split-K paged decode."""
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    if not _is_xe3p():
+        pytest.skip("XE3 paged decode large-batch offset test.")
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("Unexpected fallback to reference attention")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+
+    num_seqs, kv_len, block_size, splits = 4100, 256, 64, 32
+    num_query_heads, num_kv_heads, head_size = 64, 4, 256
+    row_heads = 2048  # stride(0) = 524288 -> offset_q crosses 2^31 at 4096
+    assert 4096 * row_heads * head_size == (1 << 31)
+    assert 4096 * num_query_heads * head_size * splits == (1 << 31)
+
+    needed_bytes = 14 << 30
+    free_mem, total_mem = torch.xpu.mem_get_info()
+    if needed_bytes > 0.6 * total_mem or needed_bytes > free_mem:
+        pytest.skip(f"needs ~{needed_bytes / 2**30:.1f} GiB, "
+                    f"free {free_mem / 2**30:.1f} GiB")
+
+    torch.manual_seed(2026)
+    q_slab = torch.zeros((2 * num_seqs, row_heads, head_size), dtype=dtype)
+    query = q_slab[num_seqs:, :num_query_heads, :]
+    query.copy_(
+        torch.randn((num_seqs, num_query_heads, head_size), dtype=dtype) * 0.5)
+
+    blocks_per_seq = kv_len // block_size
+    pool_seqs = 16
+    num_blocks = pool_seqs * blocks_per_seq
+    key_cache = torch.randn(
+        (num_blocks, block_size, num_kv_heads, head_size), dtype=dtype) * 0.5
+    value_cache = torch.randn_like(key_cache) * 0.5
+    base_bt = torch.arange(num_blocks, dtype=torch.int32).view(
+        pool_seqs, blocks_per_seq)
+    block_table = base_bt[torch.arange(num_seqs) % pool_seqs]
+    cu_q = torch.arange(0, num_seqs + 1, dtype=torch.int32)
+    seqused_k = torch.full((num_seqs, ), kv_len, dtype=torch.int32)
+    scale = head_size**-0.5
+
+    out, lse = flash_attn_varlen_func(
+        query,
+        key_cache,
+        value_cache,
+        1,
+        cu_q,
+        kv_len,
+        seqused_k=seqused_k,
+        softmax_scale=scale,
+        causal=False,
+        block_table=block_table,
+        num_splits_kv=splits,
+        is_mix_batch=False,
+        return_softmax_lse=True,
+    )
+
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(lse).all()
+
+    group = num_query_heads // num_kv_heads
+    for b in (0, 1, 4095, 4096, 4097, num_seqs - 1):
+        blocks = block_table[b].long()
+        kb = key_cache[blocks].reshape(-1, num_kv_heads, head_size).float()
+        vb = value_cache[blocks].reshape(-1, num_kv_heads, head_size).float()
+        kh = kb.repeat_interleave(group, dim=1)
+        vh = vb.repeat_interleave(group, dim=1)
+        scores = torch.einsum("hd,khd->hk", query[b].float(), kh) * scale
+        ref_lse = torch.logsumexp(scores, dim=-1)
+        ref_out = torch.einsum("hk,khd->hd", scores.softmax(-1), vh)
+        torch.testing.assert_close(lse[:, b].float(),
+                                   ref_lse,
+                                   atol=5e-2,
+                                   rtol=1e-2)
+        torch.testing.assert_close(out[b].float(),
+                                   ref_out,
+                                   atol=2e-2,
+                                   rtol=1e-2)
+
+    del q_slab, out, lse
+    torch.xpu.empty_cache()
+
+
+@pytest.mark.parametrize(
+    "packed,window_size,route",
+    [
+        (True, (-1, -1), "auto"),
+        (True, (-1, -1), "native"),
+        (True, (-1, -1), "packed"),
+        (False, (-1, -1), "auto"),
+        (False, (128, 0), "auto"),
+    ],
+)
+@pytest.mark.parametrize("num_heads", [(64, 8), (80, 8), (16, 1)])
+@pytest.mark.parametrize("prec,with_sink", [
+    ("bf16", False),
+    ("fp8kv", False),
+    ("fp8kv", True),
+])
+@pytest.mark.parametrize("kv_mode", ["short_sp1", "long_sp_gt1"])
+@torch.inference_mode()
+def test_spec_decode_varlen_ragged_cu_seqlens_q(
+    packed: bool,
+    window_size: tuple[int, int],
+    route: str,
+    num_heads: tuple[int, int],
+    prec: str,
+    with_sink: bool,
+    kv_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ragged per-request q_len (including 0-length and 1-token
+    requests mixed with 2..4-token verify requests) must read q_len from device
+    cu_seqlens_q on both XE3 packed and expanded spec-decode paths without
+    assuming q_len == q.shape[0] // batch.
+    """
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    num_q_heads, num_kv_heads = num_heads
+    if packed and not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode requires CRI / NVL_P")
+    # route: let varlen_fwd pick, or force native / device-packed XE3 decode.
+    if route == "auto":
+        monkeypatch.delenv("VLLM_XPU_SPEC_DECODE_NATIVE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_XPU_SPEC_DECODE_NATIVE",
+                           "1" if route == "native" else "0")
+    if prec == "fp8" and not _is_xe3p():
+        pytest.skip("fp8 query decode requires XE3P")
+    if prec == "fp8" and window_size != (-1, -1):
+        pytest.skip("fp8 query SWA decode not in default config")
+    if with_sink and window_size != (-1, -1):
+        pytest.skip("sink tuple only compiled without local")
+    if window_size != (-1, -1) and num_q_heads // num_kv_heads > 8:
+        pytest.skip("local decode tuple only compiled for qgroup<=8")
+
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", packed)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(3801)
+
+    head_size, block_size = 128, 64
+    query_lens = [4, 1, 3, 2, 0, 1, 0]
+    if kv_mode == "short_sp1":
+        kv_lens = [256, 129, 193, 65, 0, 32, 0]
+    else:
+        kv_lens = [2048, 1025, 1537, 513, 0, 769, 0]
+    num_seqs = len(query_lens)
+    total_q = sum(query_lens)
+    max_q = max(query_lens)
+    max_kv = max(kv_lens)
+    blocks_per_seq = (max_kv + block_size - 1) // block_size
+    num_blocks = num_seqs * blocks_per_seq + 8
+    scale = head_size**-0.5
+
+    q_fp = torch.randn(total_q, num_q_heads, head_size,
+                       dtype=torch.bfloat16) * 0.5
+    kv_fp = torch.randn(num_blocks, block_size, num_kv_heads, 2, head_size,
+                        dtype=torch.bfloat16) * 0.5
+    fp8_dtype = torch.float8_e4m3fn
+    q_descale = k_descale = v_descale = None
+    scale_shape = (num_seqs, num_kv_heads)
+    if prec == "fp8":
+        q_descale = (q_fp.abs().max() / 200).float().clamp(min=1e-4)
+        q_in = (q_fp.float() / q_descale).to(fp8_dtype)
+    else:
+        q_in = q_fp
+    if prec in ("fp8kv", "fp8"):
+        k_descale = (kv_fp[..., 0, :].abs().max() / 200).float().clamp(
+            min=1e-4)
+        v_descale = (kv_fp[..., 1, :].abs().max() / 200).float().clamp(
+            min=1e-4)
+        kv_in = torch.empty_like(kv_fp, dtype=fp8_dtype)
+        kv_in[..., 0, :] = (kv_fp[..., 0, :].float() / k_descale).to(fp8_dtype)
+        kv_in[..., 1, :] = (kv_fp[..., 1, :].float() / v_descale).to(fp8_dtype)
+    else:
+        kv_in = kv_fp
+    k_in, v_in = kv_in[:, :, :, 0, :], kv_in[:, :, :, 1, :]
+    s_aux = (torch.randn(num_q_heads, dtype=torch.bfloat16) *
+             0.5 if with_sink else None)
+
+    cu_q = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        0, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    block_table = torch.randperm(num_blocks, dtype=torch.int32)[
+        :num_seqs * blocks_per_seq].view(num_seqs, blocks_per_seq).contiguous()
+    out = torch.empty(total_q, num_q_heads, head_size, dtype=torch.bfloat16)
+
+    calls = {"spec": 0, "packed": 0}
+    orig_spec = fai._spec_decode_varlen_fwd
+    orig_packed = fai._spec_decode_packed_varlen_fwd
+
+    def _spy_spec(*args, **kwargs):
+        calls["spec"] += 1
+        return orig_spec(*args, **kwargs)
+
+    def _spy_packed(*args, **kwargs):
+        calls["packed"] += 1
+        return orig_packed(*args, **kwargs)
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("Unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_spec_decode_varlen_fwd", _spy_spec)
+    monkeypatch.setattr(fai, "_spec_decode_packed_varlen_fwd", _spy_packed)
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+
+    flash_attn_varlen_func(
+        q_in,
+        k_in,
+        v_in,
+        max_seqlen_q=max_q,
+        cu_seqlens_q=cu_q,
+        max_seqlen_k=max_kv,
+        seqused_k=seq_k,
+        block_table=block_table,
+        softmax_scale=scale,
+        causal=True,
+        window_size=list(window_size),
+        q_descale=(None if q_descale is None else q_descale.expand(
+            scale_shape)),
+        k_descale=(None if k_descale is None else k_descale.expand(
+            scale_shape)),
+        v_descale=(None if v_descale is None else v_descale.expand(
+            scale_shape)),
+        s_aux=s_aux,
+        out=out,
+    )
+    assert calls["spec"] == 1
+    if packed:
+        assert calls["packed"] == 1
+
+    ref_out = _ref_ragged_active(
+        q_in,
+        k_in,
+        v_in,
+        query_lens,
+        kv_lens,
+        block_table,
+        scale,
+        window_size,
+        torch.bfloat16,
+        sink=s_aux,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        is_fp8kv=(prec in ("fp8kv", "fp8")),
+        is_fp8_query=(prec == "fp8"),
+    )
+    tol = 8e-2 if prec == "fp8" else 2e-2
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out.to(REF_DEVICE).float(),
+                               ref_out.float(),
+                               atol=tol,
+                               rtol=tol)
+    torch.xpu.empty_cache()
+
+
+@pytest.mark.parametrize(
+    "packed,window_size,route",
+    [
+        (True, (-1, -1), "auto"),
+        (True, (-1, -1), "native"),
+        (True, (-1, -1), "packed"),
+        (False, (-1, -1), "auto"),
+        (False, (128, 0), "auto"),
+    ],
+)
+@pytest.mark.parametrize("kv_base", [192, 2048])
+@torch.inference_mode()
+def test_spec_decode_full_xpu_graph_padded_mutated_cu_seqlens_q(
+    packed: bool,
+    window_size: tuple[int, int],
+    route: str,
+    kv_base: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FULL XPU-graph speculative-decode regression test:
+    Static graph buffers have padded q.shape[0] == batch * max_seqlen_q, while
+    cu_seqlens_q holds ragged / padded per-request query lengths that mutate
+    across graph replays without VLLM_XPU_SPEC_DECODE_MAX_QLEN=1.
+    """
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if packed and not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode requires CRI / NVL_P")
+    # route: let varlen_fwd pick, or force native / device-packed XE3 decode.
+    if route == "auto":
+        monkeypatch.delenv("VLLM_XPU_SPEC_DECODE_NATIVE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_XPU_SPEC_DECODE_NATIVE",
+                           "1" if route == "native" else "0")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", packed)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(38011)
+
+    batch, max_q = 6, 4
+    padded_tokens = batch * max_q  # q.shape[0] == batch * max_seqlen_q!
+    num_q_heads, num_kv_heads, head_size, block_size = 64, 8, 128, 64
+    max_kv = kv_base + 128
+    blocks_per_seq = (max_kv + block_size - 1) // block_size
+    num_blocks = batch * blocks_per_seq + 8
+    scale = head_size**-0.5
+
+    q_buf = torch.randn(padded_tokens, num_q_heads, head_size,
+                        dtype=torch.bfloat16) * 0.5
+    k_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size,
+                          dtype=torch.bfloat16) * 0.5
+    v_cache = torch.randn_like(k_cache)
+    block_table = torch.randperm(num_blocks, dtype=torch.int32)[
+        :batch * blocks_per_seq].view(batch, blocks_per_seq).contiguous()
+
+    init_qlens = [4, 2, 1, 3, 0, 0]
+    init_kvlens = [kv_base, kv_base - 31, kv_base + 17, kv_base - 63, 0, 0]
+    cu_q_buf = torch.tensor([0] + init_qlens, dtype=torch.int32).cumsum(
+        0, dtype=torch.int32)
+    seq_k_buf = torch.tensor(init_kvlens, dtype=torch.int32)
+    out_buf = torch.full((padded_tokens, num_q_heads, head_size),
+                         7.5,
+                         dtype=torch.bfloat16)
+
+    def _run():
+        flash_attn_varlen_func(
+            q_buf,
+            k_cache,
+            v_cache,
+            max_seqlen_q=max_q,
+            cu_seqlens_q=cu_q_buf,
+            max_seqlen_k=max_kv,
+            seqused_k=seq_k_buf,
+            block_table=block_table,
+            softmax_scale=scale,
+            causal=True,
+            window_size=list(window_size),
+            out=out_buf,
+        )
+
+    # Warmup + capture FULL XPU graph once.
+    _run()
+    torch.xpu.synchronize()
+    g = torch.xpu.XPUGraph()
+    with torch.xpu.graph(g):
+        _run()
+    torch.xpu.synchronize()
+
+    # Replay the SAME captured graph with mutated ragged, empty, and uniform
+    # cu_seqlens_q / seqused_k buffers.
+    replays = [
+        ([4, 2, 1, 3, 0, 0],
+         [kv_base, kv_base - 31, kv_base + 17, kv_base - 63, 0, 0]),
+        ([1, 1, 4, 2, 3, 1],
+         [kv_base + 3, kv_base - 11, kv_base + 64, kv_base, kv_base - 7, 33]),
+        ([0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]),
+        ([4, 4, 4, 4, 4, 4],
+         [kv_base + i * 13 for i in range(batch)]),
+    ]
+    for qlens, kvlens in replays:
+        cu_q_buf.copy_(
+            torch.tensor([0] + qlens, dtype=torch.int32).cumsum(
+                0, dtype=torch.int32))
+        seq_k_buf.copy_(torch.tensor(kvlens, dtype=torch.int32))
+        out_buf.fill_(7.5)
+        g.replay()
+        torch.xpu.synchronize()
+
+        total_active = sum(qlens)
+        ref_out = _ref_ragged_active(q_buf, k_cache, v_cache, qlens, kvlens,
+                                     block_table, scale, window_size,
+                                     torch.bfloat16)
+        if total_active > 0:
+            torch.testing.assert_close(
+                out_buf[:total_active].to(REF_DEVICE).float(),
+                ref_out.float(),
+                atol=2e-2,
+                rtol=1e-2)
+        if packed and total_active < padded_tokens:
+            # Native unpacked XE3 packed path must not touch padded tail slots.
+            assert torch.equal(
+                out_buf[total_active:],
+                torch.full_like(out_buf[total_active:], 7.5))
+        elif total_active < padded_tokens:
+            assert torch.isfinite(out_buf[total_active:]).all()
+
+    torch.xpu.empty_cache()
+
+
+@pytest.mark.parametrize("uniform_q_len", [True, False, None])
+@pytest.mark.parametrize("packed", [True, False])
+@torch.inference_mode()
+def test_spec_decode_uniform_q_len_flag(
+    uniform_q_len: Optional[bool],
+    packed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify explicit uniform_q_len hint works on both packed and expanded."""
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if packed and not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode requires CRI / NVL_P")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", packed)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(38012)
+
+    batch, q_len = 4, 3
+    num_q_heads, num_kv_heads, head_size, block_size = 16, 2, 128, 64
+    kv_lens = [512, 129, 1025, 64]
+    max_kv = max(kv_lens)
+    blocks_per_seq = (max_kv + block_size - 1) // block_size
+    num_blocks = batch * blocks_per_seq + 4
+    scale = head_size**-0.5
+
+    q = torch.randn(batch * q_len, num_q_heads, head_size,
+                    dtype=torch.bfloat16) * 0.5
+    k = torch.randn(num_blocks, block_size, num_kv_heads, head_size,
+                    dtype=torch.bfloat16) * 0.5
+    v = torch.randn_like(k)
+    cu_q = torch.arange(0, (batch + 1) * q_len, q_len, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    bt = torch.randperm(num_blocks, dtype=torch.int32)[
+        :batch * blocks_per_seq].view(batch, blocks_per_seq).contiguous()
+
+    out = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        max_seqlen_q=q_len,
+        cu_seqlens_q=cu_q,
+        max_seqlen_k=max_kv,
+        seqused_k=seq_k,
+        block_table=bt,
+        softmax_scale=scale,
+        causal=True,
+        uniform_q_len=uniform_q_len,
+    )
+    ref_out = ref_paged_attn_on_ref_device(
+        query=q.contiguous(),
+        key_cache=k.contiguous(),
+        value_cache=v.contiguous(),
+        query_lens=[q_len] * batch,
+        kv_lens=kv_lens,
+        block_tables=bt,
+        scale=scale,
+        window_size_left=-1,
+        window_size_right=-1,
+        casual=True,
+        is_paged=True,
+        dtype=torch.bfloat16,
+    )
+    torch.testing.assert_close(out.to(REF_DEVICE).float(),
+                               ref_out.float(),
+                               atol=2e-2,
+                               rtol=1e-2)
+    torch.xpu.empty_cache()
+
+
+@torch.inference_mode()
+def test_spec_decode_expanded_empty_rows_and_padded_tail(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expanded spec decode on the non-XE3 path: active rows with no visible
+    keys (kv_len < q_len) are zero (XE2's single-split kernel skips them), and
+    graph-padded tail rows stay finite."""
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    monkeypatch.setattr(fai, "_spec_decode_packed_supported", lambda _: False)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(38013)
+
+    max_q = 4
+    query_lens, kv_lens = [4, 2], [2, 64]
+    num_q_heads, num_kv_heads, head_size, block_size = 16, 2, 128, 64
+    batch = len(query_lens)
+    padded = batch * max_q
+    blocks_per_seq = (max(kv_lens) + block_size - 1) // block_size
+    num_blocks = batch * blocks_per_seq + 4
+    scale = head_size**-0.5
+
+    q = torch.randn(padded, num_q_heads, head_size, dtype=torch.bfloat16) * 0.5
+    k = torch.randn(num_blocks, block_size, num_kv_heads, head_size,
+                    dtype=torch.bfloat16) * 0.5
+    v = torch.randn_like(k)
+    cu_q = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        0, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    bt = torch.randperm(num_blocks, dtype=torch.int32)[
+        :batch * blocks_per_seq].view(batch, blocks_per_seq).contiguous()
+    out = torch.full((padded, num_q_heads, head_size), 7.5,
+                     dtype=torch.bfloat16)
+
+    fai._spec_decode_varlen_fwd(q, k, v, out, cu_q, seq_k, bt, max(kv_lens),
+                                None, None, scale, None, (-1, -1), 0.0,
+                                max_seqlen_q=max_q)
+
+    total_active = sum(query_lens)
+    # Request 0 has 2 keys for 4 positions: positions 0 and 1 see none.
+    assert torch.equal(out[:2], torch.zeros_like(out[:2]))
+    assert torch.isfinite(out[total_active:]).all()
+    ref_out = _ref_ragged_active(q[2:total_active], k, v, [2, 2], [2, 64],
+                                 bt, scale, (-1, -1), torch.bfloat16)
+    torch.testing.assert_close(out[2:total_active].to(REF_DEVICE).float(),
+                               ref_out.float(),
+                               atol=2e-2,
+                               rtol=1e-2)
+    torch.xpu.empty_cache()
+
+
+@torch.inference_mode()
+def test_spec_decode_packed_strided_out_keeps_padded_tail(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native packed spec decode into a last-dim-strided out: the contiguous
+    temporary is copied back whole, so graph-padded tail rows must keep the
+    caller's contents."""
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode requires CRI / NVL_P")
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(38014)
+
+    max_q = 4
+    query_lens, kv_lens = [4, 2], [256, 129]
+    num_q_heads, num_kv_heads, head_size, block_size = 16, 2, 128, 64
+    batch = len(query_lens)
+    padded = batch * max_q
+    blocks_per_seq = (max(kv_lens) + block_size - 1) // block_size
+    num_blocks = batch * blocks_per_seq + 4
+    scale = head_size**-0.5
+
+    q = torch.randn(padded, num_q_heads, head_size, dtype=torch.bfloat16) * 0.5
+    k = torch.randn(num_blocks, block_size, num_kv_heads, head_size,
+                    dtype=torch.bfloat16) * 0.5
+    v = torch.randn_like(k)
+    cu_q = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        0, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    bt = torch.randperm(num_blocks, dtype=torch.int32)[
+        :batch * blocks_per_seq].view(batch, blocks_per_seq).contiguous()
+    storage = torch.full((padded, num_q_heads, 2 * head_size), 7.5,
+                         dtype=torch.bfloat16)
+    out = storage[..., ::2]
+    assert out.stride(-1) != 1
+
+    fai._spec_decode_packed_varlen_fwd(q, k, v, out, batch, max_q, seq_k, bt,
+                                       max(kv_lens), None, None, scale, None,
+                                       0.0, cu_seqlens_q=cu_q)
+
+    total_active = sum(query_lens)
+    assert torch.equal(out[total_active:],
+                       torch.full_like(out[total_active:], 7.5))
+    ref_out = _ref_ragged_active(q, k, v, query_lens, kv_lens, bt, scale,
+                                 (-1, -1), torch.bfloat16)
+    torch.testing.assert_close(out[:total_active].to(REF_DEVICE).float(),
+                               ref_out.float(),
+                               atol=2e-2,
+                               rtol=1e-2)
+    torch.xpu.empty_cache()
+
+
+@pytest.mark.parametrize(
+    "q_len,spec_decode",
+    [(1, False), (4, True), (4, False), (16, True), (16, False)],
+)
+@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+def test_paged_kv_block_table_row_view(
+    q_len: int,
+    spec_decode: bool,
+    head_size: int,
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A block table whose rows are further apart than its width.
+
+    Shared-prefix (cascade) attention attends to a per-request suffix by
+    passing ``block_table[:, k:]``, a view with stride(0) > size(1). The
+    kernels index row i at ``i * size(1)``, so before the fix such a view
+    read the wrong blocks. The view must match the same table packed.
+
+    Each kernel path that receives the caller's table is covered: paged
+    decode (q_len 1), packed speculative decode (which passes the table
+    through, unlike the expanded variant that repacks it), and chunk prefill
+    (speculative decode disabled). The PyTorch fallback is rejected so the
+    comparison cannot pass without running the kernels.
+    """
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if spec_decode:
+        if not fai._spec_decode_packed_supported(0):
+            pytest.skip("packed spec decode needs CRI / NVL_P")
+        monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", True)
+    else:
+        monkeypatch.setattr(fai, "_SPEC_DECODE_MAX_QLEN", 0)
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to reference attention")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    calls = {"packed": 0}
+    if spec_decode:
+        orig_packed = fai._spec_decode_packed_varlen_fwd
+
+        def _packed(*args, **kwargs):
+            calls["packed"] += 1
+            return orig_packed(*args, **kwargs)
+
+        monkeypatch.setattr(fai, "_spec_decode_packed_varlen_fwd", _packed)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(0)
+    num_seqs, num_q_heads, num_kv_heads, block_size = 6, 16, 2, 64
+    skip_blocks, width = 3, 12
+    kv_lens = [
+        block_size * (width - skip_blocks) - 7 * i for i in range(num_seqs)
+    ]
+    num_blocks = num_seqs * width + 4
+    k_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=dtype
+    )
+    v_cache = torch.randn_like(k_cache)
+    full = torch.randperm(num_blocks, dtype=torch.int32)[
+        : num_seqs * width
+    ].view(num_seqs, width)
+    view = full[:, skip_blocks:]
+    assert view.stride(0) != view.size(1)
+    packed = view.contiguous()
+    q = torch.randn(num_seqs * q_len, num_q_heads, head_size, dtype=dtype)
+    cu_q = torch.arange(0, num_seqs * q_len + 1, q_len, dtype=torch.int32)
+    seqused = torch.tensor(kv_lens, dtype=torch.int32)
+    outs = []
+    for bt in (view, packed):
+        out = torch.empty_like(q)
+        flash_attn_varlen_func(
+            q,
+            k_cache,
+            v_cache,
+            max_seqlen_q=q_len,
+            cu_seqlens_q=cu_q,
+            max_seqlen_k=max(kv_lens),
+            seqused_k=seqused,
+            block_table=bt,
+            out=out,
+            softmax_scale=head_size**-0.5,
+            causal=True,
+        )
+        outs.append(out)
+    if spec_decode:
+        assert calls["packed"] == 2, "packed spec-decode path was not taken"
+    torch.testing.assert_close(outs[0], outs[1], atol=0, rtol=0)

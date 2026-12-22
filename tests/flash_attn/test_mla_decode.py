@@ -47,11 +47,12 @@ def _ref_mla_decode(
         kl = sk[i]
         nb = (kl + block_size - 1) // block_size
         idx = bt[i, :nb]
-        kv = cache[idx].reshape(-1, head_qk)[:kl]   # [kl, head_qk]
+        # fp32: torch 2.16.0+xpu returns wrong few-row bf16 GEMMs on CRI.
+        kv = cache[idx].reshape(-1, head_qk)[:kl].float()   # [kl, head_qk]
         k = kv                                      # [kl, head_qk]
         v = kv[:, :lora]                            # [kl, lora]
         q = torch.cat([q_nope[q0:q1],
-                       q_pe[q0:q1]], dim=-1)  # [ql, h_q, head_qk]
+                       q_pe[q0:q1]], dim=-1).float()  # [ql, h_q, head_qk]
         attn = torch.einsum("qhd,kd->hqk", q, k).float() * softmax_scale
         if causal and ql > 1:
             mask = torch.triu(
@@ -62,7 +63,7 @@ def _ref_mla_decode(
         attn = torch.softmax(attn, dim=-1).to(v.dtype)
         out = torch.einsum("hqk,kd->qhd", attn, v)
         out_chunks.append(out)
-    return torch.cat(out_chunks, dim=0)
+    return torch.cat(out_chunks, dim=0).to(q_nope.dtype)
 
 
 def _make_inputs(

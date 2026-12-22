@@ -367,6 +367,7 @@ struct DecodeKernelLauncher {
          args.window_size_left,
          static_cast<const bool*>(args.is_prefill),
          args.splits_per_seq,
+         args.work_list != nullptr && args.total_wgs > 0,
          args.softmax_lse,
          args.lse_stride},
         hw_info,

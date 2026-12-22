@@ -31,6 +31,40 @@ void cutlass_paged_decode_xe3(
     std::optional<const at::Tensor>& is_prefill,
     std::optional<at::Tensor>& splits_per_seq,
     std::optional<at::Tensor>& work_list,
-    std::optional<at::Tensor>& softmax_lse);
+    std::optional<at::Tensor>& softmax_lse,
+    int spec_q_len = 1,
+    int num_sink_tokens = 0,
+    bool split_seq_major = false,
+    // Pre-gathered packed Q [batch, Hq * spec_q_len, D] for native
+    // speculative decode (see flash_api.cpp); null reads query directly.
+    const at::Tensor* q_prepacked = nullptr);
+
+// Whether cutlass_paged_decode_xe3 runs this paged decode on the packed
+// 32/64-row head_dim-128 tiles (decode_policy_q32_h128_p64 /
+// decode_policy_q64_h128_p64). The host split heuristic uses it to model the
+// tile that actually launches.
+bool paged_decode_uses_q32_q64_tile(
+    const at::Tensor& query,
+    const at::Tensor& key_cache,
+    int max_seqlen_k,
+    bool is_causal,
+    bool is_local,
+    bool is_sink,
+    int spec_q_len = 1,
+    int batch_size = -1);
+
+// Rows per work-group of the head_dim 129..256 tile that
+// cutlass_paged_decode_xe3 launches for this paged decode (8, 16, 32 or 64; 0
+// for other head dims). The packed speculative decode passes num_heads_q *
+// spec_q_len query heads.
+int paged_decode_tile_rows(
+    const at::Tensor& query,
+    const at::Tensor& key_cache,
+    int max_seqlen_k,
+    bool is_causal,
+    bool is_local,
+    bool is_sink,
+    int spec_q_len = 1,
+    int batch_size = -1);
 
 }  // namespace vllm::xpu::xe3

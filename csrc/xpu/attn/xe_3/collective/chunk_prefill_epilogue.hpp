@@ -34,6 +34,7 @@
 
 #include <sycl/sycl.hpp>
 #include "cutlass/cutlass.h"
+#include "cutlass/fast_math.h"
 #include "cutlass/epilogue/dispatch_policy.hpp"
 #include "cutlass/epilogue/collective/collective_epilogue.hpp"
 #include "cutlass/epilogue/collective/detail.hpp"
@@ -510,8 +511,18 @@ class DecodeFwdEpilogue {
         intel::sg_size>;
 
   struct SharedStorageNone {};
+  static constexpr int kNumATiles = SGPerWG::value / ReduceK::value;
+  // When > 2 Q-tiles per WG would need >= 64 KiB of SLM for a_data (e.g.
+  // decode_policy_q32_h256_p64), reduce one a_tile per SLM pass to keep SLM
+  // <= 32 KiB (or <= 16 KiB for full fp8, preserving 2 WGs/Xe-core).
+  static constexpr bool kPassPerATile =
+      (kNumATiles > 2) &&
+      (size(SGTileShapeA{}) * SGPerWG{} * sizeof(ElementA) >= 65536);
+  static constexpr int kSmemATiles = kPassPerATile ? 1 : kNumATiles;
+
   struct SharedStorageReduceK {
-    cute::array<ElementA, size(SGTileShapeA{}) * SGPerWG{}> a_data;
+    cute::array<ElementA, size(SGTileShapeA{}) * ReduceK{} * kSmemATiles>
+        a_data;
     // copy_block_s2r reads a full subgroup width (intel::sg_size) from each
     // subgroup's row offset, so pad by one subgroup width to avoid
     // out-of-bounds SLM loads when ReduceSGQ > 1.
@@ -562,6 +573,8 @@ class DecodeFwdEpilogue {
     /* Complete softmax, dividing out sums. */
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA_sum.size(); i++)
+      // Fully-masked rows have a zero row sum; write 0 instead of 1/0 == inf
+      // so O == 0 instead of NaN (mirrors DecodeFwdEpilogue).
       rA_sum(i) =
           rA_sum(i) > ElementA(0) ? ElementA(1) / rA_sum(i) : ElementA(0);
 
@@ -600,7 +613,13 @@ class DecodeFwdEpilogue {
       TensorSink& tSink,  // Sink for current head
       int num_kv_splits,
       ElementLSE* ptr_lse = nullptr,  // softmax_lse row base (null = disabled)
-      int lse_stride = 0) {           // stride between packed GQA rows
+      int lse_stride = 0,             // stride between packed GQA rows
+      ElementO* unpacked_o_ptr = nullptr,
+      int64_t o_stride_seq = 0,
+      int64_t o_stride_heads = 0,
+      int spec_q_len_active = 0,
+      int spec_hg = 0,
+      cutlass::FastDivmod divmod_hg = {1}) {
     using namespace cute;
     using ElementA = typename FragA::element_type;
     constexpr float kLn2 = 0.6931471805599453f;
@@ -646,8 +665,11 @@ class DecodeFwdEpilogue {
           const int q_row = get<0>(blk_qv) * q_tile_rows + tile_row;
           if (local_row < out_rows && tile_row < q_tile_rows &&
               q_row < head_group_q) {
+            const int sink_idx = (spec_hg > 0)
+                                     ? (q_row - divmod_hg.div(q_row) * spec_hg)
+                                     : q_row;
             const ElementA sink_log2 = static_cast<ElementA>(
-                static_cast<float>(tSink(q_row)) * kLog2e);
+                static_cast<float>(tSink(sink_idx)) * kLog2e);
             const ElementA m_old = rA_max(i);
             const ElementA m_new = sycl::fmax(m_old, sink_log2);
             const ElementA scale_old = (m_new > m_old)
@@ -748,7 +770,108 @@ class DecodeFwdEpilogue {
 
     /* Reorder tile and write out */
     reorder(rA, tOrO);
-    copy(copy_o, tOrO, tOgO);
+    if (unpacked_o_ptr != nullptr) {
+      const int sg_q0 =
+          get<0>(blk_qv) * q_tile_rows + a_tile * sg_rows + rblk_q * out_rows;
+      constexpr int kOAtomsM = decltype(size<1>(tOgO))::value;
+      constexpr int kAtomORows = out_rows / kOAtomsM;
+      const int o_rows = get<0>(O.shape());
+      const int o_cols = get<1>(O.shape());
+      const int active_rows =
+          (spec_hg > 0) ? cute::min(head_group_q, spec_q_len_active * spec_hg)
+                        : head_group_q;
+      auto cOrO = thr_copy_o.partition_S(gO);
+      CUTLASS_PRAGMA_UNROLL
+      for (int m = 0; m < kOAtomsM; ++m) {
+        const int atom_q0 = sg_q0 + m * kAtomORows;
+        const int atom_valid =
+            cute::max(0, cute::min(kAtomORows, active_rows - atom_q0));
+        if (atom_valid <= 0) continue;
+        int pos0 = 0;
+        int h0 = 0;
+        divmod_hg(pos0, h0, atom_q0);
+        if (pos0 >= spec_q_len_active) continue;
+        const int r0 = cute::min(atom_valid, spec_hg - h0);
+        const int r1 = atom_valid - r0;
+        ElementO* o_base0 = unpacked_o_ptr + int64_t(pos0) * o_stride_seq +
+                            int64_t(h0) * o_stride_heads;
+        if (r1 == 0 && o_stride_heads == o_cols &&
+            (reinterpret_cast<uintptr_t>(o_base0) & 63u) == 0u) {
+#ifdef __SYCL_DEVICE_ONLY__
+          __builtin_IB_subgroup_setBlock2DAddressPayloadBase(
+              copy_o.payload, static_cast<long>((uint64_t)o_base0));
+          __builtin_IB_subgroup_setBlock2DAddressPayloadHeight(
+              copy_o.payload, r0 - 1);
+#endif
+          Tensor cO_atom = domain_offset(make_coord(-atom_q0, _0{}), cO);
+          Tensor gO_atom = local_tile(cO_atom, TileShapeO{}, blk_qv);
+          auto tOgO_atom = thr_copy_o.partition_D(gO_atom);
+          auto tOrO_m = tOrO(_, m, _);
+          auto tOgO_m = tOgO_atom(_, m, _);
+          copy(copy_o, tOrO_m, tOgO_m);
+        } else if (
+            o_stride_heads == o_cols &&
+            ((int64_t(o_stride_seq) | int64_t(o_stride_heads)) *
+                 int64_t(sizeof(ElementO)) % 64 ==
+             0) &&
+            (reinterpret_cast<uintptr_t>(o_base0) & 63u) == 0u) {
+          // The atom straddles positions: one 2D block store per position.
+          // Shifting the tile by the segment start gives the rows before it
+          // negative coordinates and the rows after it ones past the height,
+          // so the store writes only this position's rows.
+          auto tOrO_m = tOrO(_, m, _);
+          int seg = 0;
+          int pos = pos0;
+          int h = h0;
+          while (seg < atom_valid && pos < spec_q_len_active) {
+            const int n = cute::min(atom_valid - seg, spec_hg - h);
+            ElementO* base = unpacked_o_ptr + int64_t(pos) * o_stride_seq +
+                             int64_t(h) * o_stride_heads;
+#ifdef __SYCL_DEVICE_ONLY__
+            __builtin_IB_subgroup_setBlock2DAddressPayloadBase(
+                copy_o.payload, static_cast<long>((uint64_t)base));
+            __builtin_IB_subgroup_setBlock2DAddressPayloadHeight(
+                copy_o.payload, n - 1);
+#endif
+            Tensor cO_seg =
+                domain_offset(make_coord(-(atom_q0 + seg), _0{}), cO);
+            Tensor gO_seg = local_tile(cO_seg, TileShapeO{}, blk_qv);
+            auto tOgO_seg = thr_copy_o.partition_D(gO_seg);
+            copy(copy_o, tOrO_m, tOgO_seg(_, m, _));
+            seg += n;
+            ++pos;
+            h = 0;
+          }
+        } else {
+          auto tOrO_m = tOrO(_, m, _);
+          auto cOrO_m = cOrO(_, m, _);
+          const bool two_pos = (r0 > 0 && r1 > 0 && r1 <= spec_hg);
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < tOrO_m.size(); ++i) {
+            const int q_row = get<0>(cOrO_m(i));
+            const int v_col = get<1>(cOrO_m(i));
+            if (q_row < active_rows && q_row < o_rows && v_col < o_cols) {
+              int pos = 0;
+              int h = 0;
+              if (two_pos) {
+                const int local_r = q_row - atom_q0;
+                pos = (local_r < r0) ? pos0 : (pos0 + 1);
+                h = (local_r < r0) ? (h0 + local_r) : (local_r - r0);
+              } else {
+                divmod_hg(pos, h, q_row);
+              }
+              if (pos < spec_q_len_active) {
+                unpacked_o_ptr
+                    [int64_t(pos) * o_stride_seq + int64_t(h) * o_stride_heads +
+                     v_col] = static_cast<ElementO>(tOrO_m(i));
+              }
+            }
+          }
+        }
+      }
+    } else {
+      copy(copy_o, tOrO, tOgO);
+    }
   }
 
   // Reduce k-blocks of A and A_sum across WG, if needed.
@@ -775,7 +898,7 @@ class DecodeFwdEpilogue {
       /* Set up SLM tensors and partition A tiles among participating subgroups
        */
       auto shape_A =
-          append(append(SGTileShapeA{}, ReduceK{}), SGPerWG{} / ReduceK{});
+          append(append(SGTileShapeA{}, ReduceK{}), Int<kSmemATiles>{});
       auto shape_A_row = make_shape(
           get<0>(SGTileShapeO{}),
           shape(ReduceSGLayout{}),
@@ -813,7 +936,9 @@ class DecodeFwdEpilogue {
       copy_block_r2s(tA_max, sA_max(_, _, k_blk, a_tile));
       barrier_arrive(ScopeWorkgroup, SemanticsRelease | SemanticsWGMemory);
       copy_block_r2s(tA_sum, sA_sum(_, _, k_blk, a_tile));
-      copy_block_r2s(tArA, sA(_, _, _, k_blk, a_tile), sA_coords);
+      if constexpr (!kPassPerATile) {
+        copy_block_r2s(tArA, sA(_, _, _, k_blk, a_tile), sA_coords);
+      }
 
       bool active = (k_blk < size(ReduceSGLayout{})) ||
                     (ReduceK{} == size(ReduceSGLayout{}));  // help compiler out
@@ -853,7 +978,7 @@ class DecodeFwdEpilogue {
       barrier_wait(ScopeWorkgroup, SemanticsAcquire | SemanticsWGMemory);
 
       if (active) {
-        /* Read A/A_sum back from SLM, align scaling to new maxima, and reduce.
+        /* Read A_sum back from SLM, align scaling to new maxima, and reduce.
          */
         clear(rA_sum);
 
@@ -867,7 +992,39 @@ class DecodeFwdEpilogue {
             rA_sum(i) += rA_sum_read(i) * rA_kmax[kr](i);
           }
         }
+      }
 
+      if constexpr (kPassPerATile) {
+        // Reduce one a_tile per SLM pass so large multi-Q-tile policies (e.g.
+        // q32_h256) keep a_data compact in SLM. Every subgroup participates in
+        // every barrier.
+        CUTLASS_PRAGMA_UNROLL
+        for (int p = 0; p < kNumATiles; ++p) {
+          if (a_tile == p) {
+            copy_block_r2s(tArA, sA(_, _, _, k_blk, 0), sA_coords);
+          }
+          barrier_arrive(ScopeWorkgroup, SemanticsRelease | SemanticsWGMemory);
+          barrier_wait(ScopeWorkgroup, SemanticsAcquire | SemanticsWGMemory);
+          if (active && a_tile == p) {
+            clear(rA);
+            CUTLASS_PRAGMA_UNROLL
+            for (int kr = 0; kr < ReduceK{}; kr++) {
+              ReduceFragA rA_read;
+              copy_block_s2r(
+                  sA(_, _, k_blk, kr, 0), sA_coords(_, _, 0), rA_read);
+              CUTLASS_PRAGMA_UNROLL
+              for (int i = 0; i < rA_read.size(); i++) {
+                rA(i) += rA_read(i) * broadcast<0>(rA_kmax[kr], rA, i);
+              }
+            }
+          }
+          if (p + 1 < kNumATiles) {
+            barrier_arrive(
+                ScopeWorkgroup, SemanticsRelease | SemanticsWGMemory);
+            barrier_wait(ScopeWorkgroup, SemanticsAcquire | SemanticsWGMemory);
+          }
+        }
+      } else if (active) {
         clear(rA);
 
         CUTLASS_PRAGMA_UNROLL
