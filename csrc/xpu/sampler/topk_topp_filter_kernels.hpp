@@ -6,12 +6,11 @@
 
 namespace vllm::xpu::topk_topp_filter_impl {
 
-constexpr int group_size = 512;
+constexpr int max_group_size = 512;
 constexpr int sub_group_size = 16;
-constexpr int VEC_SIZE = 8;
+constexpr int VEC_SIZE = 16;
 
 constexpr int kCandidatesPerWorkItem = 4;
-constexpr int kCandidateCapacity = group_size * kCandidatesPerWorkItem;
 constexpr int kMaxKForCandidateSearch = 128;
 
 template <bool write_back = false, typename F>
@@ -20,12 +19,24 @@ inline void for_each_logit(
     std::conditional_t<write_back, float*, const float*> row,
     int vocab,
     F visit) {
+  if (vocab < max_group_size) {
+    const int col = item.get_local_linear_id();
+    if (col < vocab) {
+      if constexpr (write_back) {
+        row[col] = visit(row[col], col);
+      } else {
+        visit(row[col], col);
+      }
+    }
+    return;
+  }
+
   namespace syclex = sycl::ext::oneapi::experimental;
   const auto sg = item.get_sub_group();
   const int lane = sg.get_local_linear_id();
   constexpr int tile = sub_group_size * VEC_SIZE;
   int base = sg.get_group_linear_id() * tile;
-  for (; base + tile <= vocab; base += group_size * VEC_SIZE) {
+  for (; base + tile <= vocab; base += max_group_size * VEC_SIZE) {
     float values[VEC_SIZE];
     syclex::group_load(
         sg,
@@ -87,6 +98,7 @@ inline int compact(
     int* indices,
     int* count) {
   const int local_id = item.get_local_linear_id();
+  const int capacity = item.get_local_range(0) * kCandidatesPerWorkItem;
   auto group = item.get_group();
   if (local_id == 0) *count = 0;
   sycl::group_barrier(group);
@@ -101,7 +113,7 @@ inline int compact(
     if (key >= low && key <= high && lower.keeps(key, col) &&
         value != -INFINITY) {
       const int slot = next.fetch_add(1);
-      if (slot < kCandidateCapacity) {
+      if (slot < capacity) {
         candidates[slot] = value;
         indices[slot] = col;
       }
@@ -120,6 +132,7 @@ inline int find_tie_boundary(
     int limit) {
   auto group = item.get_group();
   const int local_id = item.get_local_linear_id();
+  const int group_size = item.get_local_range(0);
   if (rank == 1) {
     int first = vocab;
     for (int col = local_id; col <= limit; col += group_size) {
@@ -171,6 +184,8 @@ inline Cutoff select_cutoff(
   constexpr uint32_t kBucketMask = kBuckets - 1;
   auto group = item.get_group();
   const int local_id = item.get_local_linear_id();
+  const int group_size = item.get_local_range(0);
+  const int capacity = group_size * kCandidatesPerWorkItem;
   const int start = low == high ? 0 : (31 - sycl::clz(low ^ high));
   int shift = weighted ? sycl::max(start - kRadixBits + 1, 0)
                        : start / kRadixBits * kRadixBits;
@@ -200,15 +215,29 @@ inline Cutoff select_cutoff(
       if constexpr (weighted) {
         weight = sycl::native::exp(value - target.row_max);
       }
-#pragma unroll
-      for (int i = 0; i < kBuckets; ++i) {
-        const bool match = digit == i;
-        bins[i] += match ? weight : 0.0f;
+      // Update only the selected bucket, keeping its index compile-time.
+      const auto add = [&](auto bucket) {
+        constexpr int i = decltype(bucket)::value;
+        bins[i] += weight;
         if constexpr (weighted) {
-          populations[i] += match;
-          min_keys[i] = sycl::min(min_keys[i], match ? key : UINT32_MAX);
-          max_keys[i] = sycl::max(max_keys[i], match ? key : 0u);
+          ++populations[i];
+          min_keys[i] = sycl::min(min_keys[i], key);
+          max_keys[i] = sycl::max(max_keys[i], key);
         }
+      };
+      switch (digit) {
+        case 0:
+          add(std::integral_constant<int, 0>{});
+          break;
+        case 1:
+          add(std::integral_constant<int, 1>{});
+          break;
+        case 2:
+          add(std::integral_constant<int, 2>{});
+          break;
+        default:
+          add(std::integral_constant<int, 3>{});
+          break;
       }
     };
     const int size = candidate_count ? candidate_count : vocab;
@@ -259,11 +288,11 @@ inline Cutoff select_cutoff(
           32 - kRadixBits - static_cast<int>(sycl::clz(min_key ^ max_key)), 0);
       prefix_mask |= ~((kBucketMask << shift) | ((1u << shift) - 1u));
       prefix = max_key & prefix_mask;
-      if (!candidate_count && shift >= 4 && vocab > kCandidateCapacity) {
+      if (!candidate_count && shift >= 4 && vocab > capacity) {
         // Avoid another global scan unless the selected bin fits in scratch.
         const int population =
             sycl::reduce_over_group(group, populations[choice], sycl::plus<>());
-        if (population <= kCandidateCapacity) {
+        if (population <= capacity) {
           const int candidates_found = compact(
               item,
               row,
@@ -274,8 +303,7 @@ inline Cutoff select_cutoff(
               candidates,
               indices,
               count);
-          if (candidates_found <= kCandidateCapacity)
-            candidate_count = candidates_found;
+          if (candidates_found <= capacity) candidate_count = candidates_found;
         }
       }
     } else {
@@ -320,6 +348,7 @@ inline void mask_row(
     const int* indices,
     int candidate_count) {
   const int local_id = item.get_local_linear_id();
+  const int group_size = item.get_local_range(0);
   if (candidate_count) {
     // The small-k path has every survivor in local memory.
 #pragma unroll 4
@@ -366,6 +395,7 @@ inline RowCandidates prepare_row_candidates(
     FilterScratch scratch) {
   const auto group = item.get_group();
   const int local_id = item.get_local_linear_id();
+  const int group_size = item.get_local_range(0);
   RowCandidates result;
   if (try_fast_k) {
     std::array<float, kCandidatesPerWorkItem> best;
@@ -400,7 +430,7 @@ inline RowCandidates prepare_row_candidates(
     }
     result.discarded =
         sycl::reduce_over_group(group, result.discarded, sycl::maximum<>());
-    result.count = kCandidateCapacity;
+    result.count = group_size * kCandidatesPerWorkItem;
     sycl::group_barrier(group);
   } else {
     for_each_logit(item, row, vocab, [&](float value, int) {
@@ -442,6 +472,7 @@ inline Cutoff select_top_k_cutoff(
   // The candidate list is exact only above the largest discarded logit.
   if (candidates.count && cutoff.key <= ordered_key(candidates.discarded)) {
     float min_val = INFINITY;
+    const int group_size = item.get_local_range(0);
     for (int col = item.get_local_linear_id(); col < vocab; col += group_size) {
       if (row[col] != -INFINITY) min_val = sycl::fmin(min_val, row[col]);
     }
@@ -512,9 +543,14 @@ inline void launch_filter_mode(
     int vocab_size,
     const int* top_k,
     const float* top_p) {
+  const int group_size =
+      vocab_size < max_group_size
+          ? (vocab_size + sub_group_size - 1) / sub_group_size * sub_group_size
+          : max_group_size;
+  const int capacity = group_size * kCandidatesPerWorkItem;
   queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<float, 1> candidates(kCandidateCapacity, cgh);
-    sycl::local_accessor<int, 1> indices(kCandidateCapacity, cgh);
+    sycl::local_accessor<float, 1> candidates(capacity, cgh);
+    sycl::local_accessor<int, 1> indices(capacity, cgh);
     sycl::local_accessor<int, 1> count(1, cgh);
     cgh.parallel_for(
         sycl::nd_range<1>(batch_size * group_size, group_size),
