@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from statistics import median
+
 import pytest
 import torch
 
@@ -148,7 +150,7 @@ def test_topk_topp_filter_per_row_params(shape):
 
 @pytest.mark.parametrize("top_k", [40, 100])
 def test_topk_topp_filter_recovers_candidates_on_the_same_lane(top_k):
-    stride = 4096  # One full tile of 512 threads x 8 logits.
+    stride = 8192  # One full tile of 512 threads x 16 logits.
     logits = torch.full((1, 128 * stride), -5.0, device=DEVICE)
     logits[0, ::stride] = torch.arange(
         128, device=logits.device, dtype=torch.float32
@@ -156,3 +158,36 @@ def test_topk_topp_filter_recovers_candidates_on_the_same_lane(top_k):
     expected = logits.masked_fill(logits < 128 - top_k, -torch.inf)
     _filter_uniform(logits, top_k, None)
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+
+
+def test_top_p_high_tail_has_no_latency_cliff(record_property):
+    generator = torch.Generator().manual_seed(42)
+    source = torch.randn((64, 131072), generator=generator)
+    # At p=0.9 the four peaks suffice; at p=0.9995 the cutoff is in the tail.
+    source[:, :4] = 18.0
+    source = source.to(DEVICE)
+    top_ps = [
+        torch.full((source.size(0),), p, dtype=torch.float32, device=DEVICE)
+        for p in (0.9, 0.9995)
+    ]
+    apply_filter = torch.ops._xpu_C.topk_topp_filter_
+    for top_p in top_ps:
+        apply_filter(source.clone(), None, top_p)
+    torch.xpu.synchronize()
+
+    times: tuple[list[float], list[float]] = ([], [])
+    for trial in range(5):
+        for i in (0, 1) if trial % 2 == 0 else (1, 0):
+            logits = source.clone()
+            start = torch.xpu.Event(enable_timing=True)
+            end = torch.xpu.Event(enable_timing=True)
+            start.record()
+            apply_filter(logits, None, top_ps[i])
+            end.record()
+            end.synchronize()
+            times[i].append(start.elapsed_time(end))
+
+    base_ms, tail_ms = map(median, times)
+    record_property("top_p_0.9_ms", base_ms)
+    record_property("top_p_0.9995_ms", tail_ms)
+    assert tail_ms < 10 * base_ms, f"High-p: {tail_ms:.3f} vs {base_ms:.3f} ms"
