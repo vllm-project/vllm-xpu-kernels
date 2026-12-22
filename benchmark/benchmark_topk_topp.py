@@ -15,10 +15,9 @@ Scenarios:
 - mix of top_k and top_p
 
 Use --mode filter --filter-baseline triton or --mode filter --filter-baseline
-torch to compare filtering without sampling, one baseline per run. Put a vLLM
-checkout at e87f2af7a56295e0ada7df45ca9ef681f033bc83 (the parent of #66792) on
-PYTHONPATH, with its XPU runtime dependencies and the filter extension built.
-For the published sampler shapes, pass --vocab-sizes 131072 to both runs.
+torch to compare filtering without sampling, one baseline per run. Triton/torch
+baselines are pinned to vLLM commit e87f2af7a56295e0ada7df45ca9ef681f033bc83
+(the parent of https://github.com/vllm-project/vllm/pull/66792).
 """
 
 import argparse
