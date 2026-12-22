@@ -65,6 +65,24 @@ struct FMHAProblemShape {
 
 ///////////////////////////////////////////////////////////////////////////////
 
+// Bidirectional-range kernel arguments. Only local-mask varlen kernels use
+// them; the other kernels get an empty base, so their kernel arguments keep
+// the same layout (extra kernel arguments perturb IGC codegen of the
+// register-heavy non-local kernels and cost ~12% on BMG).
+template <bool Enable>
+struct BidirRangeArguments {};
+
+template <>
+struct BidirRangeArguments<true> {
+  // [total_q, 2] inclusive key range of each query token, or (-1, -1). A
+  // query inside its range also sees every key of the range.
+  const int* bidir_range = nullptr;
+  // Keep the bidirectional ranges inside the sliding window.
+  bool bidir_clamp = false;
+};
+
+///////////////////////////////////////////////////////////////////////////////
+
 template <
     class ProblemShape_,
     class CollectiveMainloop_,
@@ -138,8 +156,10 @@ class XeFMHAFwdKernel {
 
   static constexpr int kXeMaxSurfaceRows = 1 << 24;
 
+  static constexpr bool HasBidirRange = LocalMask && is_var_len;
+
   // Device side arguments
-  struct KernelArguments {
+  struct KernelArguments : BidirRangeArguments<HasBidirRange> {
     ProblemShape shape;
     const ElementQ* Q;
     StrideQ dQ;
@@ -162,11 +182,6 @@ class XeFMHAFwdKernel {
     // Per-sequence mask: nonzero = causal, zero = bidirectional. When absent,
     // all sequences follow the compile-time CausalMask setting.
     const int* dynamic_causal;
-    // Local mask only: [total_q, 2] inclusive key range of each query token,
-    // or (-1, -1). A query inside its range also sees every key of the range.
-    const int* bidir_range;
-    // Keep the bidirectional ranges inside the sliding window.
-    bool bidir_clamp;
   };
   using KernelParams = KernelArguments;
 

@@ -13,7 +13,7 @@
 #include "cutlass/util/reference/device/gemm_complex.h"
 #include "cutlass/util/reference/device/tensor_compare.h"
 
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #ifndef VLLM_GRF_SIZE
   #define VLLM_GRF_SIZE 256
@@ -187,7 +187,8 @@ struct KernelLauncher {
     ProblemShapeType shape = initialize(args);
 
     typename FMHAKernel::Arguments arguments{
-        {shape,
+        {{},
+         shape,
          reinterpret_cast<ElementQ*>(args.query),
          stride_Q,
          reinterpret_cast<ElementK*>(args.key),
@@ -200,9 +201,7 @@ struct KernelLauncher {
          args.softmax_lse,
          args.lse_stride,
          static_cast<const bool*>(args.is_prefill),
-         args.dynamic_causal,
-         args.bidir_range,
-         args.bidir_clamp},
+         args.dynamic_causal},
         {args.sm_scale,
          args.k_scale,
          args.v_scale,
@@ -215,6 +214,10 @@ struct KernelLauncher {
          args.page_stride_elements},
         {},
         hw_info};
+    if constexpr (FMHAKernel::HasBidirRange) {
+      arguments.kernel.bidir_range = args.bidir_range;
+      arguments.kernel.bidir_clamp = args.bidir_clamp;
+    }
 
     // Define device-global scratch memory
     size_t workspace_size = FMHAKernel::get_workspace_size(arguments);
@@ -253,7 +256,7 @@ struct KernelLauncher {
     };
     compat::experimental::kernel_properties kernel_props{
         syclex::sub_group_size<cute::intel::sg_size>,
-        intelex::grf_size<VLLM_GRF_SIZE>};
+        intelex::maximum_registers<VLLM_GRF_SIZE>};
     compat::experimental::launch_policy policy{
         sycl_grid, sycl_block, launch_props, kernel_props};
     compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(

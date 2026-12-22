@@ -7,6 +7,7 @@ from typing import Optional
 import pytest
 import torch
 
+import vllm_xpu_kernels._xpu_C  # noqa: F401
 from tests.utils import format_tc, run_with_xpu_graph
 from vllm_xpu_kernels.flash_attn_interface import flash_attn_varlen_func
 
@@ -81,9 +82,14 @@ def ref_paged_attn(query: torch.Tensor,
     else:
         _, num_kv_heads, head_size = key_cache.shape
         v_head_size = value_cache.shape[-1]
+    out_dtype = dtype if is_fp8kv else value_cache.dtype
 
+    # Compute in fp32 and round only the output. Rounding q * scale, the
+    # dequantized K/V or P to bf16 costs up to ~3e-2 where P @ V cancels,
+    # more than the kernel's own error.
+    query = query.to(torch.float32)
     if is_fp8_query:
-        query = (query.to(torch.float32) * q_descale).to(dtype)
+        query = query * q_descale
 
     outputs: list[torch.Tensor] = []
     start_idx = 0
@@ -111,10 +117,12 @@ def ref_paged_attn(query: torch.Tensor,
             v = torch.repeat_interleave(v, q.shape[1] // v.shape[1],
                                         dim=1).contiguous()
 
+        k = k.to(torch.float32)
+        v = v.to(torch.float32)
         if is_fp8kv:
-            k = (k.to(torch.float32) * k_descale).to(dtype)
-            v = (v.to(torch.float32) * v_descale).to(dtype)
-        attn = torch.einsum("qhd,khd->hqk", q, k).float()
+            k = k * k_descale
+            v = v * v_descale
+        attn = torch.einsum("qhd,khd->hqk", q, k)
         empty_mask = torch.ones(query_len, kv_len)
         mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
         if window_size_right > 0 or window_size_left > 0:
@@ -140,7 +148,7 @@ def ref_paged_attn(query: torch.Tensor,
                                       1).expand(attn.size()[0],
                                                 attn.size()[1], 1)
             attn = torch.cat([attn, sink_expanded], dim=-1)
-        attn = torch.softmax(attn, dim=-1).to(v.dtype)
+        attn = torch.softmax(attn, dim=-1)
         if sink is not None:
             attn = attn[..., :-1]
         out = torch.einsum("hqk,khd->qhd", attn, v)
@@ -149,7 +157,7 @@ def ref_paged_attn(query: torch.Tensor,
         start_idx += query_len
         start_idx_kv += kv_len
 
-    return torch.cat(outputs, dim=0)
+    return torch.cat(outputs, dim=0).to(out_dtype)
 
 
 #override pytest parameters when enable mini pytest
@@ -264,6 +272,7 @@ def test_varlen_with_paged_kv(
     is_paged: bool,
     fp8_dtype: Optional[torch.dtype],
     stride_pad: int,
+    nonpaged_gqa: bool = False,
 ) -> None:
     torch.set_default_device("xpu")
     torch.xpu.set_device("xpu:0")
@@ -308,8 +317,10 @@ def test_varlen_with_paged_kv(
                                 head_size,
                                 dtype=dtype)
     else:
+        # Non-paged K/V has one head per query head unless nonpaged_gqa.
+        kv_heads = num_kv_heads if nonpaged_gqa else num_query_heads
         key_cache = torch.randn(sum(kv_lens),
-                                num_query_heads,
+                                kv_heads,
                                 head_size,
                                 dtype=dtype)
     value_cache = torch.randn_like(key_cache)
@@ -3086,6 +3097,8 @@ def _dynamic_causal_reference(query, key, value, query_lens, kv_lens,
 @torch.inference_mode()
 def test_dynamic_causal_varlen(paged, window_size, head_size, dtype):
     """One launch must honor mixed, all-causal, and all-bidirectional masks."""
+    if _is_xe3p():
+        pytest.skip("dynamic_causal is not supported by the XE3P kernel")
     torch.set_default_device("xpu")
     torch.xpu.set_device("xpu:0")
     torch.manual_seed(2026)
@@ -3126,6 +3139,8 @@ def test_dynamic_causal_varlen(paged, window_size, head_size, dtype):
 @torch.inference_mode()
 def test_dynamic_causal_window_multi_tile(paged, head_size):
     """Causal sequences must stop at the diagonal under a symmetric window."""
+    if _is_xe3p():
+        pytest.skip("dynamic_causal is not supported by the XE3P kernel")
     torch.set_default_device("xpu")
     torch.manual_seed(2028)
     query_lens, kv_lens = [300, 129, 257], [300, 200, 400]
@@ -3238,6 +3253,8 @@ def test_dynamic_causal_missing_kernel_does_not_fallback(monkeypatch):
 
 @torch.inference_mode()
 def test_dynamic_causal_xpu_graph_replay():
+    if _is_xe3p():
+        pytest.skip("dynamic_causal is not supported by the XE3P kernel")
     torch.set_default_device("xpu")
     inputs = _dynamic_causal_inputs(torch.bfloat16, 64, False)
     query, key, value, query_lens, kv_lens, cu_q, cu_k, _, _ = inputs
@@ -3273,8 +3290,12 @@ def test_dynamic_causal_xpu_graph_replay():
 def _is_xe2() -> bool:
     if not torch.xpu.is_available():
         return False
-    import vllm_xpu_kernels._xpu_C  # noqa: F401
     return bool(torch.ops._xpu_C.is_xe2_arch(0))
+
+
+def _is_xe3p() -> bool:
+    return torch.xpu.is_available() and bool(
+        torch.ops._xpu_C.is_cri(0) or torch.ops._xpu_C.is_nvl_p(0))
 
 
 def _bidir_inputs(seqs, head_size, block_size):
@@ -3351,8 +3372,9 @@ def _ref_bidir_attn(query, key_cache, value_cache, seqs, block_tables, scale,
     return torch.cat(outputs)
 
 
-@pytest.mark.skipif(not _is_xe2(),
-                    reason="bidir_range needs the XE2 chunk prefill kernels")
+@pytest.mark.skipif(not (_is_xe2() or _is_xe3p()),
+                    reason="bidir_range needs the XE2 or XE3 chunk prefill "
+                    "kernels")
 @pytest.mark.parametrize("seqs", BIDIR_CASES)
 @pytest.mark.parametrize("head_size,window_size,clamp", BIDIR_KERNELS)
 @pytest.mark.parametrize("block_size", [16, 64])
@@ -3360,7 +3382,8 @@ def _ref_bidir_attn(query, key_cache, value_cache, seqs, block_tables, scale,
 def test_varlen_paged_bidir(seqs, head_size, window_size, clamp, block_size,
                             monkeypatch):
     """A query inside a range attends to the whole range, others stay causal."""
-    if block_size == 16 and head_size > 128:
+    xe3p = _is_xe3p()
+    if not xe3p and block_size == 16 and head_size > 128:
         pytest.skip("default paged-decode config has no page-16 tuple "
                     "for head sizes above 128")
     import vllm_xpu_kernels.flash_attn_interface as fai
@@ -3376,6 +3399,11 @@ def test_varlen_paged_bidir(seqs, head_size, window_size, clamp, block_size,
     (query, key_cache, value_cache, cu_query_lens, seqused_k, block_tables,
      bidir_range) = _bidir_inputs(seqs, head_size, block_size)
     scale = head_size**-0.5
+    # On XE3 the decode rows of a mixed batch run in the decode kernel. There
+    # are no hd192 or hd256 page-16 decode tuples in the default conf: those
+    # decode in prefill.
+    is_mix_batch = (xe3p and head_size != 192
+                    and not (head_size == 256 and block_size == 16))
 
     output = flash_attn_varlen_func(query,
                                     key_cache,
@@ -3388,6 +3416,7 @@ def test_varlen_paged_bidir(seqs, head_size, window_size, clamp, block_size,
                                     causal=True,
                                     window_size=window_size,
                                     block_table=block_tables,
+                                    is_mix_batch=is_mix_batch,
                                     bidir_range=bidir_range,
                                     bidir_clamp=clamp)
 
@@ -3433,3 +3462,285 @@ def test_varlen_bidir_fallback(seqs, window_size, clamp):
                                ref_output,
                                atol=2e-2,
                                rtol=1e-2)
+
+
+# Pages of 192 and 576 keys hold a non-power-of-two number of K tiles.
+NON_POW2_PAGE_SIZES = [192, 576]
+
+
+NON_POW2_PAGE_MASKS = [
+    pytest.param(False, (-1, -1), id="global"),
+    pytest.param(True, (-1, -1), id="causal"),
+    # The window starts Q tiles inside a page.
+    pytest.param(True, (200, -1), id="window"),
+]
+
+
+# Over 2048 keys: global head-128 attention leaves the persistent scheduler.
+NON_POW2_PAGE_SEQ_LENS = [(600, 2600), (300, 1500)]
+
+
+# Causal tiles over 8K keys end with a work-group join of their subgroups.
+CAUSAL_LONG_KV_SEQ_LENS = [(256, 8448), (17, 9000)]
+
+
+# Head-256 short causal queries take the small tile (see policy_dispatch_impl).
+SHORT_Q_HEAD256_SEQ_LENS = [
+    [(16, 16)] * 8,
+    [(64, 2048), (1, 300), (33, 33)],
+    [(512, 1024), (5, 5), (300, 300)],
+    [(65, 65), (128, 128)],
+]
+
+
+SHORT_Q_HEAD256_LSE_SEQ_LENS = [[(17, 73), (130, 211), (9, 9)],
+                                [(17, 1500), (64, 64)]]
+
+
+# Head-128 causal batches for each causal_tile_rows() tile (64, 128, 256 rows).
+CAUSAL_TILES_HEAD128_SEQ_LENS = [
+    [(100, 100), (37, 60)],
+    [(129, 463), (5, 18)],
+    [(300, 1500), (17, 73)],
+]
+
+
+# Head-256 causal GQA groups of 8+ query heads share each Q tile (GQA fusion).
+# Each batch takes one branch of use_gqa_fusion on devices of 32-64 Xe cores.
+GQA_FUSED_HEAD256_CASES = [
+    # short queries behind longer KV: a fused tile per core
+    ((16, 2), [(16, 80)] * 31 + [(9, 9)]),
+    ((64, 4), [(5, 5), (64, 2048), (1, 300), (33, 33)]),
+    # longer queries: 6+ waves of fused tiles
+    ((32, 1), [(130, 1100), (17, 17), (300, 300), (512, 512)] * 3),
+    # short prompts: the fused tiles fill one wave
+    ((16, 2), [(16, 16)] * 63 + [(9, 9)]),
+]
+
+
+@pytest.mark.parametrize("block_size", NON_POW2_PAGE_SIZES)
+@pytest.mark.parametrize("is_casual,window_size", NON_POW2_PAGE_MASKS)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16],
+                         ids=format_tc)
+@torch.inference_mode()
+def test_varlen_paged_non_pow2_page_tiles(
+    block_size: int,
+    is_casual: bool,
+    window_size: tuple[int, int],
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    test_varlen_with_paged_kv(seq_lens=NON_POW2_PAGE_SEQ_LENS,
+                              num_heads=(8, 2),
+                              head_size=128,
+                              window_size=window_size,
+                              dtype=dtype,
+                              block_size=block_size,
+                              soft_cap=None,
+                              num_blocks=64,
+                              fa_version=2,
+                              q_dtype=None,
+                              is_sink=False,
+                              is_casual=is_casual,
+                              is_paged=True,
+                              fp8_dtype=None,
+                              stride_pad=0)
+
+
+@pytest.mark.parametrize("block_size", NON_POW2_PAGE_SIZES)
+@pytest.mark.parametrize("is_casual", [False, True], ids=["global", "causal"])
+@torch.inference_mode()
+def test_varlen_paged_non_pow2_page_tiles_lse(
+    block_size: int,
+    is_casual: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    test_varlen_with_paged_kv_softmax_lse(seq_lens=NON_POW2_PAGE_SEQ_LENS,
+                                          head_size=128,
+                                          block_size=block_size,
+                                          extra=(is_casual, (-1, -1), False))
+
+
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+@pytest.mark.parametrize("is_paged", [True, False])
+@torch.inference_mode()
+def test_varlen_causal_long_kv_join(
+    head_size: int,
+    is_paged: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    test_varlen_with_paged_kv(seq_lens=CAUSAL_LONG_KV_SEQ_LENS,
+                              num_heads=(8, 2),
+                              head_size=head_size,
+                              window_size=(-1, -1),
+                              dtype=torch.bfloat16,
+                              block_size=64,
+                              soft_cap=None,
+                              num_blocks=2048,
+                              fa_version=2,
+                              q_dtype=None,
+                              is_sink=False,
+                              is_casual=True,
+                              is_paged=is_paged,
+                              fp8_dtype=None,
+                              stride_pad=0,
+                              nonpaged_gqa=True)
+
+
+@torch.inference_mode()
+def test_varlen_paged_causal_long_kv_join_lse(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    test_varlen_with_paged_kv_softmax_lse(seq_lens=CAUSAL_LONG_KV_SEQ_LENS,
+                                          head_size=128,
+                                          block_size=64,
+                                          extra=(True, (-1, -1), False))
+
+
+@pytest.mark.parametrize("seq_lens", SHORT_Q_HEAD256_SEQ_LENS)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16],
+                         ids=format_tc)
+@pytest.mark.parametrize("fp8_dtype", FP8KV, ids=format_tc)
+@pytest.mark.parametrize("is_paged", [True, False])
+@torch.inference_mode()
+def test_varlen_causal_short_q_head256(
+    seq_lens: list[tuple[int, int]],
+    dtype: torch.dtype,
+    fp8_dtype: Optional[torch.dtype],
+    is_paged: bool,
+) -> None:
+    test_varlen_with_paged_kv(seq_lens=seq_lens,
+                              num_heads=(8, 2),
+                              head_size=256,
+                              window_size=(-1, -1),
+                              dtype=dtype,
+                              block_size=64,
+                              soft_cap=None,
+                              num_blocks=2048,
+                              fa_version=2,
+                              q_dtype=None,
+                              is_sink=False,
+                              is_casual=True,
+                              is_paged=is_paged,
+                              fp8_dtype=fp8_dtype,
+                              stride_pad=0,
+                              nonpaged_gqa=True)
+
+
+@pytest.mark.parametrize("seq_lens", SHORT_Q_HEAD256_LSE_SEQ_LENS)
+@torch.inference_mode()
+def test_varlen_paged_causal_short_q_head256_lse(
+        seq_lens: list[tuple[int, int]]) -> None:
+    test_varlen_with_paged_kv_softmax_lse(seq_lens=seq_lens,
+                                          head_size=256,
+                                          block_size=64,
+                                          extra=(True, (-1, -1), False))
+
+
+@pytest.mark.parametrize("seq_lens", CAUSAL_TILES_HEAD128_SEQ_LENS)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16],
+                         ids=format_tc)
+@pytest.mark.parametrize("fp8_dtype", FP8KV, ids=format_tc)
+@pytest.mark.parametrize("is_paged", [True, False])
+@torch.inference_mode()
+def test_varlen_causal_tiles_head128(
+    seq_lens: list[tuple[int, int]],
+    dtype: torch.dtype,
+    fp8_dtype: Optional[torch.dtype],
+    is_paged: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    test_varlen_with_paged_kv(seq_lens=seq_lens,
+                              num_heads=(8, 2),
+                              head_size=128,
+                              window_size=(-1, -1),
+                              dtype=dtype,
+                              block_size=64,
+                              soft_cap=None,
+                              num_blocks=2048,
+                              fa_version=2,
+                              q_dtype=None,
+                              is_sink=False,
+                              is_casual=True,
+                              is_paged=is_paged,
+                              fp8_dtype=fp8_dtype,
+                              stride_pad=0,
+                              nonpaged_gqa=True)
+
+
+@pytest.mark.parametrize("seq_lens", CAUSAL_TILES_HEAD128_SEQ_LENS)
+@torch.inference_mode()
+def test_varlen_paged_causal_tiles_head128_lse(
+    seq_lens: list[tuple[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    test_varlen_with_paged_kv_softmax_lse(seq_lens=seq_lens,
+                                          head_size=128,
+                                          block_size=64,
+                                          extra=(True, (-1, -1), False))
+
+
+@pytest.mark.parametrize("num_heads,seq_lens", GQA_FUSED_HEAD256_CASES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16],
+                         ids=format_tc)
+@pytest.mark.parametrize("stride_pad", [0, 32])
+@pytest.mark.parametrize("is_paged", [True, False])
+@torch.inference_mode()
+def test_varlen_causal_gqa_fused_head256(
+    num_heads: tuple[int, int],
+    seq_lens: list[tuple[int, int]],
+    dtype: torch.dtype,
+    stride_pad: int,
+    is_paged: bool,
+) -> None:
+    test_varlen_with_paged_kv(seq_lens=seq_lens,
+                              num_heads=num_heads,
+                              head_size=256,
+                              window_size=(-1, -1),
+                              dtype=dtype,
+                              block_size=64,
+                              soft_cap=None,
+                              num_blocks=2048,
+                              fa_version=2,
+                              q_dtype=None,
+                              is_sink=False,
+                              is_casual=True,
+                              is_paged=is_paged,
+                              fp8_dtype=None,
+                              stride_pad=stride_pad,
+                              nonpaged_gqa=True)

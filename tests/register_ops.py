@@ -74,9 +74,16 @@ def silu_and_mul(out: torch.Tensor, input: torch.Tensor) -> None:
     torch.ops._C.silu_and_mul(out, input)
 
 
-def silu_and_mul_quant(out: torch.Tensor, input: torch.Tensor,
-                       scale: torch.Tensor) -> None:
-    torch.ops._C.silu_and_mul_quant(out, input, scale)
+def silu_and_mul_quant(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        scale: torch.Tensor,
+        num_valid_tokens: Optional[torch.Tensor] = None) -> None:
+    if num_valid_tokens is None:
+        torch.ops._C.silu_and_mul_quant(out, input, scale)
+    else:
+        torch.ops._C.masked_silu_and_mul_quant(out, input, scale,
+                                               num_valid_tokens)
 
 
 def silu_and_mul_per_block_quant(
@@ -85,6 +92,7 @@ def silu_and_mul_per_block_quant(
     quant_dtype: torch.dtype,
     scale_ub: Optional[torch.Tensor] = None,
     is_scale_transposed: bool = False,
+    num_valid_tokens: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused SiLU+Mul + per-group dynamic quantization.
 
@@ -95,6 +103,10 @@ def silu_and_mul_per_block_quant(
         scale_ub: optional scale upper-bound for FP8 output
         is_scale_transposed: if True, scales are stored as
             [num_groups, num_tokens] (column-major) rather than row-major
+        num_valid_tokens: optional one-element int32 tensor; when set, the
+            masked op writes only the first num_valid_tokens rows. The outputs
+            then start out filled with 7 (out bytes) and -1.0 (scales) so
+            tests can check the remaining rows stay untouched.
 
     Returns:
         (out, scales): out [num_tokens, hidden_size] in quant_dtype,
@@ -116,6 +128,13 @@ def silu_and_mul_per_block_quant(
         scales = torch.empty((num_tokens, num_groups),
                              device=input.device,
                              dtype=torch.float32)
+    if num_valid_tokens is not None:
+        out.view(torch.uint8).fill_(7)
+        scales.fill_(-1.0)
+        torch.ops._C.masked_silu_and_mul_per_block_quant(
+            out, input, scales, group_size, num_valid_tokens, scale_ub,
+            is_scale_transposed)
+        return out, scales
 
     torch.ops._C.silu_and_mul_per_block_quant(out, input, scales, group_size,
                                               scale_ub, is_scale_transposed)
@@ -153,6 +172,39 @@ def situ_and_mul(
     linear_beta: float = -1.0,
 ) -> None:
     torch.ops._C.situ_and_mul(out, input, beta, linear_beta)
+
+
+def fused_gelu_mxfp8_quant(
+    input: torch.Tensor,
+    quant_dtype: torch.dtype = torch.float8_e4m3fn,
+    approximate: str = "none",
+    is_scale_transposed: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dense GELU + 32-element-group MXFP8 quantization.
+
+    input/out: [num_tokens, hidden_size]
+    scales: logical [num_tokens, hidden_size // 32], float8_e8m0fnu
+    """
+    assert input.ndim == 2
+    num_tokens, hidden_size = input.shape
+    assert hidden_size % 32 == 0
+    num_groups = hidden_size // 32
+
+    out = torch.empty((num_tokens, hidden_size),
+                      device=input.device,
+                      dtype=quant_dtype)
+    if is_scale_transposed:
+        scales = torch.empty((num_groups, num_tokens),
+                             device=input.device,
+                             dtype=torch.float8_e8m0fnu).t()
+    else:
+        scales = torch.empty((num_tokens, num_groups),
+                             device=input.device,
+                             dtype=torch.float8_e8m0fnu)
+
+    torch.ops._C.fused_gelu_mxfp8_quant(
+        out, input, scales, 32, approximate, is_scale_transposed)
+    return out, scales
 
 
 def fatrelu_and_mul(out: torch.Tensor, input: torch.Tensor,
@@ -316,6 +368,7 @@ def dequantize_and_gather_k_cache(
     block_table: torch.Tensor,
     block_size: int,
     offset: int,
+    bytes_per_token: int = -1,
 ) -> None:
     torch.ops._C_cache_ops.dequantize_and_gather_k_cache(
         out,
@@ -325,6 +378,7 @@ def dequantize_and_gather_k_cache(
         block_table,
         block_size,
         offset,
+        bytes_per_token,
     )
 
 
@@ -727,11 +781,23 @@ def swap_blocks_batch(
     src_ptrs: torch.Tensor,
     dst_ptrs: torch.Tensor,
     sizes: torch.Tensor,
+    snapshot_src: bool = True,
 ) -> None:
     """Batch version of swap_blocks: copies N independent (src, dst, size)
     triples in a single call. The target XPU device is auto-inferred from the
-    device-side pointers in src_ptrs/dst_ptrs."""
-    torch.ops._C_cache_ops.swap_blocks_batch(src_ptrs, dst_ptrs, sizes)
+    device-side pointers in src_ptrs/dst_ptrs.
+
+    H2D sources are snapshotted at call time by default. With
+    snapshot_src=False, pinned sources are copied directly in stream order
+    and must not be modified until the copies have completed. A source in
+    xpu_host_register'd memory counts as pinned only if the whole source lies
+    inside one registered range, and that range must stay registered until
+    the copies have completed. Nothing is retained for the caller: until
+    then the caller must not modify, free, reuse, unregister or unmap a
+    directly copied source. D2H into a registered range is asynchronous and
+    the same rule applies to the destination."""
+    torch.ops._C_cache_ops.swap_blocks_batch(src_ptrs, dst_ptrs, sizes,
+                                             snapshot_src)
 
 
 def xpu_host_register(ptr: int, n_bytes: int) -> bool:

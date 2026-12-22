@@ -109,6 +109,12 @@ void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void silu_and_mul_quant(
     torch::Tensor& out, torch::Tensor& input, torch::Tensor& scale);
 
+void masked_silu_and_mul_quant(
+    torch::Tensor& out,
+    torch::Tensor& input,
+    torch::Tensor& scale,
+    const torch::Tensor& valid_token_counts);
+
 void silu_and_mul_per_block_quant(
     torch::Tensor& out,
     torch::Tensor const& input,
@@ -120,6 +126,17 @@ void silu_and_mul_per_block_quant(
     std::optional<torch::Tensor> expert_scale_desc,
     std::optional<double> swiglu_limit);
 
+void masked_silu_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const torch::Tensor& valid_token_counts,
+    std::optional<torch::Tensor> scale_ub,
+    bool is_scale_transposed,
+    bool scale_ue8m0,
+    std::optional<double> swiglu_limit);
+
 void silu_and_mul_mxfp4_quant(
     torch::Tensor& out,
     torch::Tensor const& input,
@@ -127,6 +144,15 @@ void silu_and_mul_mxfp4_quant(
     int64_t group_size,
     double eps,
     std::optional<double> swiglu_limit);
+
+void sigmoid_and_mul_per_block_quant(
+    torch::Tensor& out,
+    torch::Tensor const& input,
+    torch::Tensor const& gate,
+    torch::Tensor& scales,
+    int64_t group_size,
+    bool is_scale_transposed,
+    bool scale_ue8m0);
 
 void mul_and_silu(torch::Tensor& out, torch::Tensor& input);
 
@@ -136,6 +162,14 @@ void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
 
 void situ_and_mul(
     torch::Tensor& out, torch::Tensor& input, double beta, double linear_beta);
+
+void fused_gelu_mxfp8_quant(
+    torch::Tensor& out,
+    const torch::Tensor& input,
+    torch::Tensor& scales,
+    int64_t group_size,
+    const std::string& approximate,
+    bool is_scale_transposed);
 
 void fatrelu_and_mul(
     torch::Tensor& out, torch::Tensor& input, double threshold);
@@ -188,6 +222,19 @@ void reshape_and_cache_flash(
     torch::Tensor& k_scale,
     torch::Tensor& v_scale);
 
+void mla_norm_rope_cache(
+    torch::Tensor kv_c,
+    torch::Tensor weight,
+    torch::Tensor norm_out,
+    torch::Tensor query,
+    torch::Tensor key,
+    torch::Tensor positions,
+    torch::Tensor cos_sin,
+    torch::Tensor kv_cache,
+    torch::Tensor slot_mapping,
+    double epsilon,
+    const std::string& cache_dtype);
+
 void concat_and_cache_mla(
     torch::Tensor& kv_c,
     torch::Tensor& k_pe,
@@ -230,7 +277,10 @@ void dequantize_and_gather_k_cache(
     const std::optional<torch::Tensor>& gather_lens,  // [batch] or None
     torch::Tensor const& block_table,  // [batch, max_blocks_per_seq]
     int64_t block_size,
-    int64_t offset);
+    int64_t offset,
+    // -1 (default) auto-detects the layout from k_cache.size(1) / block_size
+    // (584 = V4, 528 = V4.1 MXFP8); pass explicitly to override/validate.
+    int64_t bytes_per_token = -1);
 
 void indexer_k_quant_and_cache(
     torch::Tensor& k,             // [num_tokens, head_dim]
@@ -314,6 +364,17 @@ void relu2_no_mul(torch::Tensor& out, torch::Tensor& input);
 void swiglustep_and_mul(
     torch::Tensor& out, torch::Tensor& input, double limit = 7.0);
 
+void masked_moe_activation(
+    torch::Tensor& out,
+    torch::Tensor& input,
+    const torch::Tensor& valid_token_counts,
+    const std::string& activation,
+    double clamp_limit = 0.0,
+    double alpha = 1.0,
+    double beta = 0.0,
+    double situ_beta = 1.0,
+    double situ_linear_beta = -1.0);
+
 void silu_and_mul_with_clamp(
     torch::Tensor& out,
     torch::Tensor& input,
@@ -339,7 +400,55 @@ void swap_blocks(
 void swap_blocks_batch(
     const torch::Tensor& src_ptrs,
     const torch::Tensor& dst_ptrs,
-    const torch::Tensor& sizes);
+    const torch::Tensor& sizes,
+    bool snapshot_src);
+
+void hisparse_resolve_residency(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& hot_block_table,
+    const torch::Tensor& global_indices,
+    torch::Tensor& hot_indices,
+    torch::Tensor& device_global_indices,
+    torch::Tensor& lru_slots,
+    const std::optional<torch::Tensor>& request_state_indices,
+    int64_t region_stride,
+    int64_t max_union_rows,
+    const std::optional<torch::Tensor>& stats,
+    const std::optional<torch::Tensor>& attention_indices,
+    int64_t attention_block_stride,
+    const std::optional<torch::Tensor>& request_ids,
+    const std::optional<torch::Tensor>& source_block_table,
+    int64_t source_block_size,
+    const std::optional<torch::Tensor>& valid_counts,
+    const std::optional<torch::Tensor>& swap_host_physical_rows,
+    const std::optional<torch::Tensor>& swap_device_physical_rows,
+    const std::optional<torch::Tensor>& swap_counts,
+    const std::optional<torch::Tensor>& resident_block_table,
+    int64_t resident_block_size,
+    const std::optional<torch::Tensor>& num_valid_rows);
+
+void hisparse_invalidate_written_slots(
+    const torch::Tensor& device_global_indices_ptrs,
+    const torch::Tensor& request_state_indices,
+    const torch::Tensor& req_id_per_token,
+    const torch::Tensor& written_slots,
+    int64_t num_state_rows,
+    int64_t region_stride);
+
+void hisparse_gather_plan(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& global_indices,
+    const torch::Tensor& hot_indices,
+    const torch::Tensor& miss_mask);
+
+void hisparse_gather_compact(
+    const torch::Tensor& host_cache,
+    torch::Tensor& hot_cache,
+    const torch::Tensor& miss_global_indices,
+    const torch::Tensor& miss_hot_indices,
+    const torch::Tensor& miss_counts);
 
 void top_k_per_row_decode(
     const torch::Tensor& logits,

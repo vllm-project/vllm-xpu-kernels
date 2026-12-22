@@ -18,8 +18,8 @@ can dispatch on Intel GPU hardware.
 - Python package metadata currently requires Python `>=3.9,<3.14`; CMake still
   searches `3.9` through `3.12`, so verify interpreter support before changing
   build behavior.
-- PyTorch XPU support is currently `2.15.0+xpu` in `pyproject.toml`, with CMake
-  expecting torch `2.15.0` for XPU. Install from
+- PyTorch XPU support is currently `2.16.0+xpu` in `pyproject.toml`, with CMake
+  expecting torch `2.16.0` for XPU. Install from
   `https://download.pytorch.org/whl/xpu`.
 - oneAPI 2026.0 is the expected toolchain. Source
   `/opt/intel/oneapi/setvars.sh` before building native extensions.
@@ -109,6 +109,14 @@ Important build environment variables:
 - `VLLM_XPU_AOT_DEVICES` and `VLLM_XPU_XE2_AOT_DEVICES`: override AOT target
   devices. Empty values intentionally disable AOT for the corresponding set.
 - `VLLM_CUTLASS_SRC_DIR`: use a local SYCL-TLA checkout instead of FetchContent.
+- `VLLM_GATE_UP_CONFIG` (CMake `-D` option): selects the Xe3P fused gate/up
+  MoE kernels to compile, as a preset from
+  `csrc/xpu/grouped_gemm/xe_3/kernel_configs/` (`gate_up_default.conf`, the
+  default, or `gate_up_full.conf`) or a config file path. Kernels left out fall
+  back to the non-fused path at runtime. `GATE_UP_ACTS=<act>[,<act>...]` keeps
+  only those activations, for development builds.
+- `VLLM_HEAVY_COMPILE_JOBS` (CMake `-D` option, default 4): caps how many
+  memory-heavy grouped GEMM translation units Ninja compiles at once.
 
 ## Architecture Notes
 

@@ -98,12 +98,26 @@ def test_moe_lora_align_block_size(num_tokens, topk_num, num_experts,
     sorted_token_ids = sorted_token_ids.view(max_loras, -1, block_size)
 
     for lora_idx in range(max_loras):
-        for token_idx in range(sorted_token_ids.size(1)):
+        expected_tokens = (
+            int((token_lora_mapping == lora_idx).sum().item()) * topk_num
+        )
+        post_pad = int(num_tokens_post_pad[lora_idx].item())
+        if expected_tokens > 0:
+            assert post_pad >= expected_tokens
+            assert post_pad % block_size == 0
+        else:
+            assert post_pad == 0
+
+        valid_blocks = post_pad // block_size
+        seen_tokens = 0
+        for token_idx in range(valid_blocks):
             block = sorted_token_ids[lora_idx][token_idx]
             indices = block[block != topk_ids.numel()]
             if indices.numel() > 0:
                 expert_id = expert_ids[lora_idx][token_idx]
                 assert torch.all(topk_ids.view(-1)[indices] == expert_id)
+                seen_tokens += int(indices.numel())
+        assert seen_tokens == expected_tokens
 
 
 # Sentinel values for the regression tests below. Distinctive out-of-domain

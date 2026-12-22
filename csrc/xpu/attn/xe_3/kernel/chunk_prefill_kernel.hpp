@@ -34,7 +34,12 @@
 
 #pragma once
 
+#include <limits>
+
 #include "cutlass/cutlass.h"
+#ifndef VLLM_XE3_FMHA_Q_PREFETCH
+  #define VLLM_XE3_FMHA_Q_PREFETCH 0
+#endif
 #include "cutlass/gemm/dispatch_policy.hpp"
 #include "cutlass/gemm/gemm.h"
 #include "cutlass/kernel_hardware_info.hpp"
@@ -71,7 +76,9 @@ template <
     class CollectiveEpilogue_,
     class TileScheduler_,
     bool SoftmaxLSE_ = false,
-    bool LargeSurface_ = false>
+    bool LargeSurface_ = false,
+    bool GqaFused_ = false,
+    bool PageLookahead_ = true>
 class XeFMHAFwdKernel {
  public:
   //
@@ -129,6 +136,15 @@ class XeFMHAFwdKernel {
   static constexpr bool LargeSurface = LargeSurface_;
   static_assert(
       !LargeSurface || PagedKV, "LargeSurface only applies to paged K/V");
+  // GQA fusion: a KV head's query heads share each tile, as packed Q/O rows.
+  static constexpr bool GqaFused = GqaFused_;
+  static_assert(
+      !GqaFused || (!LocalMask && !Sink && !SoftmaxLSE),
+      "GQA fusion does not support local windows, sinks or softmax LSE");
+  // Block table read a K tile ahead: paged 16-bit K/V on the per-tile grid.
+  static constexpr bool PageLookahead =
+      PageLookahead_ && PagedKV && !CollectiveMainloop::Fp8KV &&
+      !LargeSurface && !requires { requires TileScheduler::kPersistent; };
   using ElementSink = typename CollectiveEpilogue::ElementSink;
 
   // Kernel level shared memory storage
@@ -141,6 +157,10 @@ class XeFMHAFwdKernel {
 
   static constexpr int SharedStorageSize =
       is_empty_v<SharedStorage> ? size_t(0) : sizeof(SharedStorage);
+  // The epilogue's SLM would alias the local mask's row bounds.
+  static_assert(
+      !LocalMask || is_empty_v<EpilogueSharedStorage>,
+      "the local mask needs SLM not shared with the epilogue");
 
   // Device side arguments
   struct KernelArguments {
@@ -166,20 +186,35 @@ class XeFMHAFwdKernel {
   };
   using KernelParams = KernelArguments;
 
+  // Local mask only: optional bidirectional ranges that widen the window.
+  struct BidirArguments {
+    // [total_q, 2] key range of each query token, or (-1, -1); may be nullptr.
+    const int* range = nullptr;
+    // Keep the ranges inside the sliding window.
+    bool clamp = false;
+  };
+
   struct Arguments {
     KernelArguments kernel{};
     MainloopArguments mainloop{};
     EpilogueArguments epilogue{};
     KernelHardwareInfo hw_info{};
+    BidirArguments bidir{};
   };
 
   // Kernel entry point API
-  struct Params {
+  struct BaseParams {
     KernelParams kernel;
     MainloopParams mainloop;
     EpilogueParams epilogue;
     TileSchedulerParams scheduler;
   };
+
+  // Only the local-mask kernels carry the ranges; others keep their layout.
+  struct LocalParams : BaseParams {
+    BidirArguments bidir;
+  };
+  using Params = cute::conditional_t<LocalMask, LocalParams, BaseParams>;
 
   //
   // Methods
@@ -187,12 +222,31 @@ class XeFMHAFwdKernel {
 
   static Params
   to_underlying_arguments(Arguments const& args, void* workspace) {
-    return {
+    BaseParams params{
         args.kernel,
         CollectiveMainloop::to_underlying_arguments(args.mainloop, workspace),
         CollectiveEpilogue::to_underlying_arguments(args.epilogue, workspace),
         TileScheduler::to_underlying_arguments(
-            args.kernel.shape, args.hw_info, TileShapeO{})};
+            scheduler_shape(args.kernel.shape), args.hw_info, TileShapeO{})};
+    if constexpr (LocalMask) {
+      return LocalParams{params, args.bidir};
+    } else {
+      return params;
+    }
+  }
+
+  // Fused tiles cover a KV head's group * query positions packed rows.
+  static ProblemShape scheduler_shape(ProblemShape shape) {
+    if constexpr (GqaFused) {
+      int const group = shape.num_heads_q / shape.num_heads_kv;
+      shape.num_heads_q = shape.num_heads_kv;
+      if constexpr (is_var_len) {
+        shape.seq_len_qo.max_length *= group;
+      } else {
+        shape.seq_len_qo *= group;
+      }
+    }
+    return shape;
   }
 
   static bool can_implement(Arguments const& args) {
@@ -271,32 +325,95 @@ class XeFMHAFwdKernel {
       if (p.is_prefill != nullptr && !p.is_prefill[idx_b]) continue;
 
       auto blk_qv = make_coord(blk_q, blk_v);
-      int head = head_q / head_group_q;
+      // Fused tiles are scheduled per KV head.
+      int head = GqaFused ? head_q : head_q / head_group_q;
 
       auto sequence_length_shape = get_sequence_length_shape(s, idx_b);
       auto [seq_len_qo, seq_len_kv] = sequence_length_shape;
-      if (blk_q * get<0>(TileShapeQK{}) >= seq_len_qo) continue;
+      if (blk_q * get<0>(TileShapeQK{}) >=
+          (GqaFused ? seq_len_qo * head_group_q : seq_len_qo))
+        continue;
 
       auto full_tile_offset = seq_len_kv - seq_len_qo;
       int seq_coord =
           cute::min(seq_len_qo, (blk_q * get<0>(TileShapeQK{}) + q_offset_sg));
+      // Query positions spanned by this subgroup's rows.
+      int sg_q_tile = q_sg_tile;
+      if constexpr (GqaFused) {
+        int const sg_row = blk_q * get<0>(TileShapeQK{}) + q_offset_sg;
+        seq_coord = cute::min(seq_len_qo, sg_row / head_group_q);
+        sg_q_tile = (sg_row + q_sg_tile - 1) / head_group_q + 1 - seq_coord;
+      }
+
+      // Local mask: lane r writes the key interval [lo, hi] of row r to SLM.
+      [[maybe_unused]] int sg_lo = 0, sg_hi = 0;
+      if constexpr (LocalMask) {
+        constexpr int kSGTileQ = get<0>(TileShapeQK{}) / SGPerWG::value;
+        static_assert(
+            kSGTileQ <= intel::sg_size,
+            "the local mask keeps one row per lane");
+        static_assert(
+            !requires { requires TileScheduler::kPersistent; },
+            "the local mask writes its SLM row bounds once per work-group");
+        int const lane = thr_id % intel::sg_size;
+        int const q_row = seq_coord + lane;
+        int const q_abs = q_row + full_tile_offset;
+        int lo = q_abs - params.mainloop.local_left;
+        int hi = q_abs + params.mainloop.local_right;
+        if constexpr (is_var_len) {
+          if (params.bidir.range != nullptr && lane < kSGTileQ &&
+              q_row < seq_len_qo) {
+            int64_t const token =
+                int64_t(s.seq_len_qo.cumulative_length[idx_b]) + q_row;
+            int const start = params.bidir.range[2 * token];
+            int const end = params.bidir.range[2 * token + 1];
+            if (start <= q_abs && q_abs <= end) {
+              hi = cute::max(hi, end);
+              if (!params.bidir.clamp) {
+                lo = cute::min(lo, start);
+              }
+            }
+          }
+        }
+        hi = cute::min(hi, seq_len_kv - 1);
+        auto bounds =
+            CollectiveMainloop::row_bounds_tile(shared_storage.mainloop);
+        bounds(lane, 0) = lo;
+        bounds(lane, 1) = hi;
+
+        auto sg = get_sub_group();
+        // Every lane reads all rows; written once (one tile per work-group).
+        sycl::group_barrier(sg);
+        sg_lo = sycl::reduce_over_group(
+            sg,
+            lane < kSGTileQ ? lo : std::numeric_limits<int>::max(),
+            sycl::minimum<int>{});
+        sg_hi = sycl::reduce_over_group(
+            sg, lane < kSGTileQ ? hi : -1, sycl::maximum<int>{});
+      }
 
       // calc sg level seq_len_kv
-      const int sg_seq_len =
+      int sg_seq_len =
           LocalMask ? cute::min(
                           seq_len_kv,
                           full_tile_offset + seq_coord + q_sg_tile +
                               params.mainloop.local_right)
           : CausalMask
-              ? cute::min(seq_len_kv, full_tile_offset + seq_coord + q_sg_tile)
+              ? cute::min(seq_len_kv, full_tile_offset + seq_coord + sg_q_tile)
               : seq_len_kv;
-      const int sg_k_block0 =
+      int sg_k_block0 =
           LocalMask
               ? cute::max(
                     seq_coord + full_tile_offset - params.mainloop.local_left,
                     0) /
                     get<1>(TileShapeQK{})
               : 0;
+      if constexpr (LocalMask) {
+        // Bidirectional ranges widen the window of their rows.
+        sg_seq_len = cute::max(sg_seq_len, sg_hi + 1);
+        sg_k_block0 =
+            cute::min(sg_k_block0, cute::max(sg_lo, 0) / get<1>(TileShapeQK{}));
+      }
       const int sg_k_blocks = cute::ceil_div(sg_seq_len, get<1>(TileShapeQK{}));
       const int sg_k_blocks_causal =
           CausalMask ? (seq_coord + full_tile_offset) / get<1>(TileShapeQK{})
@@ -320,9 +437,8 @@ class XeFMHAFwdKernel {
                     1
               : 0;
 
-      // The mainloop wraps each K iteration in a workgroup-scoped barrier
-      // pair, so every subgroup in the workgroup must execute the same
-      // K-loop trip count. Reduce the per-SG bounds across the WG:
+      // Every subgroup in the workgroup runs the same K-loop range (they
+      // split its K/V prefetches). Reduce the per-SG bounds across the WG:
       //   k_block0        = min across WG (start no later than any SG)
       //   k_blocks        = max across WG (end no earlier than any SG)
       //   seq_len         = max across WG (common LocalMask upper bound)
@@ -334,22 +450,45 @@ class XeFMHAFwdKernel {
       //                                         than any SG needs it on)
       // Per-element causal / local / remainder masking inside the mainloop
       // handles the widened range safely for SGs that didn't need it.
+      // Causal bounds grow with the SG's first row, so without a local window
+      // the WG max/min are the last/first SG's, computed without a reduction.
+      auto causal_bounds = [&](int sg_off) {
+        int const row = blk_q * get<0>(TileShapeQK{}) + sg_off;
+        int coord = cute::min(seq_len_qo, row);
+        int span = q_sg_tile;
+        if constexpr (GqaFused) {
+          coord = cute::min(seq_len_qo, row / head_group_q);
+          span = (row + q_sg_tile - 1) / head_group_q + 1 - coord;
+        }
+        return cute::make_tuple(
+            cute::ceil_div(
+                cute::min(seq_len_kv, full_tile_offset + coord + span),
+                get<1>(TileShapeQK{})),
+            (coord + full_tile_offset) / get<1>(TileShapeQK{}));
+      };
+      constexpr bool kCausalOnly = CausalMask && !LocalMask;
       auto wg = sycl::ext::oneapi::this_work_item::get_work_group<3>();
       const int k_block0 =
           LocalMask
               ? sycl::reduce_over_group(wg, sg_k_block0, sycl::minimum<int>{})
               : 0;
-      const int k_blocks =
-          (CausalMask || LocalMask)
-              ? sycl::reduce_over_group(wg, sg_k_blocks, sycl::maximum<int>{})
-              : sg_k_blocks;
+      int k_blocks = sg_k_blocks;
+      if constexpr (kCausalOnly) {
+        k_blocks = get<0>(causal_bounds(get<0>(TileShapeQK{}) - q_sg_tile));
+      } else if constexpr (CausalMask || LocalMask) {
+        k_blocks =
+            sycl::reduce_over_group(wg, sg_k_blocks, sycl::maximum<int>{});
+      }
       const int seq_len = LocalMask ? sycl::reduce_over_group(
                                           wg, sg_seq_len, sycl::maximum<int>{})
                                     : sg_seq_len;
-      const int k_blocks_causal =
-          CausalMask ? sycl::reduce_over_group(
-                           wg, sg_k_blocks_causal, sycl::minimum<int>{})
-                     : 0;
+      int k_blocks_causal = 0;
+      if constexpr (kCausalOnly) {
+        k_blocks_causal = get<1>(causal_bounds(0));
+      } else if constexpr (CausalMask) {
+        k_blocks_causal = sycl::reduce_over_group(
+            wg, sg_k_blocks_causal, sycl::minimum<int>{});
+      }
       const int k_block_local_l_safe =
           LocalMask ? sycl::reduce_over_group(
                           wg, sg_k_block_local_l_safe, sycl::maximum<int>{})
@@ -358,6 +497,23 @@ class XeFMHAFwdKernel {
           LocalMask ? sycl::reduce_over_group(
                           wg, sg_k_block_local_r_safe, sycl::minimum<int>{})
                     : 0;
+      // Subgroups past the last query of a single-block tile only prefetch.
+      bool prefetch_only = false;
+      if constexpr (
+          kCausalOnly && !GqaFused && is_empty_v<MainloopSharedStorage> &&
+          is_empty_v<EpilogueSharedStorage>) {
+        prefetch_only =
+            k_blocks <= 1 &&
+            blk_q * get<0>(TileShapeQK{}) + q_offset_sg >= seq_len_qo;
+      }
+      // Over 8K keys the work-group's subgroups leave together (end of tile).
+      [[maybe_unused]] bool const join_sgs =
+          kCausalOnly && !GqaFused && k_blocks * get<1>(TileShapeQK{}) > 8192;
+      // Unfused causal subgroups stop and mask at their own diagonal.
+      if constexpr (kCausalOnly && !GqaFused) {
+        k_blocks = sg_k_blocks;
+        k_blocks_causal = sg_k_blocks_causal;
+      }
 
       // 64-bit: stride * cumulative_length exceeds 2^31 for large batches.
       int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
@@ -405,24 +561,76 @@ class XeFMHAFwdKernel {
 
       // Main loop
       int l_coord = is_var_len ? 0 : idx_b;
+      // Fused Q/O: (group, d) surface of the KV head's query heads.
+      [[maybe_unused]] auto gqa_heads = [&](auto const& T,
+                                            int head_stride,
+                                            int d) {
+        return make_tensor(
+            T(_, _, head * head_group_q, l_coord).data(),
+            make_layout(
+                make_shape(head_group_q, d), make_stride(head_stride, _1{})));
+      };
       CollectiveMainloop mainloop(params.mainloop, shared_storage.mainloop);
-      mainloop.template operator()<LargeSurface>(
-          Q(_, _, head_q, l_coord),
-          K(_, _, head, l_coord),
-          V(_, _, head, l_coord),
-          tArA,
-          tA_max,
-          tA_sum_partial,
-          blk_qv,
-          idx_b,
-          k_block0,
-          k_blocks,
-          k_blocks_causal,
-          thr_id,
-          seq_len,
-          full_tile_offset,
-          k_block_local_l_safe,
-          k_block_local_r_safe);
+      typename CollectiveMainloop::TensorQ2D q_next_2d =
+          Q(_, _, head_q, l_coord);
+      int blk_q_next = -1;
+#if VLLM_XE3_FMHA_Q_PREFETCH
+      if constexpr (requires { tile_scheduler.has_next(); }) {
+        if (tile_scheduler.has_next()) {
+          auto [nq, nv, nh, nb] = tile_scheduler.get_next_block_coord();
+          if (nb == idx_b && nq * get<0>(TileShapeQK{}) < seq_len_qo) {
+            q_next_2d = Q(_, _, nh, l_coord);
+            blk_q_next = nq;
+          }
+        }
+      }
+#endif
+      if constexpr (GqaFused) {
+        mainloop.template operator()<LargeSurface, true, PageLookahead>(
+            gqa_heads(Q, get<2>(p.dQ), s.head_size_qk),
+            K(_, _, head, l_coord),
+            V(_, _, head, l_coord),
+            tArA,
+            tA_max,
+            tA_sum_partial,
+            blk_qv,
+            idx_b,
+            k_block0,
+            k_blocks,
+            k_blocks_causal,
+            thr_id,
+            seq_len,
+            full_tile_offset,
+            k_block_local_l_safe,
+            k_block_local_r_safe,
+            q_next_2d,
+            blk_q_next,
+            cutlass::fmha::collective::GqaPackedRows{
+                head_group_q, seq_len_qo, int64_t(get<0>(p.dQ))});
+      } else {
+        mainloop.template operator()<LargeSurface, false, PageLookahead>(
+            Q(_, _, head_q, l_coord),
+            K(_, _, head, l_coord),
+            V(_, _, head, l_coord),
+            tArA,
+            tA_max,
+            tA_sum_partial,
+            blk_qv,
+            idx_b,
+            k_block0,
+            k_blocks,
+            k_blocks_causal,
+            thr_id,
+            seq_len,
+            full_tile_offset,
+            k_block_local_l_safe,
+            k_block_local_r_safe,
+            q_next_2d,
+            blk_q_next,
+            {},
+            prefetch_only);
+      }
+      if (prefetch_only) continue;
 
       // return softmax_lse
       if constexpr (SoftmaxLSE) {
@@ -484,7 +692,18 @@ class XeFMHAFwdKernel {
 
       // Epilogue
       CollectiveEpilogue epilogue{params.epilogue, shared_storage.epilogue};
-      if constexpr (Sink) {
+      if constexpr (GqaFused) {
+        epilogue.template operator()<false, true>(
+            gqa_heads(O, get<2>(p.dO), s.head_size_vo),
+            tArA,
+            tA_max,
+            tA_sum_partial,
+            blk_qv,
+            static_cast<ElementSink>(0),
+            thr_id,
+            cutlass::fmha::collective::GqaPackedRows{
+                head_group_q, seq_len_qo, int64_t(get<0>(p.dO))});
+      } else if constexpr (Sink) {
         ElementSink s_head = p.ptr_S[head_q];
         epilogue.template operator()<false>(
             O(_, _, head_q, l_coord),
@@ -503,6 +722,13 @@ class XeFMHAFwdKernel {
             blk_qv,
             static_cast<ElementSink>(0),
             thr_id);
+      }
+      // Long K ranges: keep the streams of the next work-groups in step.
+      if constexpr (kCausalOnly && !GqaFused) {
+        if (join_sgs) {
+          cute::barrier_arrive(ScopeWorkgroup);
+          cute::barrier_wait(ScopeWorkgroup);
+        }
       }
     }
   }
