@@ -79,9 +79,8 @@ set(ONEDNN_GIT_REPO
     "https://github.com/uxlfoundation/oneDNN.git"
     CACHE STRING "oneDNN git repository URL")
 
-# v3.15
 set(ONEDNN_GIT_TAG
-    "8b092fef54c694593f31626d756cd8f3340966c8"
+    "v3.15"
     CACHE STRING "oneDNN git commit hash or tag")
 # ARCHITECTURE OPTIONS
 option(VLLM_XPU_ENABLE_XE2 "Enable XE2 architecture kernels" ON)
