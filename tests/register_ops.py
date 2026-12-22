@@ -368,6 +368,7 @@ def dequantize_and_gather_k_cache(
     block_table: torch.Tensor,
     block_size: int,
     offset: int,
+    bytes_per_token: int = -1,
 ) -> None:
     torch.ops._C_cache_ops.dequantize_and_gather_k_cache(
         out,
@@ -377,6 +378,7 @@ def dequantize_and_gather_k_cache(
         block_table,
         block_size,
         offset,
+        bytes_per_token,
     )
 
 
