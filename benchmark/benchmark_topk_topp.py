@@ -14,8 +14,8 @@ Scenarios:
 - top_p only (whole batch, partial batch)
 - mix of top_k and top_p
 
-Use --mode filter --filter-baseline triton or --mode filter --filter-baseline
-torch to compare filtering without sampling, one baseline per run. Select the
+Use --mode filter to compare filtering without sampling against PyTorch, or
+add --filter-baseline triton to compare against Triton instead. Select the
 vLLM version in the Python environment before running.
 """
 
@@ -103,7 +103,7 @@ def create_logits(
 
 
 def measure_memory() -> tuple[int, int]:
-    """Return current and peak allocated memory in bytes."""
+    """Return (allocated, reserved) memory in bytes."""
     torch.xpu.synchronize()
     return torch.xpu.memory_allocated(), torch.xpu.max_memory_allocated()
 
@@ -313,7 +313,7 @@ def create_benchmark_configs(
                     k_values=k_mixed,
                     p_values=p_mixed,
                     description=
-                    f"Mixed partial (1/3 k=50, 1/3 p=0.5, 1/3 both), "
+                    f"Mixed partial (1/3 k=50, 1/3 p=0.9, 1/3 both), "
                     f"batch={batch_size}, vocab={vocab_size}",
                     ops_pct=calculate_ops_pct(k_mixed, p_mixed, vocab_size,
                                               batch_size),
@@ -455,10 +455,7 @@ def load_filter_baseline(
         from vllm.platforms import current_platform
         from vllm.v1.sample.ops import topk_topp_triton
 
-        if not current_platform.is_xpu():
-            raise RuntimeError("Triton requires the vLLM XPU platform.")
         current_platform.register_triton_kernel_overrides()
-        print(f"vLLM baseline: {topk_topp_triton.__file__}")
         return (
             topk_topp_triton.apply_top_k_top_p_triton,
             topk_topp_triton.reset_buffer_cache,
@@ -466,7 +463,6 @@ def load_filter_baseline(
 
     from vllm.v1.sample.ops import topk_topp_sampler
 
-    print(f"vLLM baseline: {topk_topp_sampler.__file__}")
     return topk_topp_sampler.apply_top_k_top_p_pytorch, None
 
 
@@ -531,12 +527,8 @@ def run_filter_benchmark(args: argparse.Namespace) -> None:
     baseline_name = "Triton" if baseline == "triton" else "PyTorch"
     backends = (sycl_filter, baseline_filter)
     generator = torch.Generator(device="xpu").manual_seed(args.filter_seed)
-    print(
-        f"Filter only: SYCL vs {baseline_name} | "
-        f"{torch.xpu.get_device_name(0)} | "
-        f"torch={torch.__version__} | seed={args.filter_seed}"
-    )
-    print("Speedup = baseline / SYCL; Mask diff = positions vs baseline")
+    print(f"GPU: {torch.xpu.get_device_name(0)}")
+    print()
     header = (
         f"{'Scenario':<19} {'Batch':>6} {'Vocab':>8} {'Ops%':>6} "
         f"{'SYCL (ms)':>12} {baseline_name + ' (ms)':>13} {'Speedup':>8} "
@@ -633,24 +625,12 @@ def main():
     parser.add_argument(
         "--filter-baseline",
         choices=("triton", "torch"),
-        help="Select one baseline for --mode filter",
+        default="torch",
+        help="Select one baseline for --mode filter (default: torch)",
     )
 
     args = parser.parse_args()
     if args.mode == "filter":
-        if args.filter_baseline is None:
-            parser.error("filter mode requires --filter-baseline")
-        if (
-            min(args.batch_sizes) < 1
-            or min(args.vocab_sizes) < 100
-            or max(args.vocab_sizes) > 2**24
-            or args.warmup_iters < 0
-            or args.benchmark_iters < 1
-        ):
-            parser.error(
-                "filter mode requires positive batch sizes, vocab sizes in "
-                "[100, 2**24], nonnegative warmups, and positive iterations"
-            )
         run_filter_benchmark(args)
         return
 
