@@ -1,4 +1,16 @@
-#include "csrc/xpu/attn/xe_3/chunk_prefill.hpp"
+// clang-format off
+#cmakedefine01 IMPL_FULL_FP8
+// clang-format on
+
+// Full-fp8 TUs only see the *_fp8 kernel headers; the others only the
+// bf16/fp16 ones.
+#if IMPL_FULL_FP8
+  #include "csrc/xpu/attn/xe_3/chunk_prefill_fp8.hpp"
+  #define IMPL_DISPATCH fp8_policy_dispatch_impl
+#else
+  #include "csrc/xpu/attn/xe_3/chunk_prefill.hpp"
+  #define IMPL_DISPATCH policy_dispatch_impl
+#endif
 
 namespace vllm::xpu::xe3 {
 using namespace cute;
@@ -8,7 +20,6 @@ using namespace cute;
 #define IMPL_T ${IMPL_T}
 #define IMPL_KV_T ${IMPL_KV_T}
 #define IMPL_POLICY ${IMPL_POLICY}
-#cmakedefine01 IMPL_FULL_FP8
 #cmakedefine01 IMPL_KISPAGED
 #cmakedefine01 IMPL_KISCAUSAL
 #cmakedefine01 IMPL_KISSINK
@@ -17,14 +28,13 @@ using namespace cute;
 // clang-format on
 
 #define INSTANTIATE_KERNEL()             \
-  template void policy_dispatch_impl<    \
+  template void IMPL_DISPATCH<          \
       IMPL_POLICY,                       \
       static_cast<bool>(IMPL_KISPAGED),  \
       static_cast<bool>(IMPL_KISCAUSAL), \
       static_cast<bool>(IMPL_KISLOCAL),  \
       static_cast<bool>(IMPL_KISSINK),   \
-      static_cast<bool>(IMPL_KISLSE),    \
-      static_cast<bool>(IMPL_FULL_FP8)>( \
+      static_cast<bool>(IMPL_KISLSE)>(   \
       sycl::queue & queue,               \
       CutlassQKType& cuQKType,           \
       const chunk_prefill_args_t& args);

@@ -18,8 +18,9 @@ can dispatch on Intel GPU hardware.
 - Python package metadata currently requires Python `>=3.9,<3.14`; CMake still
   searches `3.9` through `3.12`, so verify interpreter support before changing
   build behavior.
-- PyTorch XPU support is currently `2.14.0+xpu` in `pyproject.toml`, with CMake
-  expecting torch `2.14.0` for XPU.
+- PyTorch XPU support is currently `2.16.0+xpu` in `pyproject.toml`, with CMake
+  expecting torch `2.16.0` for XPU. Install from
+  `https://download.pytorch.org/whl/xpu`.
 - oneAPI 2026.0 is the expected toolchain. Source
   `/opt/intel/oneapi/setvars.sh` before building native extensions.
 
@@ -74,6 +75,14 @@ Important build environment variables:
 - `BUILD_SYCL_TLA_KERNELS`: enable or disable SYCL-TLA based kernels.
 - `VLLM_XPU_ENABLE_XE2` and `VLLM_XPU_ENABLE_XE3P`: architecture-family
   toggles.
+- `BUILD_QUANT_ASM_XE3`: build the Xe3(p)-only companion libraries:
+  `quant_asm_xe_3`, which recompiles the fp8, MXFP4/MXFP8, fused quant, and
+  `reshape_and_cache_flash` sources with the Xe3p inline-asm conversion paths
+  (needs `BASIC_KERNELS_ENABLED`), and `inv_rope_asm_xe_3`, the hardware `fcvt`
+  path of `deepseek_inv_rope_fp8_quant` (needs `XPU_SPECIFIC_KERNELS_ENABLED`).
+  They are AOT compiled for `VLLM_XPU_XE3P_AOT_DEVICES` only, need
+  `VLLM_XPU_ENABLE_XE3P`, and are selected at runtime on Xe3p devices; set
+  `VLLM_XPU_DISABLE_QUANT_ASM=1` to force the portable path.
 - `BASIC_KERNELS_ENABLED`, `FA2_KERNELS_ENABLED`, `MOE_KERNELS_ENABLED`,
   `GDN_KERNELS_ENABLED`, `MQA_LOGITS_KERNELS_ENABLED`,
   `XPU_SPECIFIC_KERNELS_ENABLED`, `XPUMEM_ALLOCATOR_ENABLED`: extension or
@@ -100,6 +109,14 @@ Important build environment variables:
 - `VLLM_XPU_AOT_DEVICES` and `VLLM_XPU_XE2_AOT_DEVICES`: override AOT target
   devices. Empty values intentionally disable AOT for the corresponding set.
 - `VLLM_CUTLASS_SRC_DIR`: use a local SYCL-TLA checkout instead of FetchContent.
+- `VLLM_GATE_UP_CONFIG` (CMake `-D` option): selects the Xe3P fused gate/up
+  MoE kernels to compile, as a preset from
+  `csrc/xpu/grouped_gemm/xe_3/kernel_configs/` (`gate_up_default.conf`, the
+  default, or `gate_up_full.conf`) or a config file path. Kernels left out fall
+  back to the non-fused path at runtime. `GATE_UP_ACTS=<act>[,<act>...]` keeps
+  only those activations, for development builds.
+- `VLLM_HEAVY_COMPILE_JOBS` (CMake `-D` option, default 4): caps how many
+  memory-heavy grouped GEMM translation units Ninja compiles at once.
 
 ## Architecture Notes
 

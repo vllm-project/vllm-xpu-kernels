@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// AUTO-GENERATED from gate_up_instantiation.cpp.in by CMake. DO NOT EDIT.
+//
+// One TU per (dtype, activation, clamp) triple, so each compile process
+// instantiates exactly one fused gate/up CuTe kernel. This is the fix for the
+// build OOM caused by a single TU instantiating many kernels at once. Which
+// triples are generated is driven by the kernel_configs whitelist; see
+// ../kernel_configs/ and gate_up_configure.cmake.
+#include "@GATE_UP_TRAITS_HEADER@"
+#include "@GATE_UP_KERNEL_HEADER@"
+
+namespace gpu::cutlass_kernel::grouped_gemm {
+template void launch_gate_up_act_clamp<GreedyDtype::@GATE_UP_DTYPE_ENUM@,
+                                       MoEActivationType::@GATE_UP_ACT_ENUM@,
+                                       @GATE_UP_CLAMP_BOOL@>(
+    sycl::queue&, GateUpArguments);
+}  // namespace gpu::cutlass_kernel::grouped_gemm

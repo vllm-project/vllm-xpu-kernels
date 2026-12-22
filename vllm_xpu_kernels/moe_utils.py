@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import functools
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -85,18 +85,28 @@ def quant_mxfp_act_xpu(x, recipe, expert_scale_desc=None, scale_rows=0):
         return _quant_mxfp4_act_xpu(x, expert_scale_desc, scale_rows)
 
 
-def _alloc_mx_act_scale(x, scale_k, expert_scale_desc, scale_rows):
+def _alloc_mx_act_scale(x, scale_k, expert_scale_desc, scale_rows,
+                        e8m0=False):
     # Without a MoE descriptor the kernel writes float32 scales that the
-    # caller converts to e8m0. With one it writes the padded MN-major e8m0
-    # surface the mxfp grouped-GEMM mainloop indexes directly, which removes
-    # both the conversion pass and the separate reorder pass.
+    # caller converts to e8m0, or e8m0 directly when ``e8m0`` is set (the
+    # kernels support that for half/bfloat16 input only). With one it writes
+    # the padded MN-major e8m0 surface the mxfp grouped-GEMM mainloop indexes
+    # directly, which removes both the conversion pass and the separate
+    # reorder pass.
     if expert_scale_desc is None:
-        return torch.empty(x.shape[:-1] + (scale_k, ),
-                           device=x.device,
-                           dtype=torch.float32)
-    return torch.zeros((scale_rows, scale_k),
+        return torch.empty(
+            x.shape[:-1] + (scale_k, ),
+            device=x.device,
+            dtype=torch.float8_e8m0fnu if e8m0 else torch.float32)
+    # The kernel zeroes each expert's M padding itself.
+    return torch.empty((scale_rows, scale_k),
                        device=x.device,
                        dtype=torch.float8_e8m0fnu)
+
+
+def _mx_direct_e8m0(x, expert_scale_desc):
+    return expert_scale_desc is None and x.dtype in (torch.float16,
+                                                     torch.bfloat16)
 
 
 def _quant_mxfp8_act_xpu(x, expert_scale_desc=None, scale_rows=0):
@@ -105,8 +115,9 @@ def _quant_mxfp8_act_xpu(x, expert_scale_desc=None, scale_rows=0):
 
     eps = 1e-10
     x_q = torch.empty_like(x, device=x.device, dtype=torch.float8_e4m3fn)
+    direct_e8m0 = _mx_direct_e8m0(x, expert_scale_desc)
     x_s = _alloc_mx_act_scale(x, x.shape[-1] // MXFP8_BLOCK_SIZE,
-                              expert_scale_desc, scale_rows)
+                              expert_scale_desc, scale_rows, direct_e8m0)
     torch.ops._C.per_token_group_fp8_quant(
         x,
         x_q,
@@ -120,7 +131,7 @@ def _quant_mxfp8_act_xpu(x, expert_scale_desc=None, scale_rows=0):
         False,  # dummy_is_scale_transposed, dummy_is_tma_aligned
         expert_scale_desc,
     )
-    if expert_scale_desc is None:
+    if expert_scale_desc is None and not direct_e8m0:
         x_s = x_s.to(torch.float8_e8m0fnu)
     return x_q, x_s
 
@@ -130,14 +141,15 @@ def _quant_mxfp4_act_xpu(x, expert_scale_desc=None, scale_rows=0):
     M, N = x.shape
     # Packed FP4 output: two nibbles per byte
     x_q = torch.empty(M, N // 2, device=x.device, dtype=torch.uint8)
+    direct_e8m0 = _mx_direct_e8m0(x, expert_scale_desc)
     x_s = _alloc_mx_act_scale(x, N // MXFP4_BLOCK_SIZE, expert_scale_desc,
-                              scale_rows)
+                              scale_rows, direct_e8m0)
 
     torch.ops._C.per_token_group_quant_mxfp4(x, x_q, x_s, MXFP4_BLOCK_SIZE,
                                              eps, expert_scale_desc)
 
     x_q = x_q.view(torch.float4_e2m1fn_x2)
-    if expert_scale_desc is None:
+    if expert_scale_desc is None and not direct_e8m0:
         x_s = x_s.to(dtype=torch.float8_e8m0fnu,
                      memory_format=torch.preserve_format)
     return x_q, x_s
@@ -231,12 +243,31 @@ def moe_activation_op(activation,
     return op
 
 
-def _fused_silu_mul_per_block_quant(gate_up, group_size, scales, scale_ue8m0,
-                                    expert_scale_desc):
+def _fused_silu_mul_per_block_quant(gate_up,
+                                    group_size,
+                                    scales,
+                                    scale_ue8m0,
+                                    expert_scale_desc,
+                                    swiglu_limit=None,
+                                    num_valid_tokens=None):
     inter_size = gate_up.shape[-1] // 2
     x_q = torch.empty((gate_up.shape[0], inter_size),
                       device=gate_up.device,
                       dtype=torch.float8_e4m3fn)
+    if num_valid_tokens is not None:
+        assert expert_scale_desc is None
+        torch.ops._C.masked_silu_and_mul_per_block_quant(
+            x_q,
+            gate_up,
+            scales,
+            group_size,
+            num_valid_tokens,
+            None,  # scale_ub
+            False,  # is_scale_transposed
+            scale_ue8m0,
+            swiglu_limit,
+        )
+        return x_q
     torch.ops._C.silu_and_mul_per_block_quant(
         x_q,
         gate_up,
@@ -246,6 +277,7 @@ def _fused_silu_mul_per_block_quant(gate_up, group_size, scales, scale_ue8m0,
         False,  # is_scale_transposed
         scale_ue8m0,
         expert_scale_desc,
+        swiglu_limit,
     )
     return x_q
 
@@ -253,7 +285,8 @@ def _fused_silu_mul_per_block_quant(gate_up, group_size, scales, scale_ue8m0,
 def _fused_silu_mul_quant_mxfp8_xpu(gate_up,
                                     expert_scale_desc=None,
                                     scale_rows=0,
-                                    static_scale=None):
+                                    static_scale=None,
+                                    swiglu_limit=None):
     MXFP8_BLOCK_SIZE = 32
     inter_size = gate_up.shape[-1] // 2
     assert inter_size % MXFP8_BLOCK_SIZE == 0
@@ -261,7 +294,7 @@ def _fused_silu_mul_quant_mxfp8_xpu(gate_up,
     x_s = _alloc_mx_act_scale(gate_up, inter_size // MXFP8_BLOCK_SIZE,
                               expert_scale_desc, scale_rows)
     x_q = _fused_silu_mul_per_block_quant(gate_up, MXFP8_BLOCK_SIZE, x_s, True,
-                                          expert_scale_desc)
+                                          expert_scale_desc, swiglu_limit)
     if expert_scale_desc is None:
         x_s = x_s.to(torch.float8_e8m0fnu)
     return x_q, x_s
@@ -270,23 +303,25 @@ def _fused_silu_mul_quant_mxfp8_xpu(gate_up,
 def _fused_silu_mul_quant_fp8block_xpu(gate_up,
                                        expert_scale_desc=None,
                                        scale_rows=0,
-                                       static_scale=None):
+                                       static_scale=None,
+                                       swiglu_limit=None,
+                                       num_valid_tokens=None):
     assert expert_scale_desc is None, \
         "fp8block activation scales do not use the padded per-expert layout"
     inter_size = gate_up.shape[-1] // 2
     x_s = torch.empty((gate_up.shape[0], inter_size // 128),
                       device=gate_up.device,
                       dtype=torch.float32)
-    x_q = _fused_silu_mul_per_block_quant(gate_up, 128, x_s, False, None)
+    x_q = _fused_silu_mul_per_block_quant(gate_up, 128, x_s, False, None,
+                                          swiglu_limit, num_valid_tokens)
     return x_q, x_s
 
 
 def _fused_silu_mul_quant_mxfp4_xpu(gate_up,
                                     expert_scale_desc=None,
                                     scale_rows=0,
-                                    static_scale=None):
-    if expert_scale_desc is not None:
-        return None
+                                    static_scale=None,
+                                    swiglu_limit=None):
     MXFP4_BLOCK_SIZE = 32
     inter_size = gate_up.shape[-1] // 2
     if inter_size % MXFP4_BLOCK_SIZE != 0:
@@ -295,19 +330,26 @@ def _fused_silu_mul_quant_mxfp4_xpu(gate_up,
     x_q = torch.empty((gate_up.shape[0], inter_size // 2),
                       device=gate_up.device,
                       dtype=torch.uint8)
-    x_s = torch.empty((gate_up.shape[0], inter_size // MXFP4_BLOCK_SIZE),
-                      device=gate_up.device,
-                      dtype=torch.float32)
-    torch.ops._C.silu_and_mul_mxfp4_quant(x_q, gate_up, x_s, MXFP4_BLOCK_SIZE,
-                                          1e-10)
-    return x_q.view(torch.float4_e2m1fn_x2), x_s.to(
-        dtype=torch.float8_e8m0fnu, memory_format=torch.preserve_format)
+    x_s = _alloc_mx_act_scale(gate_up[..., :inter_size],
+                              inter_size // MXFP4_BLOCK_SIZE,
+                              expert_scale_desc, scale_rows)
+
+    torch.ops._C.silu_and_mul_per_token_group_quant_mxfp4(
+        gate_up, x_q, x_s, MXFP4_BLOCK_SIZE, 1e-10, expert_scale_desc,
+        swiglu_limit)
+
+    x_q = x_q.view(torch.float4_e2m1fn_x2)
+    if expert_scale_desc is None:
+        x_s = x_s.to(dtype=torch.float8_e8m0fnu,
+                     memory_format=torch.preserve_format)
+    return x_q, x_s
 
 
 def _fused_silu_mul_quant_fp8_xpu(gate_up,
                                   expert_scale_desc=None,
                                   scale_rows=0,
-                                  static_scale=None):
+                                  static_scale=None,
+                                  num_valid_tokens=None):
     if static_scale is None or expert_scale_desc is not None:
         return None
     inter_size = gate_up.shape[-1] // 2
@@ -315,7 +357,11 @@ def _fused_silu_mul_quant_fp8_xpu(gate_up,
                       device=gate_up.device,
                       dtype=torch.float8_e4m3fn)
     x_s = static_scale.float().reshape(1)
-    torch.ops._C.silu_and_mul_quant(x_q, gate_up, x_s)
+    if num_valid_tokens is None:
+        torch.ops._C.silu_and_mul_quant(x_q, gate_up, x_s)
+    else:
+        torch.ops._C.masked_silu_and_mul_quant(x_q, gate_up, x_s,
+                                               num_valid_tokens)
     return x_q, x_s
 
 
@@ -327,18 +373,42 @@ _FUSED_ACT_QUANT_KERNELS = {
     ("silu", "fp8"): _fused_silu_mul_quant_fp8_xpu,
 }
 
+# Fused act+quant kernels that apply the SwiGLU limit themselves (gate clamped
+# from above, up clamped to [-limit, limit]) while reading gate_up.
+_SWIGLU_LIMIT_FUSED = {
+    ("silu", "mxfp8"),
+    ("silu", "mxfp4_fp8"),
+    ("silu", "fp8block"),
+    ("silu", "mxfp4"),
+}
+
+
+def fused_act_quant_applies_swiglu_limit(activation, recipe) -> bool:
+    return (canonical_activation(activation), recipe) in _SWIGLU_LIMIT_FUSED
+
 
 def fused_act_quant_xpu(activation,
                         gate_up,
                         recipe,
                         expert_scale_desc=None,
                         scale_rows=0,
-                        static_scale=None):
+                        static_scale=None,
+                        swiglu_limit=None,
+                        num_valid_tokens=None):
     fn = _FUSED_ACT_QUANT_KERNELS.get(
         (canonical_activation(activation), recipe))
     if fn is None:
         return None
-    return fn(gate_up, expert_scale_desc, scale_rows, static_scale)
+    kwargs = {}
+    if swiglu_limit is not None:
+        assert fused_act_quant_applies_swiglu_limit(activation, recipe), \
+            f"the fused {activation}/{recipe} act+quant kernel cannot clamp"
+        kwargs["swiglu_limit"] = swiglu_limit
+    # The mx kernels bound their rows by expert_scale_desc; the fp8 recipes
+    # have no descriptor, so they take the routed row count instead.
+    if num_valid_tokens is not None and recipe in ("fp8block", "fp8"):
+        kwargs["num_valid_tokens"] = num_valid_tokens
+    return fn(gate_up, expert_scale_desc, scale_rows, static_scale, **kwargs)
 
 
 def fused_silu_mul_quant_act_xpu(gate_up,
@@ -410,6 +480,28 @@ def ref_fused_moe_activation(act_output, gemm1_output, activation):
     moe_activation_op(activation)(act_output, gemm1_output)
 
 
+class UnfinalizedMoeOutput(NamedTuple):
+    """Fused MoE result before the weighted top-k reduction.
+
+    Returned by ``XpuFusedMoe.apply(..., finalize=False)``. The weighted
+    reduction of the routed rows is
+    ``output[t] = sum_j topk_weights[t, j] * gemm2_output[row_map[t, j]]``
+    over the entries with ``row_map[t, j] >= 0``.
+
+    Attributes:
+        gemm2_output: ``[num_tokens * top_k, hidden_size]`` GEMM2 output in
+            expert-grouped row order, before routing weights are applied.
+            ``hidden_size`` is the logical hidden size of ``output``; the
+            dtype is the grouped GEMM's output dtype, which may differ from
+            ``output.dtype``. Rows not referenced by ``row_map`` hold
+            unspecified values.
+        row_map: ``[num_tokens, top_k]`` int32 row of each token/top-k pair
+            in ``gemm2_output``; -1 denotes a non-local or invalid expert.
+    """
+    gemm2_output: torch.Tensor
+    row_map: torch.Tensor
+
+
 def ref_fused_moe(recipe,
                   output,
                   hidden_states,
@@ -430,12 +522,17 @@ def ref_fused_moe(recipe,
                   a1q_scale=None,
                   a2_scale=None,
                   gemm1_clamp_limit: Optional[float] = None,
+                  finalize: bool = True,
 ):
     """
     Reference fused MoE implementation with quantization simulation.
 
     Weights and scales are taken in the loaded [E, N, K] / [E, N, K // group]
     layout, not in any grouped-GEMM layout.
+
+    Returns ``output`` when ``finalize`` is True. Otherwise the weighted top-k
+    reduction is skipped, ``output`` is left unwritten and an
+    ``UnfinalizedMoeOutput`` is returned instead.
 
     Supported recipes:
         bf16          - no quantization (direct matmul)
@@ -598,6 +695,10 @@ def ref_fused_moe(recipe,
         gemm2_output[offset:offset + n_tokens] = out_i
         offset += n_tokens
 
+    if not finalize:
+        return UnfinalizedMoeOutput(gemm2_output,
+                                    unpermuted_row_to_permuted_row)
+
     # ---- moe_gather (unchanged from _apply_kernel) ----
     torch.ops._moe_C.moe_gather(output, gemm2_output, topk_weights,
                                 unpermuted_row_to_permuted_row,
@@ -660,11 +761,17 @@ def mxfp_scale_padded_rows(num_rows, num_experts):
     return num_rows + 3 * num_experts
 
 
-def reorder_mxfp_scales(A_scales, rows_per_expert):
+def reorder_mxfp_scales(A_scales, rows_per_expert, expert_scale_desc=None):
     # Pad each expert's M up to a multiple of 4 with zeros so the cumulative
     # scale offsets used by the grouped-gemm kernel (sum of round_up_4(rows))
     # remain aligned.
+    #
+    # When ``expert_scale_desc`` (int32 ``[2, num_experts + 1]``) is given it
+    # is filled with the same descriptor ``remap_hidden_states`` publishes, so
+    # callers that permute elsewhere can feed it to ``fused_act_quant_xpu``
+    # and get gemm2's scales in GEMM layout without a second reorder.
     num_experts = rows_per_expert.shape[0]
     total_padded = mxfp_scale_padded_rows(A_scales.shape[0], num_experts)
     return torch.ops._moe_C.reorder_mxfp_scales(A_scales, rows_per_expert,
-                                                total_padded)
+                                                total_padded,
+                                                expert_scale_desc)

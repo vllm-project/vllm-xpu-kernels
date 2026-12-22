@@ -33,7 +33,10 @@ void cutlass_chunk_prefill_xe2(
     bool is_local,
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
-    std::optional<const at::Tensor>& is_prefill) {
+    std::optional<const at::Tensor>& is_prefill,
+    std::optional<const at::Tensor>& dynamic_causal,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   cutlass_chunk_prefill_impl(
       queue,
       query,
@@ -57,7 +60,10 @@ void cutlass_chunk_prefill_xe2(
       is_local,
       is_sink,
       softmax_lse,
-      is_prefill);
+      is_prefill,
+      dynamic_causal,
+      bidir_range,
+      bidir_clamp);
 }
 
 void cutlass_chunk_prefill_impl(
@@ -83,7 +89,10 @@ void cutlass_chunk_prefill_impl(
     bool is_local,
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
-    std::optional<const at::Tensor>& is_prefill) {
+    std::optional<const at::Tensor>& is_prefill,
+    std::optional<const at::Tensor>& dynamic_causal,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   // general params
   int batch_size, num_heads_q, num_heads_kv, head_size;
   // additional params
@@ -115,14 +124,40 @@ void cutlass_chunk_prefill_impl(
     total_seqlen_k = num_blocks * block_size;
   }
 
+  // Causal attention with ranges runs on the local-mask kernels: the causal
+  // fold below sets window_size_right = 0 and the ranges widen each row.
+  const bool is_bidir = bidir_range.has_value();
+  if (is_bidir) {
+    TORCH_CHECK(
+        is_varlen && is_causal,
+        "chunk prefill bidir_range requires varlen causal attention");
+    TORCH_CHECK(
+        !dynamic_causal.has_value(),
+        "chunk prefill bidir_range does not support dynamic_causal");
+    if (!is_local) {
+      is_local = true;
+      window_size_left = -1;  // unbounded
+      window_size_right = -1;
+    }
+  }
+
   if (is_local) {
     window_size_left = window_size_left == -1 ? max_seqlen_k : window_size_left;
     window_size_right =
         window_size_right == -1 ? max_seqlen_k : window_size_right;
-    if (is_causal) {
+    if (dynamic_causal.has_value() && window_size_right == 0) {
+      window_size_right = window_size_left;
+    } else if (is_causal && !dynamic_causal.has_value()) {
       window_size_right = 0;
       is_causal = false;
     }
+  }
+
+  // A dynamic batch may contain causal sequences even when the global flag is
+  // false. Select the causal-capable specialization and let each sequence's
+  // tensor value control whether triangular masking is applied.
+  if (dynamic_causal.has_value()) {
+    is_causal = true;
   }
 
   bool is_fp8_kv =
@@ -169,6 +204,11 @@ void cutlass_chunk_prefill_impl(
   // Per-batch prefill/decode mask (nullptr -> process all batches)
   args.is_prefill =
       is_prefill.has_value() ? is_prefill.value().data_ptr() : nullptr;
+  args.dynamic_causal = dynamic_causal.has_value()
+                            ? dynamic_causal.value().data_ptr<int>()
+                            : nullptr;
+  args.bidir_range = is_bidir ? bidir_range.value().data_ptr<int>() : nullptr;
+  args.bidir_clamp = bidir_clamp;
   // Extract Q, K, V, O strides from tensors
   if (is_varlen) {
     // Q/O: [total_seq, num_heads, head_size]

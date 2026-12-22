@@ -3,10 +3,18 @@
 #include "core/registration.h"
 #include "xpu/attn/attn_interface.h"
 #include "xpu/attn/paged_kv_utils.h"
+#include "xpu/attn/paged_decode_tuning.h"
 #include "utils.h"
 #include <torch/all.h>
 
 namespace FLASH_NAMESPACE {
+
+// Tuned XE3P decode (xpu/attn/paged_decode_tuning.h): head-size bucket 128 or
+// 256 (0 if untuned) and Q/KV precision.
+struct TunedDecodeConfig {
+  int head_dim = 0;
+  vllm::xpu::paged_decode_tuning::Precision precision{};
+};
 
 inline int get_num_splits(
     const sycl::queue& queue,
@@ -14,7 +22,8 @@ inline int get_num_splits(
     const int& num_heads_q,
     const int& num_heads_kv,
     const int& max_seqlen_k,
-    const int& block_size) {
+    const int& block_size,
+    const TunedDecodeConfig& tuned = {}) {
   auto device = queue.get_device();
   int num_xe_cores =
       device.get_info<sycl::ext::intel::info::device::gpu_slices>() *
@@ -49,7 +58,20 @@ inline int get_num_splits(
     policy_split_cap = 16;
   }
 
-  int kv_tiles = (max_seqlen_k + kv_tile - 1) / kv_tile;
+  int kv_tiles = (int64_t{max_seqlen_k} + kv_tile - 1) / kv_tile;
+
+  namespace tuning = vllm::xpu::paged_decode_tuning;
+  if (tuning::is_tuned(tuned.head_dim, kv_tile)) {
+    // The kernel also caps work-groups per Xe core for these shapes.
+    return tuning::num_splits(
+        tuned.head_dim,
+        tuned.precision,
+        batch_size,
+        num_heads_q,
+        num_heads_kv,
+        kv_tiles,
+        num_xe_cores);
+  }
 
   // Below ~16 tiles total the kernel falls back to single-split anyway; any
   // splitting only adds ReduceSplitK overhead.
@@ -96,6 +118,38 @@ inline int get_num_splits(
       1, std::min({splits, max_splits_tiles, 32, policy_split_cap}));
 }
 
+// Tuned decode configuration for these tensors: the XE3P paged decode kernels
+// (csrc/xpu/attn/xe_3, selected on XE3P devices or by FORCE_XE3P_KERNEL, see
+// attn_interface.cpp) with 16-bit Q/KV, fp8 KV and a 16-bit query, or full
+// fp8, and the policy head-size buckets (96, 128] and (192, 256]. Must match
+// XeFMHAFwdSplitKVKernel::kTunedDecode / kPrecision (get_num_splits checks the
+// KV tile).
+inline TunedDecodeConfig tuned_decode_config(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v) {
+  using vllm::xpu::paged_decode_tuning::Precision;
+  auto is_fp8 = [](at::ScalarType t) {
+    return t == at::kFloat8_e4m3fn || t == at::kFloat8_e5m2;
+  };
+  auto bucket = [](int64_t d) {
+    return (d > 96 && d <= 128) ? 128 : (d > 192 && d <= 256) ? 256 : 0;
+  };
+  const auto q_type = q.scalar_type();
+  const auto k_type = k.scalar_type();
+  const bool q16 = q_type == at::kBFloat16 || q_type == at::kHalf;
+  if (!(q16 || is_fp8(q_type)) || k_type != v.scalar_type() ||
+      !(k_type == q_type || (q16 && is_fp8(k_type))) ||
+      bucket(q.size(-1)) != bucket(v.size(-1)) ||
+      !(vllm::xpu::force_xe3p_kernel() ||
+        vllm::xpu::is_xe3p_arch(q.device().index()))) {
+    return {};
+  }
+  return {
+      bucket(q.size(-1)),
+      is_fp8(q_type)   ? Precision::kFullFp8
+      : is_fp8(k_type) ? Precision::kFp8KV
+                       : Precision::k16Bit};
+}
+
 std::vector<at::Tensor> mha_varlen_fwd(
     const at::Tensor& q,
     const at::Tensor& k,
@@ -126,7 +180,10 @@ std::vector<at::Tensor> mha_varlen_fwd(
     std::optional<int> num_splits,
     bool mix_batch,
     std::optional<at::Tensor>& splits_per_seq,
-    std::optional<at::Tensor>& work_list) {
+    std::optional<at::Tensor>& work_list,
+    std::optional<const at::Tensor>& dynamic_causal,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   auto q_type = q.scalar_type();
   auto k_type = k.scalar_type();
   bool q_is_fp8 = q_type == at::ScalarType::Float8_e5m2 ||
@@ -162,6 +219,26 @@ std::vector<at::Tensor> mha_varlen_fwd(
   CHECK_STRIDE_ALIGNMENT(v);
   TORCH_CHECK(q.dim() == 3, "query must be in ragged format");
 
+  // Row i: inclusive key range [start, end] holding query token i, or (-1, -1).
+  if (bidir_range.has_value()) {
+    const at::Tensor& range = *bidir_range;
+    CHECK_DEVICE(range);
+    CHECK_CONTIGUOUS(range);
+    TORCH_CHECK(
+        range.device() == q.device(),
+        "bidir_range must be on the same device as q");
+    TORCH_CHECK(
+        range.scalar_type() == torch::kInt32,
+        "bidir_range must have dtype torch.int32");
+    TORCH_CHECK(
+        range.dim() == 2 && range.size(1) == 2 && range.size(0) >= q.size(0),
+        "bidir_range must be [num_query_tokens, 2]");
+    TORCH_CHECK(is_causal, "bidir_range requires is_causal=true");
+    TORCH_CHECK(
+        !dynamic_causal.has_value(),
+        "bidir_range cannot be combined with dynamic_causal");
+  }
+
   at::Tensor block_table;
   bool is_paged = block_table_.has_value();
   if (is_paged) {
@@ -187,6 +264,24 @@ std::vector<at::Tensor> mha_varlen_fwd(
   TORCH_CHECK(
       cu_seqlens_k.dtype() == torch::kInt32,
       "cu_seqlens_k must have dtype torch.int32");
+
+  if (dynamic_causal.has_value()) {
+    const auto& dynamic_causal_tensor = dynamic_causal.value();
+    CHECK_DEVICE(dynamic_causal_tensor);
+    CHECK_CONTIGUOUS(dynamic_causal_tensor);
+    TORCH_CHECK(
+        dynamic_causal_tensor.device() == q.device(),
+        "dynamic_causal must be on the same device as query");
+    TORCH_CHECK(
+        dynamic_causal_tensor.dtype() == torch::kInt32,
+        "dynamic_causal must have dtype torch.int32");
+    TORCH_CHECK(
+        dynamic_causal_tensor.dim() == 1,
+        "dynamic_causal must be a 1-D tensor");
+    TORCH_CHECK(
+        dynamic_causal_tensor.numel() == cu_seqlens_q.numel() - 1,
+        "dynamic_causal length must equal the number of sequences");
+  }
 
   auto& queue = vllm::xpu::vllmGetQueue(q.device().index());
 
@@ -216,7 +311,11 @@ std::vector<at::Tensor> mha_varlen_fwd(
   }
 
   at::Tensor seqlens_k = is_paged ? *seqused_k : cu_seqlens_k;
-  bool is_prefill_only = (!mix_batch && max_seqlen_q > 1) | !is_paged;
+  // Ranges add no keys to decode rows, except unclamped ones left of a window.
+  bool bidir_extends_window =
+      bidir_range.has_value() && is_local && !bidir_clamp;
+  bool is_prefill_only =
+      (!mix_batch && max_seqlen_q > 1) | !is_paged | bidir_extends_window;
 
   if (is_prefill_only) {
     if (!out_.has_value()) {
@@ -251,7 +350,10 @@ std::vector<at::Tensor> mha_varlen_fwd(
         is_local,
         is_sink,
         softmax_lse_opt,
-        no_mask);
+        no_mask,
+        dynamic_causal,
+        bidir_range,
+        bidir_clamp);
   } else if (max_seqlen_q > 1) {
     if (!out_.has_value()) {
       // For fp8 query the output cannot be fp8; default to fp16 (matches the
@@ -289,7 +391,10 @@ std::vector<at::Tensor> mha_varlen_fwd(
         is_local,
         is_sink,
         softmax_lse_opt,
-        is_prefill_opt);
+        is_prefill_opt,
+        dynamic_causal,
+        bidir_range,
+        bidir_clamp);
 
     // Paged decode: processes only decode batches (skips prefill)
     int eff_window_left =
@@ -366,7 +471,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
     // decode policies now cap ShapeOut_V at 256 and split V across grid.x
     // (see decode_shapeout_v in fmha_utils.hpp), so with kv_tile=_64
     // (SGPerWG=4) q_packed=16 needs only 64 KiB and the guard is no longer
-    // required.
+    // required. XE3P keeps the full-width V tile but never uses q_packed=16
+    // above head_size 256 (see paged_decode_xe3.cpp).
 
     // Output shape uses V's head_dim (may differ from Q/K for MLA).
     // For fp8 query the output cannot be fp8; default to fp16 (matches the
@@ -384,14 +490,17 @@ std::vector<at::Tensor> mha_varlen_fwd(
         num_heads_q,
         num_heads_kv,
         effective_seqlen_k,
-        block_size));
+        block_size,
+        tuned_decode_config(q, k, v)));
 
+    // The partial outputs carry the output precision, which differs from Q's
+    // for full fp8 attention.
     at::Tensor tmp_out =
         num_kv_splits == 1
             ? out
             : at::empty(
                   {num_tokens, num_heads_q * num_kv_splits, v_head_dim},
-                  q.options().device(q.device()));
+                  out.options().device(out.device()));
     at::Tensor softmax_lse_accum = at::empty(
         {num_tokens, num_heads_q, num_kv_splits},
         q.options().dtype(at::kFloat).device(q.device()));
@@ -459,7 +568,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "bool is_causal, int window_size_left, int window_size_right, float "
       "softcap, bool return_softmax, "
       "Generator? gen, int? num_splits, bool mix_batch, Tensor? "
-      "splits_per_seq, Tensor? work_list) -> Tensor[]");
+      "splits_per_seq, Tensor? work_list, Tensor? dynamic_causal=None, "
+      "Tensor? bidir_range=None, bool bidir_clamp=False) -> Tensor[]");
   ops.impl(
       "varlen_fwd",
       torch::kXPU,

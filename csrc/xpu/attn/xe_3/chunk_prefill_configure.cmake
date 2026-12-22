@@ -60,6 +60,7 @@ endfunction()
 function(fmha_forward_configure FILENAME_SUFFIX)
   set(GEN_KERNEL_SRCS) # output
   set(ENABLED_POLICIES) # track enabled policies
+  set(ENABLED_FP8_POLICIES) # track enabled full-fp8 policies (head128/256)
   set(L_BOOLS "false" "true")
   set(BOOL_FLAG_false "f")
   set(BOOL_FLAG_true "t")
@@ -118,11 +119,10 @@ function(fmha_forward_configure FILENAME_SUFFIX)
         foreach(IMPL_KISCAUSAL ${L_BOOLS})
           foreach(IMPL_KISLOCAL ${L_BOOLS})
             foreach(IMPL_KISSINK ${L_BOOLS})
-              # LSE constraint
+              # LSE is supported for paged and non-paged global attention.
               set(LSE_BOOLS "false")
-              if(IMPL_KISPAGED STREQUAL "false"
-                 AND IMPL_KISLOCAL STREQUAL "false"
-                 AND IMPL_KISSINK STREQUAL "false")
+              if(IMPL_KISLOCAL STREQUAL "false" AND IMPL_KISSINK STREQUAL
+                                                    "false")
                 set(LSE_BOOLS ${L_BOOLS})
               endif()
               foreach(IMPL_KISLSE ${LSE_BOOLS})
@@ -177,18 +177,14 @@ function(fmha_forward_configure FILENAME_SUFFIX)
           continue()
         endif()
 
-        # Validate LSE constraint
-        if(_lse STREQUAL "true")
-          if(NOT
-             (_paged STREQUAL "false"
-              AND _local STREQUAL "false"
-              AND _sink STREQUAL "false"))
-            message(
-              WARNING
-                "Skipping invalid config: lse=true requires paged=false,local=false,sink=false: ${_entry}"
-            )
-            continue()
-          endif()
+        # Local/Sink LSE tuples remain unsupported.
+        if(_lse STREQUAL "true" AND (_local STREQUAL "true" OR _sink STREQUAL
+                                                               "true"))
+          message(
+            WARNING
+              "Skipping invalid config: lse=true requires local=false,sink=false: ${_entry}"
+          )
+          continue()
         endif()
 
         # Generate for both standard and b16 policies. The b16 policy is
@@ -204,15 +200,14 @@ function(fmha_forward_configure FILENAME_SUFFIX)
           "${b16_policy_${_headsize}}|${_paged}|${_causal}|${_local}|${_sink}|${_lse}"
         )
       else()
-        # No booleans specified: generate all 18 valid combinations
+        # No booleans specified: generate all 20 valid combinations.
         foreach(IMPL_KISPAGED ${L_BOOLS})
           foreach(IMPL_KISCAUSAL ${L_BOOLS})
             foreach(IMPL_KISLOCAL ${L_BOOLS})
               foreach(IMPL_KISSINK ${L_BOOLS})
                 set(LSE_BOOLS "false")
-                if(IMPL_KISPAGED STREQUAL "false"
-                   AND IMPL_KISLOCAL STREQUAL "false"
-                   AND IMPL_KISSINK STREQUAL "false")
+                if(IMPL_KISLOCAL STREQUAL "false" AND IMPL_KISSINK STREQUAL
+                                                      "false")
                   set(LSE_BOOLS ${L_BOOLS})
                 endif()
                 foreach(IMPL_KISLSE ${LSE_BOOLS})
@@ -254,7 +249,15 @@ function(fmha_forward_configure FILENAME_SUFFIX)
     # Track enabled policies
     list(APPEND ENABLED_POLICIES "${IMPL_POLICY}")
 
-    foreach(IMPL_FULL_FP8 ${L_BOOLS})
+    # Full-fp8 chunk_prefill is supported for head128 and head256 (non-b16).
+    set(_fp8_modes "false")
+    if(IMPL_POLICY STREQUAL "chunk_policy_head128" OR IMPL_POLICY STREQUAL
+                                                      "chunk_policy_head256")
+      set(_fp8_modes "false" "true")
+      list(APPEND ENABLED_FP8_POLICIES "${IMPL_POLICY}")
+    endif()
+
+    foreach(IMPL_FULL_FP8 ${_fp8_modes})
       set(FILE_SUFFIX "${IMPL_POLICY}")
       if(IMPL_FULL_FP8)
         set(FILE_SUFFIX "${FILE_SUFFIX}_fp8")
@@ -276,6 +279,7 @@ function(fmha_forward_configure FILENAME_SUFFIX)
   # Generate extern template header
   # =============================================================================
   list(REMOVE_DUPLICATES ENABLED_POLICIES)
+  list(REMOVE_DUPLICATES ENABLED_FP8_POLICIES)
 
   # Build the X-macro policy list content
   set(CHUNK_POLICY_LIST_ENTRIES "")
@@ -292,6 +296,23 @@ function(fmha_forward_configure FILENAME_SUFFIX)
     endif()
     math(EXPR _idx "${_idx} + 1")
   endforeach()
+
+  set(CHUNK_FP8_POLICY_LIST_ENTRIES "")
+  list(LENGTH ENABLED_FP8_POLICIES _num_fp8_policies)
+  if(_num_fp8_policies GREATER 0)
+    math(EXPR _last_fp8_idx "${_num_fp8_policies} - 1")
+    set(_idx 0)
+    foreach(_pol ${ENABLED_FP8_POLICIES})
+      if(_idx EQUAL _last_fp8_idx)
+        set(CHUNK_FP8_POLICY_LIST_ENTRIES
+            "${CHUNK_FP8_POLICY_LIST_ENTRIES}  X(${_pol})\n")
+      else()
+        set(CHUNK_FP8_POLICY_LIST_ENTRIES
+            "${CHUNK_FP8_POLICY_LIST_ENTRIES}  X(${_pol}) \\\n")
+      endif()
+      math(EXPR _idx "${_idx} + 1")
+    endforeach()
+  endif()
 
   configure_file(
     "${CMAKE_CURRENT_LIST_DIR}/chunk_prefill_extern.hpp.in"

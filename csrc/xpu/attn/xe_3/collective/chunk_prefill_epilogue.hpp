@@ -42,7 +42,14 @@
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/algorithm/tensor_algorithms.hpp"
 
-#include "flash_attention_v2/collective/copy_block_slm.hpp"
+#include "flash_attention_v2/utils/mha_copy_slm.hpp"
+#include "csrc/xpu/attn/xe_3/collective/chunk_prefill_gqa.hpp"
+
+#ifdef __SYCL_DEVICE_ONLY__
+SYCL_EXTERNAL extern "C" void
+__builtin_IB_subgroup_setBlock2DAddressPayloadHeight(
+    int* addrPayload, int height_minus_one);
+#endif
 
 namespace cutlass::fmha::collective {
 // Arch-tagged inline namespace: gives these definitions a mangled name
@@ -82,13 +89,6 @@ class FMHAFwdEpilogue {
   // softmax sink, same dtype
   static constexpr bool Sink = Sink_;
   using ElementSink = typename CollectiveMainloop::TensorQ::element_type;
-  // Full-fp8: the mainloop biases the softmax exponent by +8 (see softmax()),
-  // scaling both the P*V numerator and the row-sum denominator by 2^8. The sink
-  // term is added to the denominator here, so it must carry the same bias.
-  static constexpr bool Fp8Q =
-      cute::is_same_v<ElementSink, cutlass::float_e5m2_t> ||
-      cute::is_same_v<ElementSink, cutlass::float_e4m3_t>;
-  static constexpr int kFp8SinkOffset = Fp8Q ? 8 : 0;
 
   // Split k-reduced tiles between participating subgroups.
   // Assumption: the A tile is contiguous.
@@ -115,7 +115,7 @@ class FMHAFwdEpilogue {
       make_layout(select<1, 0>(SGTileShapeO{}), Stride<E<1>, E<0>>{})));
   using ReduceFragARow = decltype(reduce<1>(ReduceFragA{}, sycl::plus<void>{}));
 
-  static auto default_tiled_copy_O_helper() {
+  static auto default_tiled_copy_O_base_helper() {
     if constexpr (ReduceK{} == _1{})
       return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
     else
@@ -124,6 +124,36 @@ class FMHAFwdEpilogue {
           ReduceFragA{}.tv_layout(),
           ReduceSGLayout{},
           TensorO2D{});
+  }
+
+  static auto default_tiled_copy_O_helper() {
+    auto default_copy = default_tiled_copy_O_base_helper();
+    // For 16-bit outputs, pack two values into each d32 block2D(d32.16x8nn).
+    // This increases bytes per message and avoids the slower d16
+    // store(d16.16x8nn).
+    using DefaultStoreOp = typename decltype(default_copy)::CopyOp;
+    if constexpr (
+        sizeof_bits_v<ElementO> == 16 && DefaultStoreOp::AtomWidth <= 16) {
+      static_assert(
+          DefaultStoreOp::CopyBits == 16 && DefaultStoreOp::AtomWidth % 2 == 0);
+      using D32StoreOp = XE_STORE_2D<
+          32,
+          DefaultStoreOp::AtomHeight,
+          DefaultStoreOp::AtomWidth>;
+      if constexpr (ReduceK{} == _1{}) {
+        return make_block_2d_copy_CD(D32StoreOp{}, TiledMMAPV{}, TensorO2D{});
+      } else {
+        return make_block_2d_copy_CD_subtiled<ElementO>(
+                   D32StoreOp{},
+                   TiledMMAPV{},
+                   atuple_coshape(ReduceFragA{}.tv_layout()),
+                   ReduceSGLayout{},
+                   TensorO2D{}.stride())
+            .with(TensorO2D{});
+      }
+    } else {
+      return default_copy;
+    }
   }
 
   using DefaultTiledCopyO = decltype(default_tiled_copy_O_helper());
@@ -169,27 +199,28 @@ class FMHAFwdEpilogue {
   CUTLASS_HOST_DEVICE
   FMHAFwdEpilogue(Params const&, SharedStorage& shared_) : shared(shared_) {}
 
-  template <bool SumIsReduced = false, typename QVCoord, typename FragSPRow>
+  template <
+      bool SumIsReduced = false,
+      bool GqaFused = false,
+      typename QVCoord,
+      typename FragSPRow>
   CUTLASS_DEVICE void operator()(
-      TensorO2D const& O,        // Global O tensor: (q,v)
+      TensorO2D const& O,        // Global O tensor: (q,v), or (group,v) heads
       FragA& tArA,               // O accumulator:   (q,v)
       FragARow& tA_max,          // Softmax row-wise max accumulator
       FragSPRow& tA_sum,         // Softmax row-wise partial sum (per-lane)
       QVCoord blk_qv,            // WG tile indices: (q,v)
       ElementSink const& tSink,  // Sink for current head
-      int thr_id) {              // Work-item ID
+      int thr_id,                // Work-item ID
+      GqaPackedRows const& gqa = {}) {  // Packed O rows when GqaFused
 
     using namespace cute;
     using ElementA = typename FragA::element_type;
 
     // Collapse the deferred per-lane partial row sums into the full row sum,
     // unless the caller already performed the horizontal reduction.
-    auto tA_sum_full = [&]() -> decltype(auto) {
-      if constexpr (SumIsReduced)
-        return (tA_sum);
-      else
-        return reduce<0, ReduceMode::Horizontal>(tA_sum, sycl::plus<void>{});
-    }();
+    auto tA_sum_full =
+        reduce<0, ReduceMode::Horizontal>(tA_sum, sycl::plus<void>{});
 
     // Reduce k-blocks of A and A_sum across WG, if needed.
     auto [rA, rA_sum, active] = reduce_A(tArA, tA_max, tA_sum_full, thr_id);
@@ -203,18 +234,23 @@ class FMHAFwdEpilogue {
       if constexpr (Sink) {
         constexpr double kLog2e = 1.4426950408889634074;
         rA_sum(i) += sycl::native::exp2(
-            static_cast<ElementA>(tSink * kLog2e) - tA_max(i) +
-            ElementA(kFp8SinkOffset));
+            static_cast<ElementA>(tSink * kLog2e) - tA_max(i));
       }
-      rA_sum(i) = ElementA(1) / rA_sum(i);
+      // Fully-masked rows have a zero row sum; write 0 instead of 1/0 == inf
+      // so O == 0 instead of NaN (mirrors DecodeFwdEpilogue).
+      rA_sum(i) =
+          rA_sum(i) > ElementA(0) ? ElementA(1) / rA_sum(i) : ElementA(0);
     }
 
-    CUTLASS_PRAGMA_UNROLL
-    for (int i = 0; i < rA.size(); i++)
-      rA(i) *= broadcast<0>(rA_sum, rA, i);
+    // CUTLASS_PRAGMA_UNROLL
+    // for (int i = 0; i < rA.size(); i++)
+    //   rA(i) *= broadcast<0>(rA_sum, rA, i);
 
     /* Tile output */
-    Tensor cO = make_identity_tensor(O.shape());       // (q,v)
+    // Fused tiles index packed rows over the (group, v) surface.
+    Tensor cO = make_identity_tensor(
+        GqaFused ? make_shape(gqa.group * gqa.positions, get<1>(O.shape()))
+                 : O.shape());                         // (q,v)
     Tensor gO = local_tile(cO, TileShapeO{}, blk_qv);  // (q,v)
 
     /* Prepare slices */
@@ -225,8 +261,16 @@ class FMHAFwdEpilogue {
     auto tOgO = thr_copy_o.partition_D(gO);
 
     /* Reorder tile and write out */
-    reorder(rA, tOrO);
-    copy(copy_o, tOrO, tOgO);
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < rA.size(); i++)
+      rA(i) *= broadcast<0>(rA_sum, rA, i);
+    cute::reorder(rA, tOrO);
+    if constexpr (GqaFused) {
+      auto prepared_o = prepare_packed_row_payloads<true>(copy_o, tOgO, gqa);
+      copy(copy_o, prepared_o, tOrO);
+    } else {
+      copy(copy_o, tOrO, tOgO);
+    }
   }
 
   // Reduce k-blocks of A and A_sum across WG, if needed.
@@ -468,8 +512,11 @@ class DecodeFwdEpilogue {
   struct SharedStorageNone {};
   struct SharedStorageReduceK {
     cute::array<ElementA, size(SGTileShapeA{}) * SGPerWG{}> a_data;
-    cute::array<ElementA, AlignedSGTileA_Q{} * SGPerWG{}> a_sum_data,
-        a_max_data;
+    // copy_block_s2r reads a full subgroup width (intel::sg_size) from each
+    // subgroup's row offset, so pad by one subgroup width to avoid
+    // out-of-bounds SLM loads when ReduceSGQ > 1.
+    cute::array<ElementA, AlignedSGTileA_Q{} * SGPerWG{} + intel::sg_size>
+        a_sum_data, a_max_data;
   };
 
   using SharedStorage = conditional_t<
@@ -515,7 +562,8 @@ class DecodeFwdEpilogue {
     /* Complete softmax, dividing out sums. */
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA_sum.size(); i++)
-      rA_sum(i) = ElementA(1) / rA_sum(i);
+      rA_sum(i) =
+          rA_sum(i) > ElementA(0) ? ElementA(1) / rA_sum(i) : ElementA(0);
 
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA.size(); i++)
@@ -557,84 +605,129 @@ class DecodeFwdEpilogue {
     using ElementA = typename FragA::element_type;
     constexpr float kLn2 = 0.6931471805599453f;
 
+    // Reduce k-blocks of A and A_sum across WG, if needed.
     // Decode tiles head_group_q across the grid's Q dimension (blk_qv[0]).
-    // The work-item's row within this tile is thr_id; its global head-group
-    // row is offset by the tile start. q_tile_rows is the packed-Q tile size.
+    // Within the tile, subgroups are laid out (a_tile, k_blk): a_tile picks
+    // a block of sg_rows packed-Q rows, k_blk a KV slice. After reduce_A,
+    // each active subgroup k_blk maps to (rblk_q, rblk_v) in ReduceSGLayout
+    // and owns out_rows packed-Q rows starting at rblk_q * out_rows.
     constexpr int q_tile_rows = cute::size<0>(TileShapeO{});
-    int q_row = get<0>(blk_qv) * q_tile_rows + thr_id;
-    bool row_valid = (thr_id < q_tile_rows) && (q_row < head_group_q);
+    constexpr int sg_rows = cute::size<0>(SGTileShapeA{});
+    constexpr int out_rows = cute::size<0>(SGTileShapeO{});
+    constexpr int reduce_sg_q = ReduceSGQ::value;
+    auto thr_vak = group<1, 3>(TiledMMAPV{}.get_thr_layout_vmnk())
+                       .get_flat_coord(assert_uniform(thr_id));
+    const int a_tile = get<1>(thr_vak);
+    const int k_blk = get<2>(thr_vak);
+    const int lane = thr_id % intel::sg_size;
+    const int rblk_q = (ReduceK::value > 1) ? (k_blk % reduce_sg_q) : 0;
+    const int rblk_v = (ReduceK::value > 1) ? (k_blk / reduce_sg_q) : 0;
 
     auto [rA, rA_max, rA_sum, active] = reduce_A(tArA, tA_max, tA_sum, thr_id);
 
-    // Softmax denominator for the row this work-item reports statistics for
-    // (q_row). The Sink block below folds the sink into rA_sum(0) using the
-    // *output tile* row mapping, which is what the O normalization needs but
-    // does not agree with the q_row mapping used by the per-split/final LSE
-    // writes. Snapshot the pre-sink denominator here and re-apply the sink for
-    // q_row explicitly so the reported statistics stay correct.
-    ElementA stats_sum = rA_sum(0);
+    /* Some subgroups may not have any work to do; if so, quit early. */
+    if (!active) return;
 
-    Tensor cO = make_identity_tensor(O.shape());       // (q,v)
-    Tensor gO = local_tile(cO, TileShapeO{}, blk_qv);  // (q,v)
-    TiledCopyO copy_o{O};
-    auto thr_copy_o = copy_o.get_slice(thr_id);
-    auto tOgO = thr_copy_o.partition_D(gO);  // fragment coords (q,v)
-
+    // Fold learned per-head attention sink (split 0 only) after cross-SG
+    // reduction using the reduced rA_max. Rescale rA and rA_sum by
+    // exp2(rA_max - max(rA_max, sink_log2)) so exp2 never overflows even when
+    // sink_logit >> rA_max or all keys in split 0 / a subgroup are masked.
+    [[maybe_unused]] cute::
+        conditional_t<Sink, cute::remove_cvref_t<decltype(rA_sum)>, int>
+            rA_scale;
     if constexpr (Sink) {
-      constexpr double kLog2e = 1.4426950408889634074;
-      if (row_valid && idx_kv_split == 0) {
-        stats_sum += sycl::native::exp2(
-            static_cast<ElementA>(tSink(q_row) * kLog2e) - rA_max(0) +
-            ElementA(kFp8SinkOffset));
-      }
-      if (active && idx_kv_split == 0) {
-        int base_row = cute::get<0>(tOgO(cute::_0{}, cute::_0{}, cute::_0{}));
-        int lane =
-            static_cast<int>(sycl::ext::oneapi::this_work_item::get_sub_group()
-                                 .get_local_id()[0]);
-        int row_i = base_row + (lane % cute::size<0>(SGTileShapeO{}));
-        if (row_i < head_group_q) {
-          rA_sum(0) += sycl::native::exp2(
-              static_cast<ElementA>(tSink(row_i) * kLog2e) - rA_max(0) +
-              ElementA(kFp8SinkOffset));
+      constexpr float kLog2e = 1.4426950408889634074f;
+      fill(rA_scale, ElementA(1));
+      if (idx_kv_split == 0) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < rA_sum.size(); i++) {
+          const int local_row = i * intel::sg_size + lane;
+          const int tile_row = a_tile * sg_rows + rblk_q * out_rows + local_row;
+          const int q_row = get<0>(blk_qv) * q_tile_rows + tile_row;
+          if (local_row < out_rows && tile_row < q_tile_rows &&
+              q_row < head_group_q) {
+            const ElementA sink_log2 = static_cast<ElementA>(
+                static_cast<float>(tSink(q_row)) * kLog2e);
+            const ElementA m_old = rA_max(i);
+            const ElementA m_new = sycl::fmax(m_old, sink_log2);
+            const ElementA scale_old = (m_new > m_old)
+                                           ? sycl::native::exp2(m_old - m_new)
+                                           : ElementA(1);
+            const ElementA sink_exp =
+                (sink_log2 > -INFINITY)
+                    ? sycl::native::exp2(
+                          sink_log2 - m_new + ElementA(kFp8SinkOffset))
+                    : ElementA(0);
+            rA_scale(i) = scale_old;
+            rA_max(i) = m_new;
+            rA_sum(i) = rA_sum(i) * scale_old + sink_exp;
+          }
         }
       }
     }
 
     // Store one natural-log LSE for this KV split. ReduceSplitK uses it exactly
     // like CUDA FlashAttention: weight_i = exp(LSE_i - logsumexp(LSE)).
+    // The sink (split 0 only) is already folded into rA_max/rA_sum above, so
+    // rA_sum is the full softmax denominator for q_row. rA_max is in log2
+    // units. Full fp8 scales the row sum by 2^kFp8SinkOffset (the mainloop's
+    // +8 exponent bias); remove it so the reported LSE is unbiased.
     // Assume seq_len_qo == 1.
-    //
-    // Full-fp8 biases the softmax exponent by +8 (kFp8SinkOffset), so the row
-    // sums carry a factor of 2^8 that rA_max does not. Subtract the bias here
-    // so the reported LSE is the true log-sum-exp. The bias is uniform across
-    // splits, so the split-K weights are unaffected either way; only the
-    // softmax_lse output would otherwise be off by a constant 8*ln2.
-    if (row_valid && (num_kv_splits > 1 || ptr_lse != nullptr)) {
-      ElementLSE row_lse = static_cast<ElementLSE>(
-          (static_cast<float>(rA_max(0)) - static_cast<float>(kFp8SinkOffset)) *
-              kLn2 +
-          sycl::log(static_cast<float>(stats_sum)));
-      if (num_kv_splits > 1) {
-        softmax_lse_accum(q_row, idx_kv_split) = row_lse;
+    // When !Sink and sg_rows <= sg_size, k_blk == 0 already holds all sg_rows
+    // contiguously in rA_max(0)/rA_sum(0), so emit one coalesced subgroup store
+    // instead of ReduceSGQ separate partial stores.
+    if constexpr (!Sink && sg_rows <= intel::sg_size) {
+      const int q_row = get<0>(blk_qv) * q_tile_rows + a_tile * sg_rows + lane;
+      const bool row_valid = (k_blk == 0) && (lane < sg_rows) &&
+                             (a_tile * sg_rows + lane < q_tile_rows) &&
+                             (q_row < head_group_q);
+      if (row_valid && (num_kv_splits > 1 || ptr_lse != nullptr)) {
+        ElementLSE row_lse = static_cast<ElementLSE>(
+            (static_cast<float>(rA_max(0)) - float(kFp8SinkOffset)) * kLn2 +
+            sycl::log(static_cast<float>(rA_sum(0))));
+        if (num_kv_splits > 1) {
+          softmax_lse_accum(q_row, idx_kv_split) = row_lse;
+        }
+        if (ptr_lse != nullptr) {
+          ptr_lse[q_row * lse_stride] = row_lse;
+        }
       }
+    } else if (rblk_v == 0 && (num_kv_splits > 1 || ptr_lse != nullptr)) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < rA_sum.size(); i++) {
+        const int local_row = i * intel::sg_size + lane;
+        const int tile_row = a_tile * sg_rows + rblk_q * out_rows + local_row;
+        const int q_row = get<0>(blk_qv) * q_tile_rows + tile_row;
+        if (local_row < out_rows && tile_row < q_tile_rows &&
+            q_row < head_group_q) {
+          ElementLSE row_lse = static_cast<ElementLSE>(
+              (static_cast<float>(rA_max(i)) - float(kFp8SinkOffset)) * kLn2 +
+              sycl::log(static_cast<float>(rA_sum(i))));
+          if (num_kv_splits > 1) {
+            softmax_lse_accum(q_row, idx_kv_split) = row_lse;
+          }
 
-      // Without a ReduceSplitK pass this work-item holds the complete
-      // softmax statistics for its query row, so write softmax_lse here.
-      if (ptr_lse != nullptr) {
-        ptr_lse[q_row * lse_stride] = row_lse;
+          // Without a ReduceSplitK pass this work-item holds the complete
+          // softmax statistics for its query row, so write softmax_lse here.
+          if (ptr_lse != nullptr) {
+            ptr_lse[q_row * lse_stride] = row_lse;
+          }
+        }
       }
     }
 
-    /* Some subgroups may not have any work to do; if so, quit early. */
-    if (!active) return;
-
     // Normalize every split independently. ReduceSplitK combines normalized
     // partial outputs with exp(LSE_i - LSE_global), matching CUDA
-    // FlashAttention's split-K contract.
+    // FlashAttention's split-K contract. A split whose keys are all masked
+    // (e.g. packed spec decode) has a zero row sum; write O = 0 instead of NaN.
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA_sum.size(); i++) {
-      rA_sum(i) = ElementA(1) / rA_sum(i);
+      ElementA inv_sum =
+          rA_sum(i) > ElementA(0) ? ElementA(1) / rA_sum(i) : ElementA(0);
+      if constexpr (Sink) {
+        inv_sum *= rA_scale(i);
+      }
+      rA_sum(i) = inv_sum;
     }
 
     CUTLASS_PRAGMA_UNROLL
@@ -642,8 +735,16 @@ class DecodeFwdEpilogue {
       rA(i) *= broadcast<0>(rA_sum, rA, i);
     }
 
-    /* Tile output (cO/gO/copy_o/thr_copy_o/tOgO computed above for the sink) */
+    /* Tile output */
+    Tensor cO = make_identity_tensor(O.shape());       // (q,v)
+    Tensor gO = local_tile(cO, TileShapeO{}, blk_qv);  // (q,v)
+
+    /* Prepare slices */
+    TiledCopyO copy_o{O};
+    auto thr_copy_o = copy_o.get_slice(thr_id);
+
     auto tOrO = thr_copy_o.partition_sg_fragment_S(gO);
+    auto tOgO = thr_copy_o.partition_D(gO);
 
     /* Reorder tile and write out */
     reorder(rA, tOrO);

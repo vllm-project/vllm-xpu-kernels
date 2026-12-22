@@ -32,7 +32,9 @@ void cutlass_chunk_prefill_xe3(
     bool is_local,
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
-    std::optional<const at::Tensor>& is_prefill) {
+    std::optional<const at::Tensor>& is_prefill,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   cutlass_chunk_prefill_impl(
       queue,
       query,
@@ -57,7 +59,9 @@ void cutlass_chunk_prefill_xe3(
       is_local,
       is_sink,
       softmax_lse,
-      is_prefill);
+      is_prefill,
+      bidir_range,
+      bidir_clamp);
 }
 
 void cutlass_chunk_prefill_impl(
@@ -84,7 +88,9 @@ void cutlass_chunk_prefill_impl(
     bool is_local,
     bool is_sink,
     std::optional<at::Tensor>& softmax_lse,
-    std::optional<const at::Tensor>& is_prefill) {
+    std::optional<const at::Tensor>& is_prefill,
+    std::optional<const at::Tensor>& bidir_range,
+    bool bidir_clamp) {
   // general params
   int batch_size, num_heads_q, num_heads_kv, head_size;
   // additional params
@@ -114,6 +120,20 @@ void cutlass_chunk_prefill_impl(
     num_heads_kv = key_cache.size(2);
     max_blocks_per_seq = block_table.size(1);
     total_seqlen_k = num_blocks * block_size;
+  }
+
+  // Causal attention with ranges runs as a local mask with an unbounded window.
+  const bool is_bidir = bidir_range.has_value();
+  if (is_bidir) {
+    TORCH_CHECK(
+        is_varlen && is_causal && !softmax_lse.has_value(),
+        "chunk prefill bidir_range requires varlen causal attention without "
+        "softmax_lse");
+    if (!is_local) {
+      is_local = true;
+      window_size_left = -1;  // unbounded; the causal fold sets right = 0
+      window_size_right = -1;
+    }
   }
 
   if (is_local) {
@@ -164,14 +184,14 @@ void cutlass_chunk_prefill_impl(
       is_local,
       is_sink};
 
-  // softmax_lse output is only supported on the
-  // !Paged && !Local && !Sink specialization (template-constrained to
-  // keep kernel instantiation count bounded).
+  // Paged and non-paged chunk prefill support LSE for global attention
+  // without sinks. Local/Sink specializations remain disabled to keep the
+  // kernel matrix bounded.
   bool is_lse = softmax_lse.has_value();
   TORCH_CHECK(
-      !is_lse || (!is_paged && !is_local && !is_sink),
-      "softmax_lse output is only supported when is_paged=false, "
-      "is_local=false, is_sink=false");
+      !is_lse || (!is_local && !is_sink),
+      "chunk prefill softmax_lse output is only supported when "
+      "is_local=false and is_sink=false");
   if (is_lse) {
     args.softmax_lse = softmax_lse.value().data_ptr<float>();
     // softmax_lse is allocated as (num_heads_q, total_seqlen_q); stride
@@ -180,6 +200,13 @@ void cutlass_chunk_prefill_impl(
   }
   args.is_prefill =
       is_prefill.has_value() ? is_prefill.value().data_ptr() : nullptr;
+  if (is_bidir) {
+    // The full-fp8 kernel has its own mask without bidirectional ranges.
+    TORCH_CHECK(
+        !is_fp8_q, "chunk prefill bidir_range does not support an fp8 query");
+    args.bidir_range = bidir_range->data_ptr<int>();
+    args.bidir_clamp = bidir_clamp;
+  }
 
   // Extract Q, K, V, O strides from tensors
   if (is_varlen) {
@@ -256,12 +283,11 @@ void cutlass_chunk_prefill_impl(
   // the fp8 MMAs. The output precision is independent of the fp8 inputs, so
   // carry it explicitly. q_scale/k_scale/v_scale are passed as device pointers
   // and fused inside the kernel (q_scale and k_scale into the softmax scale,
-  // v_scale as a post-loop output rescale), so the caller passes raw per-tensor
-  // scales.
+  // v_scale as a post-loop output rescale).
   if (is_fp8_q) {
     TORCH_CHECK(
-        head_size == 128,
-        "Full fp8 chunk_prefill only supports head dimension 128, got ",
+        head_size == 128 || head_size == 256,
+        "Full fp8 chunk_prefill only supports head dimension 128 or 256, got ",
         head_size,
         ".");
     TORCH_CHECK(
@@ -272,6 +298,9 @@ void cutlass_chunk_prefill_impl(
         out.scalar_type() == at::ScalarType::Half ||
             out.scalar_type() == at::ScalarType::BFloat16,
         "Full fp8 chunk_prefill output must be half or bfloat16.");
+    TORCH_CHECK(
+        k_scale.has_value() && v_scale.has_value(),
+        "Full fp8 chunk_prefill requires k_scale and v_scale.");
     cuQKType.o_type = aten_to_dtype(out);
   }
 

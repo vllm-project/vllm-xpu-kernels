@@ -5,8 +5,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
   // Calculate the result of moe by summing up the partial results
   // from all selected experts.
   m.def(
-      "moe_sum(Tensor input, Tensor! output, Tensor? topk_ids, "
-      "Tensor? expert_map) -> ()");
+      "moe_sum(Tensor input, Tensor! output, Tensor? topk_ids=None, "
+      "Tensor? expert_map=None) -> ()");
   m.impl("moe_sum", torch::kXPU, &moe_sum);
 
   // Aligning the number of tokens to be processed by each expert such
@@ -104,7 +104,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
 
   m.def(
       "reorder_mxfp_scales(Tensor A_scales, Tensor rows_per_expert, "
-      "int total_padded_rows) -> Tensor");
+      "int total_padded_rows, Tensor(a!)? expert_scale_desc=None) -> Tensor");
   m.impl("reorder_mxfp_scales", torch::kXPU, &reorder_mxfp_scales);
 }
 
