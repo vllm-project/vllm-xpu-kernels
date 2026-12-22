@@ -906,8 +906,11 @@ def flash_attn_varlen_func(
                 <= _SPEC_DECODE_MAX_QLEN):
             dec_seqs, dec_tokens = num_decodes, num_decode_tokens
             if out is None:
-                out = torch.empty_like(
-                    q, dtype=torch.half if q.element_size() == 1 else q.dtype)
+                # Contiguous rows with V's head size (MLA's V is narrower).
+                out = torch.empty(
+                    (q.shape[0], q.shape[1], v.shape[-1]),
+                    dtype=torch.half if q.element_size() == 1 else q.dtype,
+                    device=q.device)
             common = dict(dropout_p=dropout_p, softmax_scale=softmax_scale,
                           causal=causal, window_size=window_size,
                           softcap=softcap, q_descale=q_descale,

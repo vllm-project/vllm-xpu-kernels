@@ -4978,6 +4978,88 @@ def test_spec_decode_mixed_batch(q_len, prefill_lens, host_lens, monkeypatch):
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=1e-2)
 
 
+# Without out, a mixed batch allocates the output itself: contiguous rows with
+# V's head size, as the unsplit call returns. MLA's V is narrower than Q (its
+# short last request stays on the spec-decode path: chunk prefill supports
+# head sizes up to 512), and the expanded spec-decode path writes contiguous
+# rows even for a transposed query.
+@pytest.mark.parametrize("head_sizes,num_heads,transposed_q,last_q_len", [
+    ((576, 512), (8, 1), False, 7),
+    ((128, 128), (8, 2), True, 37),
+])
+@pytest.mark.parametrize("packed", [True, False])
+def test_spec_decode_mixed_batch_out_alloc(head_sizes, num_heads, transposed_q,
+                                           last_q_len, packed, monkeypatch):
+    import vllm_xpu_kernels.flash_attn_interface as fai
+    if packed and not fai._spec_decode_packed_supported(0):
+        pytest.skip("packed spec decode needs CRI / NVL_P")
+    monkeypatch.setattr(fai, "_SPEC_DECODE_PACKED", packed)
+    torch.set_default_device("xpu")
+    torch.manual_seed(12)
+    head_qk, head_v = head_sizes
+    num_query_heads, num_kv_heads = num_heads
+    block_size, num_blocks, q_len = 64, 512, 2
+    dtype = torch.bfloat16
+    decode_kv = [300, 1025]
+    q_lens = [q_len] * len(decode_kv) + [last_q_len]
+    kv_lens = decode_kv + [last_q_len + 64]
+    total = sum(q_lens)
+    if transposed_q:
+        # Dense, with the heads outermost in memory.
+        query = torch.randn(num_query_heads, total, head_qk,
+                            dtype=dtype).transpose(0, 1)
+    else:
+        query = torch.randn(total, num_query_heads, head_qk, dtype=dtype)
+    key_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_qk,
+                            dtype=dtype)
+    # MLA reads V from the first head_v columns of the K cache.
+    value_cache = (key_cache[..., :head_v]
+                   if head_v < head_qk else torch.randn_like(key_cache))
+    cu_query_lens = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(
+        0, dtype=torch.int32)
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    max_kv_len = max(kv_lens)
+    block_tables = torch.randint(0, num_blocks,
+                                 (len(q_lens), (max_kv_len + block_size - 1) //
+                                  block_size),
+                                 dtype=torch.int32)
+
+    def run(**kw):
+        return flash_attn_varlen_func(query, key_cache, value_cache,
+                                      max(q_lens), cu_query_lens, max_kv_len,
+                                      seqused_k=seq_k,
+                                      softmax_scale=head_qk**-0.5,
+                                      causal=True, block_table=block_tables,
+                                      **kw)
+
+    ref = run()
+    out = run(num_decodes=len(decode_kv),
+              num_decode_tokens=q_len * len(decode_kv))
+    assert out.shape == ref.shape == (total, num_query_heads, head_v)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=1e-2)
+
+
+# spec_decode_expand_meta reads one KV length and one block-table row per
+# request on the device: malformed metadata must fail before the launch.
+def test_spec_decode_expand_meta_rejects_bad_metadata():
+    torch.set_default_device("xpu")
+    op = torch.ops._vllm_fa2_C.spec_decode_expand_meta
+    cu = torch.tensor([0, 1, 2], dtype=torch.int32)
+    kv = torch.tensor([5, 7], dtype=torch.int32)
+    bt = torch.zeros(2, 4, dtype=torch.int32)
+    _, seq, _ = op(cu, kv, bt, 2)
+    assert seq.tolist() == [5, 7]
+    for args, message in [
+        ((cu, kv.cpu(), bt, 2), "must be on XPU"),
+        ((cu, kv[:1], bt, 2), "an entry per request"),
+        ((cu, kv, bt[:1], 2), "an entry per request"),
+        ((cu.view(1, 3), kv, bt, 2), "must be 1-D"),
+        ((cu, kv, bt, -1), "non-negative"),
+    ]:
+        with pytest.raises(RuntimeError, match=message):
+            op(*args)
+
+
 # Packed spec decode only exists on CRI / NVL_P. If the packed head group lacks
 # a compiled decode config, the expanded decode variant must be used, not the
 # PyTorch reference fallback.
