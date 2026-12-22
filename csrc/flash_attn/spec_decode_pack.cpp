@@ -115,6 +115,13 @@ std::vector<at::Tensor> spec_decode_expand_meta(
     const at::Tensor& seqused_k,
     const at::Tensor& block_table,
     int64_t total) {
+  CHECK_DEVICE(cu_seqlens_q);
+  CHECK_DEVICE(seqused_k);
+  CHECK_DEVICE(block_table);
+  TORCH_CHECK(
+      seqused_k.device() == cu_seqlens_q.device() &&
+          block_table.device() == cu_seqlens_q.device(),
+      "spec_decode_expand_meta expects all tensors on one device");
   TORCH_CHECK(
       cu_seqlens_q.scalar_type() == at::kInt &&
           seqused_k.scalar_type() == at::kInt &&
@@ -122,7 +129,17 @@ std::vector<at::Tensor> spec_decode_expand_meta(
       "spec_decode_expand_meta expects int32 tensors");
   TORCH_CHECK(cu_seqlens_q.is_contiguous() && seqused_k.is_contiguous());
   TORCH_CHECK(block_table.dim() == 2 && block_table.stride(1) == 1);
+  TORCH_CHECK(
+      cu_seqlens_q.dim() == 1 && cu_seqlens_q.size(0) >= 1 &&
+          seqused_k.dim() == 1,
+      "cu_seqlens_q and seqused_k must be 1-D, cu_seqlens_q non-empty");
   const int batch = static_cast<int>(cu_seqlens_q.size(0) - 1);
+  TORCH_CHECK(
+      seqused_k.size(0) >= batch && block_table.size(0) >= batch,
+      "seqused_k and block_table need an entry per request");
+  TORCH_CHECK(
+      total >= 0 && total < std::numeric_limits<int>::max(),
+      "total must be a non-negative int32");
   const int cols = static_cast<int>(block_table.size(1));
   const int64_t bt_stride = block_table.stride(0);
   auto cu_spec = at::empty({total + 1}, cu_seqlens_q.options());
