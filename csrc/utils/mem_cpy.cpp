@@ -285,14 +285,15 @@ void xpuAsyncMemcpyBatch(
 
     // Phase 2: submit async DMA from staging to device in a tight loop,
     // maximising PCIe/copy-engine throughput without interleaved CPU work.
+    // Staging is contiguous, so entries with contiguous dst are one copy.
     staging_offset = 0;
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
+    for (int64_t i = 0; i < n;) {
+      const uint64_t dst = dst_ptrs[i];
+      uint64_t sz = sizes[i++];
+      while (i < n && dst_ptrs[i] == dst + sz) sz += sizes[i++];
       if (sz == 0) continue;
       queue.memcpy(
-          reinterpret_cast<void*>(dst_ptrs[i]),
-          staging_ptr + staging_offset,
-          sz);
+          reinterpret_cast<void*>(dst), staging_ptr + staging_offset, sz);
       staging_offset += sz;
     }
 
@@ -308,12 +309,20 @@ void xpuAsyncMemcpyBatch(
     // first non-zero entry (all entries share the same direction and memory
     // class).
     // Pageable D2H is unsafe with async DMA; fall back to sync copy.
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
+    // Entries contiguous in both src and dst (e.g. consecutive KV pages)
+    // are merged into one copy: each submission has a fixed cost.
+    for (int64_t i = 0; i < n;) {
+      const uint64_t src_addr = src_ptrs[i];
+      const uint64_t dst_addr = dst_ptrs[i];
+      uint64_t sz = sizes[i++];
+      while (i < n && src_ptrs[i] == src_addr + sz &&
+             dst_ptrs[i] == dst_addr + sz) {
+        sz += sizes[i++];
+      }
       if (sz == 0) continue;
 
-      const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
-      void* dst = reinterpret_cast<void*>(dst_ptrs[i]);
+      const void* src = reinterpret_cast<const void*>(src_addr);
+      void* dst = reinterpret_cast<void*>(dst_addr);
 
       if (dst_is_pageable) {
         queue.memcpy(dst, src, sz).wait();

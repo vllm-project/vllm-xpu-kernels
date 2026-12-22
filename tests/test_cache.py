@@ -190,6 +190,9 @@ MINI_PYTEST_PARAMS = {
     "test_swap_blocks_batch_empty": {
         "device": ["xpu:0"],
     },
+    "test_swap_blocks_batch_contiguous_runs": {
+        "device": ["xpu:0"],
+    },
     "test_swap_blocks_batch_h2d_mutation_race": {
         "device": ["xpu:0"],
     },
@@ -1628,6 +1631,55 @@ def test_swap_blocks_batch(
                                    dst_key[0][db].cpu())
         torch.testing.assert_close(src_val_clone[sb].cpu(),
                                    dst_val[0][db].cpu())
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("direction", COPYING_DIRECTION)
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_contiguous_runs(
+    direction: tuple[str, str],
+    device: str,
+    pinned: bool,
+) -> None:
+    """Entries contiguous in src and dst are merged into one copy; the result
+    must match per-block copies, and no unmapped dst block may be written.
+    Pinned host memory covers the unstaged H2D (snapshot_src=False) and
+    async D2H paths; pageable covers the staged H2D and sync D2H paths."""
+    if pinned and "cpu" not in direction:
+        pytest.skip("no host side to pin")
+    num_blocks = 64
+    block_elems = 8 * 8 * 64
+    src_device = device if direction[0] == "xpu" else "cpu"
+    dst_device = device if direction[1] == "xpu" else "cpu"
+    if "xpu" in direction:
+        torch.xpu.set_device(device)
+
+    # Runs contiguous in both, only in dst, only in src, and single blocks,
+    # with gaps between them.
+    block_mapping = (
+        [(0, 10), (1, 11), (2, 12), (3, 13)]  # both contiguous: one copy
+        + [(20, 30), (22, 31), (24, 32)]  # dst contiguous only
+        + [(40, 50), (41, 48), (42, 46)]  # src contiguous only
+        + [(5, 0), (7, 2), (63, 63)]  # singletons
+    )
+
+    def make(dev):
+        t = torch.randn(num_blocks, block_elems, dtype=torch.bfloat16)
+        return t.pin_memory() if pinned and dev == "cpu" else t.to(dev)
+
+    src, dst = make(src_device), make(dst_device)
+    expected = dst.clone().cpu()
+    for sb, db in block_mapping:
+        expected[db] = src[sb].cpu()
+
+    block_bytes = src.element_size() * src.stride(0)
+    ops.swap_blocks_batch(
+        *_build_batch_args(src, dst, block_mapping, block_bytes),
+        snapshot_src=not pinned)
+    torch.xpu.synchronize()
+
+    torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", DEVICES)
