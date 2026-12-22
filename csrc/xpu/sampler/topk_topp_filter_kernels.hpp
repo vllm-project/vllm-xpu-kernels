@@ -474,7 +474,6 @@ inline void filter_row(
   if (candidates.max_val == -INFINITY) return;
 
   const Cutoff unfiltered{ordered_key(-INFINITY), vocab - 1};
-  // Top-k only stops after this cutoff; top-p only starts with the full row.
   Cutoff cutoff = unfiltered;
   if (use_k) {
     cutoff = select_top_k_cutoff(

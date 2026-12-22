@@ -4,12 +4,12 @@ import torch
 
 import vllm_xpu_kernels._xpu_C  # noqa: F401
 
-SAMPLER_TEST_SHAPES = [
-    (rows, vocab) for rows in (1, 32, 1024) for vocab in (1024, 2048, 4096)
-]
-SAMPLER_UNALIGNED_SHAPES = [(4, vocab) for vocab in (33, 50, 513)]
-BMG_BENCHMARK_SHAPES = [
-    (rows, 131072) for rows in (1, 4, 16, 64, 128, 512, 1024, 2048)
+SHAPES = [
+    *((rows, vocab) for rows in (1, 32, 1024) for vocab in (1024, 2048, 4096)),
+    *((4, vocab) for vocab in (33, 50, 513)),
+    *((rows, 131072) for rows in (1, 4, 16, 64, 128, 512, 1024, 2048)),
+    (4, 4099),
+    (1024, 151936),
 ]
 MINI_PYTEST_PARAMS = {
     "test_topk_topp_filter_matches_sort_reference": {
@@ -18,16 +18,25 @@ MINI_PYTEST_PARAMS = {
 }
 
 
-@pytest.mark.parametrize(
-    "shape",
-    [
-        *SAMPLER_TEST_SHAPES,
-        *SAMPLER_UNALIGNED_SHAPES,
-        *BMG_BENCHMARK_SHAPES,
-        (4, 4099),
-        (1024, 151936),
-    ],
-)
+def apply_uniform_filter(
+    logits: torch.Tensor, k: int | None, p: float | None
+) -> None:
+    rows = (logits.size(0),)
+    device = logits.device
+    ks = (
+        None
+        if k is None
+        else torch.full(rows, k, dtype=torch.int32, device=device)
+    )
+    ps = (
+        None
+        if p is None
+        else torch.full(rows, p, dtype=torch.float32, device=device)
+    )
+    torch.ops._xpu_C.topk_topp_filter_(logits, ks, ps)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize(("k", "p"), [(40, None), (None, 0.9), (40, 0.9)])
 def test_topk_topp_filter_matches_sort_reference(shape, k, p):
     logits = torch.randn(shape, generator=torch.Generator().manual_seed(1))
@@ -35,21 +44,7 @@ def test_topk_topp_filter_matches_sort_reference(shape, k, p):
         logits[1, 120:] = -torch.inf
         logits[2] = -torch.inf
     actual = logits.xpu()
-    ks = (
-        None
-        if k is None
-        else torch.full(
-            (len(logits),), k, dtype=torch.int32, device=actual.device
-        )
-    )
-    ps = (
-        None
-        if p is None
-        else torch.full(
-            (len(logits),), p, dtype=torch.float32, device=actual.device
-        )
-    )
-    torch.ops._xpu_C.topk_topp_filter_(actual, ks, ps)
+    apply_uniform_filter(actual, k, p)
 
     for source, filtered in zip(
         logits.split(64), actual.split(64), strict=True
@@ -62,12 +57,6 @@ def test_topk_topp_filter_matches_sort_reference(shape, k, p):
             nonempty = sorted_logits[:, 0].isfinite()
             torch.testing.assert_close(counts[:, 0] > 0, nonempty)
             kept = torch.arange(shape[1]) < counts
-            torch.testing.assert_close(
-                actual_sorted,
-                sorted_logits.masked_fill(~kept, -torch.inf),
-                rtol=0,
-                atol=0,
-            )
             counts = counts[nonempty]
             cumulative = sorted_logits[nonempty].double().softmax(-1).cumsum(-1)
             mass = cumulative.gather(1, counts - 1)
@@ -75,15 +64,14 @@ def test_topk_topp_filter_matches_sort_reference(shape, k, p):
             tolerance = 5e-7
             assert (mass >= p - tolerance).all()
             assert ((counts == 1) | (previous_mass <= p + tolerance)).all()
+            sorted_logits.masked_fill_(~kept, -torch.inf)
         else:
             if k is not None:
                 sorted_logits[:, k:] = -torch.inf
             if p is not None:
                 remove = sorted_logits.softmax(-1).cumsum(-1) >= p
                 sorted_logits[:, 1:].masked_fill_(remove[:, :-1], -torch.inf)
-            torch.testing.assert_close(
-                actual_sorted, sorted_logits, rtol=0, atol=0
-            )
+        torch.testing.assert_close(actual_sorted, sorted_logits, rtol=0, atol=0)
 
 
 def test_top_p_preserves_selected_radix_prefix():
@@ -93,8 +81,7 @@ def test_top_p_preserves_selected_radix_prefix():
     expected = logits.clone()
     expected[:, :4] = -torch.inf
 
-    p = torch.tensor([0.4], dtype=torch.float32, device=logits.device)
-    torch.ops._xpu_C.topk_topp_filter_(logits, None, p)
+    apply_uniform_filter(logits, None, 0.4)
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
@@ -119,20 +106,8 @@ def test_topk_topp_filter_breaks_ties_by_token_index(
     scores, k, p, kept_indices
 ):
     logits = torch.tensor([scores], dtype=torch.float32, device="xpu")
-    top_k = (
-        None
-        if k is None
-        else torch.tensor([k], dtype=torch.int32, device="xpu")
-    )
-    top_p = (
-        None
-        if p is None
-        else torch.tensor([p], dtype=torch.float32, device="xpu")
-    )
-    torch.ops._xpu_C.topk_topp_filter_(logits, top_k, top_p)
-    assert (logits[0] != -torch.inf).nonzero(as_tuple=True)[
-        0
-    ].tolist() == kept_indices
+    apply_uniform_filter(logits, k, p)
+    assert torch.where(logits[0] != -torch.inf)[0].tolist() == kept_indices
 
 
 @pytest.mark.parametrize("shape", [(8, 1024), (32, 2048)])
@@ -173,7 +148,6 @@ def test_topk_topp_filter_recovers_candidates_on_the_same_lane(top_k):
     logits[0, ::stride] = torch.arange(
         128, device=logits.device, dtype=torch.float32
     )
-    k = torch.tensor([top_k], dtype=torch.int32, device=logits.device)
     expected = logits.masked_fill(logits < 128 - top_k, -torch.inf)
-    torch.ops._xpu_C.topk_topp_filter_(logits, k, None)
+    apply_uniform_filter(logits, top_k, None)
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)

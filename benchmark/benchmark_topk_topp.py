@@ -26,7 +26,6 @@ import gc
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 import torch
@@ -481,12 +480,7 @@ def load_filter_baseline(
         Path(topk_topp_sampler.__file__),
         "11b95fe299ff5b23a05e19e3cc81593a7a2f5aed5f74259f343d40d9e633b5d4",
     )
-    return (
-        partial(
-            topk_topp_sampler.apply_top_k_top_p_pytorch, allow_cpu_sync=False
-        ),
-        None,
-    )
+    return topk_topp_sampler.apply_top_k_top_p_pytorch, None
 
 
 def filter_cases(batch_size: int, vocab_size: int):
@@ -550,7 +544,7 @@ def run_filter_benchmark(args: argparse.Namespace) -> None:
     sycl_filter = torch.ops._xpu_C.topk_topp_filter_
 
     baseline_name = "Triton" if baseline == "triton" else "PyTorch"
-    backends = (("SYCL", sycl_filter), (baseline_name, baseline_filter))
+    backends = (sycl_filter, baseline_filter)
     generator = torch.Generator(device="xpu").manual_seed(args.filter_seed)
     print(
         f"Filter only: SYCL vs {baseline_name} | "
@@ -584,11 +578,10 @@ def run_filter_benchmark(args: argparse.Namespace) -> None:
                 row.copy_(base[permutation])
             del row, permutation
             for name, k, p in filter_cases(batch_size, vocab_size):
-                offset = case_index % len(backends)
-                order = backends[offset:] + backends[:offset]
+                order = backends if case_index % 2 == 0 else backends[::-1]
                 measurements = {}
-                for label, fn in order:
-                    measurements[label] = measure_filter(
+                for fn in order:
+                    measurements[fn] = measure_filter(
                         fn,
                         source,
                         k,
@@ -616,8 +609,8 @@ def run_filter_benchmark(args: argparse.Namespace) -> None:
                     reset_workspace()
 
                 ops_pct = calculate_ops_pct(k, p, vocab_size, batch_size)
-                sycl_ms, sycl_mem = measurements["SYCL"]
-                baseline_ms, baseline_mem = measurements[baseline_name]
+                sycl_ms, sycl_mem = measurements[sycl_filter]
+                baseline_ms, baseline_mem = measurements[baseline_filter]
                 speedup = baseline_ms / sycl_ms if sycl_ms else float("inf")
                 print(
                     f"{name:<19} {batch_size:>6} {vocab_size:>8} "
