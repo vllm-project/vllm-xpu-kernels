@@ -925,6 +925,7 @@ def flash_attn_varlen_func(
                                    split_seq_major=split_seq_major,
                                    uniform_q_len=True,
                                    **common)
+            # seqused_k already holds any host_kv_lens; pass only one of them.
             flash_attn_varlen_func(
                 q[dec_tokens:],
                 k,
@@ -937,8 +938,6 @@ def flash_attn_varlen_func(
                 out=out[dec_tokens:],
                 num_splits_kv=num_splits_kv,
                 is_mix_batch=is_mix_batch,
-                host_kv_lens=(host_kv_lens[dec_seqs:]
-                              if host_kv_lens is not None else None),
                 **common)
             return out
 
