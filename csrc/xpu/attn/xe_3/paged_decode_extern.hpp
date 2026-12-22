@@ -19,8 +19,12 @@ namespace vllm::xpu::xe3 {
   X(decode_policy_q16_h64_p64)      \
   X(decode_policy_q16_h96_p64)      \
   X(decode_policy_q16_h128_p64)     \
+  X(decode_policy_q32_h128_p64)     \
+  X(decode_policy_q64_h128_p64)     \
   X(decode_policy_q16_h192_p64)     \
   X(decode_policy_q16_h256_p64)     \
+  X(decode_policy_q32_h256_p64)     \
+  X(decode_policy_q64_h256_p64)     \
   X(decode_policy_q16_h512_p64)     \
   X(decode_policy_q8_h576_p64)      \
   X(decode_policy_q16_h576_p64)     \

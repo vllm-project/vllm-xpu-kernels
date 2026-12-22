@@ -222,6 +222,19 @@ void reshape_and_cache_flash(
     torch::Tensor& k_scale,
     torch::Tensor& v_scale);
 
+void mla_norm_rope_cache(
+    torch::Tensor kv_c,
+    torch::Tensor weight,
+    torch::Tensor norm_out,
+    torch::Tensor query,
+    torch::Tensor key,
+    torch::Tensor positions,
+    torch::Tensor cos_sin,
+    torch::Tensor kv_cache,
+    torch::Tensor slot_mapping,
+    double epsilon,
+    const std::string& cache_dtype);
+
 void concat_and_cache_mla(
     torch::Tensor& kv_c,
     torch::Tensor& k_pe,
@@ -264,7 +277,10 @@ void dequantize_and_gather_k_cache(
     const std::optional<torch::Tensor>& gather_lens,  // [batch] or None
     torch::Tensor const& block_table,  // [batch, max_blocks_per_seq]
     int64_t block_size,
-    int64_t offset);
+    int64_t offset,
+    // -1 (default) auto-detects the layout from k_cache.size(1) / block_size
+    // (584 = V4, 528 = V4.1 MXFP8); pass explicitly to override/validate.
+    int64_t bytes_per_token = -1);
 
 void indexer_k_quant_and_cache(
     torch::Tensor& k,             // [num_tokens, head_dim]

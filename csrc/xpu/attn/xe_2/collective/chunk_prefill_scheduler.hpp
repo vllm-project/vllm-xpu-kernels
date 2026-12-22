@@ -177,11 +177,12 @@ struct DecodeTileScheduler {
     int idx_kv_split;
 
     if (params.work_list != nullptr && params.total_wgs > 0) {
-      // Compact grid: direct lookup, O(1)
-      // flat_idx = head_kv * total_wgs + work_idx
-      int work_idx = flat_idx % params.total_wgs;
-      head = flat_idx / params.total_wgs;
-      // Read pre-computed work assignment — O(1) direct lookup
+      // Compact grid: direct lookup, O(1).
+      // flat_idx = work_idx * num_heads_kv + head_kv places all KV heads of a
+      // (seq, split) slice adjacent in Z and reuses divmod_num_heads instead of
+      // a 32-bit integer divide on Xe.
+      int work_idx;
+      params.divmod_num_heads(work_idx, head, flat_idx);
       DecodeWorkItem wi = params.work_list[work_idx];
       idx_b = wi.seq_idx;
       idx_kv_split = wi.split_idx;

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
+import contextlib
 import os
 import random
 import types
@@ -93,6 +94,25 @@ STR_DTYPE_TO_TORCH_DTYPE = {
     "int8": torch.int8,
     "fp8_inc": torch.float8_e4m3fn,
 }
+
+
+@contextlib.contextmanager
+def e8m0_filled_empty(byte: int = 0xFF):
+    """Make torch.empty fill every new e8m0 tensor with ``byte`` (0xFF is NaN),
+    so kernels that must write a whole scale surface can be checked."""
+    empty = torch.empty
+
+    def _empty(*args, **kwargs):
+        t = empty(*args, **kwargs)
+        if t.dtype == torch.float8_e8m0fnu:
+            t.view(torch.uint8).fill_(byte)
+        return t
+
+    torch.empty = _empty
+    try:
+        yield
+    finally:
+        torch.empty = empty
 
 
 def seed_everything(seed) -> None:
