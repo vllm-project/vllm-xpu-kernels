@@ -203,7 +203,7 @@ def _check_gate_and_out(op: str, T: int, H: int, K: int, dtype: torch.dtype,
         if out.dtype != dtype:
             raise KDAUnsupportedError(
                 op, f"out must have dtype {dtype}, got {out.dtype}")
-        if s[3] != 1 or s[2] != K or (T > 1 and s[1] < H * K):
+        if s[3] != 1 or (H > 1 and s[2] != K) or (T > 1 and s[1] < H * K):
             if out.shape != (1, T, H, K):
                 raise ValueError(f"out must be [1, {T}, {H}, {K}], got "
                                  f"{tuple(out.shape)}")
@@ -221,7 +221,7 @@ def _check_state(op: str, name: str, t: torch.Tensor, H: int, K: int,
     if len(s) != 4:
         raise ValueError(f"{name} must be [rows, H, V, K], got "
                          f"{tuple(t.shape)}")
-    dense = s[3] == 1 and s[2] == K and s[1] == K * K
+    dense = s[3] == 1 and s[2] == K and (H == 1 or s[1] == K * K)
     if writable and not (dense and (s[0] >= H * K * K or t.shape[0] <= 1)):
         if t.shape[1:] != (H, K, K):
             raise ValueError(f"{name} must be [rows, {H}, {K}, {K}], got "
@@ -259,8 +259,8 @@ def _not_a_tensor(op: str, e: AttributeError) -> TypeError:
 def _dense_heads(x: torch.Tensor, D: int) -> torch.Tensor:
     """Keep token-strided views; densify anything else."""
     s = x.stride()
-    return (x if len(s) < 2 or (s[-1] == 1 and s[-2] == D) else
-            x.contiguous())
+    return (x if len(s) < 2 or (s[-1] == 1 and (x.shape[-2] == 1 or s[-2] == D))
+            else x.contiguous())
 
 
 def _dense_beta(raw_beta: torch.Tensor) -> torch.Tensor:

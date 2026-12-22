@@ -64,7 +64,6 @@ using gdn::gemm_TTS_fused_2A;
 static constexpr int MaxThreadsPerSM = 512;
 static constexpr int sub_group_size = 16;
 static constexpr int chunk_size = 64;
-static constexpr float l2norm_eps = 0.000001f;
 // Numerical precondition of every chunked delta-rule formulation: the
 // intra-chunk term needs exp(G[s] - G[r]) expressed as exp(G[s]) * exp(-G[r]),
 // so the per-channel cumulative log-decay across one chunk must fit in the
@@ -197,11 +196,6 @@ chunk_kda_fwd_o_dv_groups(int batch_size, int num_heads, int head_dim) {
   }
   return groups;
 }
-
-// How many tokens the per-channel cumsum processes per unrolled step. The loads
-// of one step are independent of the recurrence, so unrolling is what gives the
-// serial scan enough memory-level parallelism to cover DRAM latency.
-static constexpr int prepare_unroll = 4;
 
 // Naturally aligned POD pack. `sycl::vec` cannot be instantiated on
 // `cutlass::bfloat16_t`, but an aligned trivially copyable struct still lowers
@@ -374,8 +368,8 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
         if (use_qk_l2norm) {
           q_sum = sycl::reduce_over_group(sg, q_sum, sycl::plus<>());
           k_sum = sycl::reduce_over_group(sg, k_sum, sycl::plus<>());
-          q_inv *= sycl::native::rsqrt(q_sum + l2norm_eps);
-          k_inv = sycl::native::rsqrt(k_sum + l2norm_eps);
+          q_inv *= sycl::native::rsqrt(q_sum + kda::l2norm_eps);
+          k_inv = sycl::native::rsqrt(k_sum + kda::l2norm_eps);
         }
 
         float ka[V];
@@ -451,263 +445,6 @@ CUTE_DEVICE void chunk_kda_prepare_vec_kernel(
           Tl + static_cast<int64_t>(head_id) * num_virtual_chunks * head_dim +
               static_cast<int64_t>(chunk_id) * head_dim + lane * V,
           tl_pack);
-
-      chunk_id += chunk_range;
-    }
-    pre_chunks = cumsum_chunks;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Stage 1: prepare
-//
-// Packs the compact, ragged activations into the chunk-aligned workspace and
-// applies the L2 norm, the per-channel decay cumsum and the beta folding.
-// One work-group owns one (chunk, head); phase A derives the per-token inverse
-// norms with cheap sub-group reductions, phase B walks the chunk serially with
-// one thread per key channel so the cumsum needs no communication at all.
-// ---------------------------------------------------------------------------
-template <typename T>
-CUTE_DEVICE void chunk_kda_prepare_kernel(
-    const sycl::local_accessor<float, 1>& slm_mem_const,
-    T* Ka,
-    T* Kb,
-    T* Kd,
-    T* Qt,
-    T* Vp,
-    float* Tl,
-    const T* q,
-    const T* k,
-    const T* v,
-    const T* raw_gate,
-    const kda::RawBeta raw_beta,
-    const float* a_log,
-    const float* dt_bias,
-    const float lower_bound,
-    const float scale,
-    const bool use_qk_l2norm,
-    int* fallback_flags,
-    const int* query_start_loc,
-    const int total_virtual_seqlen,
-    const int batch_size,
-    const int num_heads,
-    const int head_dim) {
-  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-  const int local_id = item.get_local_linear_id();
-  const int local_range = item.get_local_range(2);
-  const int wg_id = item.get_group(1);
-  const int wg_range = item.get_group_range(1);
-
-  auto sg = item.get_sub_group();
-  const int sg_id = sg.get_group_linear_id();
-  const int sg_range = sg.get_group_linear_range();
-  const int sg_local_id = sg.get_local_linear_id();
-
-  const int chunk_range = wg_range / num_heads;
-  if (chunk_range == 0) {
-    return;
-  }
-  int chunk_id = wg_id % chunk_range;
-  const int head_id = wg_id / chunk_range;
-  if (head_id >= num_heads) {
-    return;
-  }
-
-  float* slm = static_cast<float*>(
-      slm_mem_const.template get_multi_ptr<sycl::access::decorated::no>()
-          .get());
-  float* q_inv_slm = slm;                     // [chunk_size]
-  float* k_inv_slm = q_inv_slm + chunk_size;  // [chunk_size]
-  float* beta_slm = k_inv_slm + chunk_size;   // [chunk_size]
-  // Phase A already resolves the ragged->packed token mapping, so caching it
-  // keeps the serial cumsum in phase B free of dependent gathers.
-  int* token_slm = reinterpret_cast<int*>(beta_slm + chunk_size);
-
-  const float head_a = -sycl::native::exp(a_log[head_id]);
-  const int keys_per_lane = head_dim / prepare_sub_group_size;
-  const bool vectorizable = (keys_per_lane & 3) == 0;
-  const int64_t token_stride = static_cast<int64_t>(num_heads) * head_dim;
-
-  int pre_chunks = 0;
-  for (int batch_id = 0; batch_id < batch_size; ++batch_id) {
-    const int seq_start = query_start_loc[batch_id];
-    const int seq_len = query_start_loc[batch_id + 1] - seq_start;
-    const int current_chunks = (seq_len + chunk_size - 1) / chunk_size;
-    const int cumsum_chunks = pre_chunks + current_chunks;
-
-    if (chunk_id >= cumsum_chunks) {
-      pre_chunks = cumsum_chunks;
-      continue;
-    }
-
-    while (chunk_id < cumsum_chunks) {
-      const int local_chunk = chunk_id - pre_chunks;
-      const int chunk_token_start = local_chunk * chunk_size;
-      const int valid = sycl::min(chunk_size, seq_len - chunk_token_start);
-      const bool materialize_vp = chunk_kda_needs_vp(valid);
-
-      item.barrier(sycl::access::fence_space::local_space);
-
-      // --- phase A: per-token inverse L2 norms (one sub-group per token) ---
-      for (int c = sg_id; c < chunk_size; c += sg_range) {
-        float q_sum = 0.0f;
-        float k_sum = 0.0f;
-        float beta_value = 0.0f;
-        int global_token = 0;
-        if (c < valid) {
-          global_token = seq_start + chunk_token_start + c;
-          const int64_t base =
-              static_cast<int64_t>(global_token) * token_stride +
-              static_cast<int64_t>(head_id) * head_dim;
-          if (vectorizable) {
-            // head_dim is a multiple of 4 here, and the row base is a multiple
-            // of head_dim, so the vec4 view is always correctly aligned. One
-            // 8-byte load per lane replaces four strided 2-byte gathers.
-            using Vec4 = VecPack<T, 4>;
-            const Vec4* q4 = reinterpret_cast<const Vec4*>(q + base);
-            const Vec4* k4 = reinterpret_cast<const Vec4*>(k + base);
-            const int vecs_per_lane = keys_per_lane >> 2;
-            for (int e = 0; e < vecs_per_lane; ++e) {
-              const int idx = e * prepare_sub_group_size + sg_local_id;
-              const Vec4 qv = q4[idx];
-              const Vec4 kv = k4[idx];
-              CUTE_UNROLL
-              for (int t = 0; t < 4; ++t) {
-                const float qf = static_cast<float>(qv.data[t]);
-                const float kf = static_cast<float>(kv.data[t]);
-                q_sum += qf * qf;
-                k_sum += kf * kf;
-              }
-            }
-          } else {
-            for (int e = 0; e < keys_per_lane; ++e) {
-              const int j = e * prepare_sub_group_size + sg_local_id;
-              const float qv = static_cast<float>(q[base + j]);
-              const float kv = static_cast<float>(k[base + j]);
-              q_sum += qv * qv;
-              k_sum += kv * kv;
-            }
-          }
-          beta_value = kda_gate::native_beta_from_logit(
-              raw_beta.load(global_token, head_id));
-        }
-        q_sum = sycl::reduce_over_group(sg, q_sum, sycl::plus<>());
-        k_sum = sycl::reduce_over_group(sg, k_sum, sycl::plus<>());
-        if (sg_local_id == 0) {
-          q_inv_slm[c] = use_qk_l2norm
-                             ? sycl::native::rsqrt(q_sum + l2norm_eps) * scale
-                             : scale;
-          k_inv_slm[c] =
-              use_qk_l2norm ? sycl::native::rsqrt(k_sum + l2norm_eps) : 1.0f;
-          beta_slm[c] = beta_value;
-          token_slm[c] = global_token;
-        }
-      }
-
-      item.barrier(sycl::access::fence_space::local_space);
-
-      // --- phase B: serial per-channel cumsum (one thread per key channel) ---
-      for (int j = local_id; j < head_dim; j += local_range) {
-        const float bias =
-            dt_bias == nullptr
-                ? 0.0f
-                : dt_bias[static_cast<int64_t>(head_id) * head_dim + j];
-        const int64_t out_base =
-            static_cast<int64_t>(head_id) * total_virtual_seqlen * head_dim +
-            static_cast<int64_t>(chunk_id) * chunk_size * head_dim + j;
-        const int64_t in_head_off =
-            static_cast<int64_t>(head_id) * head_dim + j;
-        const int64_t vp_base =
-            chunk_kda_vp_offset(head_id, batch_id, batch_size, head_dim) + j;
-        float log_cum = 0.0f;
-        float last_decay = 1.0f;
-
-        // `log_cum` only ever decreases (the gate is non-positive in both the
-        // softplus and the sigmoid mode) and is clamped at `g_floor`, so
-        // max(x + d, floor) composes to
-        // max(x + sum(d), floor): the unrolled steps stay bit-equivalent to the
-        // scalar recurrence. Every address in a step is known up front, so the
-        // four token loads issue back to back instead of one per iteration.
-        auto emit = [&](int c, float gate, float kv, float qv, T vv) {
-          log_cum +=
-              kda_gate::native_log_gate(gate + bias, head_a, lower_bound);
-          if (!(log_cum >= g_floor)) {
-            report_decay_saturation(fallback_flags, batch_id);
-          }
-          log_cum = log_cum < g_floor ? g_floor : log_cum;
-          const float decay = sycl::native::exp(log_cum);
-          // exp(-log_cum) costs a second transcendental and, worse, does not
-          // cancel exactly against `decay`; the reciprocal does both better.
-          const float inv_decay = sycl::native::recip(decay);
-          last_decay = decay;
-
-          const float k_hat = kv * k_inv_slm[c];
-          const float q_hat = qv * q_inv_slm[c];
-          const int64_t out_off = out_base + static_cast<int64_t>(c) * head_dim;
-          Ka[out_off] = static_cast<T>(k_hat * decay);
-          Kb[out_off] = static_cast<T>(k_hat * inv_decay * beta_slm[c]);
-          Qt[out_off] = static_cast<T>(q_hat * decay);
-          if (materialize_vp) {
-            Vp[vp_base + static_cast<int64_t>(c) * head_dim] = vv;
-          }
-        };
-
-        int c = 0;
-        for (; c + prepare_unroll <= valid; c += prepare_unroll) {
-          int64_t in_off[prepare_unroll];
-          float gate[prepare_unroll];
-          float kv[prepare_unroll];
-          float qv[prepare_unroll];
-          T vv[prepare_unroll];
-          CUTE_UNROLL
-          for (int u = 0; u < prepare_unroll; ++u) {
-            in_off[u] = static_cast<int64_t>(token_slm[c + u]) * token_stride +
-                        in_head_off;
-          }
-          CUTE_UNROLL
-          for (int u = 0; u < prepare_unroll; ++u) {
-            gate[u] = static_cast<float>(raw_gate[in_off[u]]);
-            kv[u] = static_cast<float>(k[in_off[u]]);
-            qv[u] = static_cast<float>(q[in_off[u]]);
-            vv[u] = materialize_vp ? v[in_off[u]] : static_cast<T>(0.0f);
-          }
-          CUTE_UNROLL
-          for (int u = 0; u < prepare_unroll; ++u) {
-            emit(c + u, gate[u], kv[u], qv[u], vv[u]);
-          }
-        }
-        for (; c < valid; ++c) {
-          const int64_t in_off =
-              static_cast<int64_t>(token_slm[c]) * token_stride + in_head_off;
-          emit(
-              c,
-              static_cast<float>(raw_gate[in_off]),
-              static_cast<float>(k[in_off]),
-              static_cast<float>(q[in_off]),
-              materialize_vp ? v[in_off] : static_cast<T>(0.0f));
-        }
-        // `Kd = Kb * exp(G_last)`, the state update's key operand; this
-        // thread rereads its own `Kb` stores.
-        for (int r = 0; r < valid; ++r) {
-          const int64_t out_off = out_base + static_cast<int64_t>(r) * head_dim;
-          Kd[out_off] =
-              static_cast<T>(static_cast<float>(Kb[out_off]) * last_decay);
-        }
-        // Tail padding: the GEMM stages read the whole chunk unpredicated, so
-        // the workspace has to be zero-filled past the sequence end.
-        for (; c < chunk_size; ++c) {
-          const int64_t out_off = out_base + static_cast<int64_t>(c) * head_dim;
-          Ka[out_off] = static_cast<T>(0.0f);
-          Kb[out_off] = static_cast<T>(0.0f);
-          Kd[out_off] = static_cast<T>(0.0f);
-          Qt[out_off] = static_cast<T>(0.0f);
-          Vp[vp_base + static_cast<int64_t>(c) * head_dim] =
-              static_cast<T>(0.0f);
-        }
-        Tl[static_cast<int64_t>(head_id) * (total_virtual_seqlen / chunk_size) *
-               head_dim +
-           static_cast<int64_t>(chunk_id) * head_dim + j] = last_decay;
-      }
 
       chunk_id += chunk_range;
     }
@@ -955,17 +692,11 @@ CUTE_DEVICE void chunk_kda_inverse_opt_kernel(
     const int num_heads) {
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
   int local_id = item.get_local_linear_id();
-  int local_range = item.get_local_range(2);
   int head_id = item.get_group(1) % num_heads;
   int chunk_id = item.get_group(1) / num_heads;
   const int global_chunk_range = item.get_group_range(1) / num_heads;
 
-  // l2norm for q, k
-  int group_id = item.get_group(1);
-  int group_range = item.get_group_range(1);
   auto sg = item.get_sub_group();
-  int sg_id = sg.get_group_linear_id();
-  int sg_range = sg.get_group_linear_range();
   int sg_local_id = sg.get_local_linear_id();
 
   int pre_chunks = 0;
@@ -1129,118 +860,73 @@ CUTE_DEVICE void chunk_kda_inverse_opt_kernel(
           make_layout(A_XX_tensor_shape, make_stride(chunk_size, _1{})));
 
       Tensor cA = make_identity_tensor(A_XX_tensor_shape);
-      Tensor cB = make_identity_tensor(A_XX_tensor_shape);
       Tensor cC = make_identity_tensor(A_XX_tensor_shape);
       Tensor gA = local_tile(cA, select<0, 2>(wg_tile), make_coord(0, _));
-      Tensor gB = local_tile(cB, select<1, 2>(wg_tile), make_coord(0, _));
       Tensor gC =
           local_tile(cC, wg_tile, make_coord(0, 0, 0), Step<_1, _1, X>{});
       auto tCrA = thr_mma.partition_sg_fragment_A(gA(_, _, 0));
-      auto tCrB = thr_mma.partition_sg_fragment_B(gB(_, _, 0));
       auto tCrC = thr_mma.partition_sg_fragment_C(gC);
 
-      auto copy_D_21 = get_block_2d_copy_D<void>(mma, A_21_tensor);
-      auto thr_copy_D_21 = copy_D_21.get_slice(local_id);
-      auto tCrD_21 = thr_copy_D_21.partition_sg_fragment_S(gC);
-      auto tCgD_21 = thr_copy_D_21.partition_D(gC);
+      auto store_block = [&](auto const& dst_tensor, bool negate) {
+        if (negate) {
+          CUTE_UNROLL
+          for (int i = 0; i < tCrC.size(); ++i) {
+            tCrC(i) *= -1.0f;
+          }
+        }
+        auto copy_D = get_block_2d_copy_D<void>(mma, dst_tensor);
+        auto thr_copy_D = copy_D.get_slice(local_id);
+        auto tCrD = thr_copy_D.partition_sg_fragment_S(gC);
+        auto tCgD = thr_copy_D.partition_D(gC);
+        reorder(tCrC, tCrD);
+        copy(copy_D, tCrD, tCgD);
+      };
+
       clear(tCrC);
       gemm_TTS(A_22_tensor, A_21_tensor_T, tCrC, 0, 0, mma);
       reorder(tCrC, tCrA);
       clear(tCrC);
       gemm_STS(tCrA, A_11_tensor_T, tCrC, 0, 0, mma);
-      CUTE_UNROLL
-      for (int i = 0; i < tCrC.size(); ++i) {
-        tCrC(i) *= -1.0f;
-      }
-      reorder(tCrC, tCrD_21);
-      copy(copy_D_21, tCrD_21, tCgD_21);
+      store_block(A_21_tensor, true);
 
-      auto copy_D_31 = get_block_2d_copy_D<void>(mma, A_31_tensor);
-      auto thr_copy_D_31 = copy_D_31.get_slice(local_id);
-      auto tCrD_31 = thr_copy_D_31.partition_sg_fragment_S(gC);
-      auto tCgD_31 = thr_copy_D_31.partition_D(gC);
       clear(tCrC);
       gemm_TTS(A_31_tensor, A_11_tensor_T, tCrC, 0, 0, mma);
       gemm_TTS(A_32_tensor, A_21_tensor_T, tCrC, 0, 0, mma);
-      reorder(tCrC, tCrD_31);
-      copy(copy_D_31, tCrD_31, tCgD_31);
+      store_block(A_31_tensor, false);
       clear(tCrC);
       gemm_TTS(A_33_tensor, A_31_tensor_T, tCrC, 0, 0, mma);
-      CUTE_UNROLL
-      for (int i = 0; i < tCrC.size(); ++i) {
-        tCrC(i) *= -1.0f;
-      }
-      reorder(tCrC, tCrD_31);
-      copy(copy_D_31, tCrD_31, tCgD_31);
+      store_block(A_31_tensor, true);
 
-      auto copy_D_41 = get_block_2d_copy_D<void>(mma, A_41_tensor);
-      auto thr_copy_D_41 = copy_D_41.get_slice(local_id);
-      auto tCrD_41 = thr_copy_D_41.partition_sg_fragment_S(gC);
-      auto tCgD_41 = thr_copy_D_41.partition_D(gC);
       clear(tCrC);
       gemm_TTS(A_41_tensor, A_11_tensor_T, tCrC, 0, 0, mma);
       gemm_TTS(A_42_tensor, A_21_tensor_T, tCrC, 0, 0, mma);
       gemm_TTS(A_43_tensor, A_31_tensor_T, tCrC, 0, 0, mma);
-      reorder(tCrC, tCrD_41);
-      copy(copy_D_41, tCrD_41, tCgD_41);
+      store_block(A_41_tensor, false);
       clear(tCrC);
       gemm_TTS(A_44_tensor, A_41_tensor_T, tCrC, 0, 0, mma);
-      CUTE_UNROLL
-      for (int i = 0; i < tCrC.size(); ++i) {
-        tCrC(i) *= -1.0f;
-      }
-      reorder(tCrC, tCrD_41);
-      copy(copy_D_41, tCrD_41, tCgD_41);
+      store_block(A_41_tensor, true);
 
-      auto copy_D_32 = get_block_2d_copy_D<void>(mma, A_32_tensor);
-      auto thr_copy_D_32 = copy_D_32.get_slice(local_id);
-      auto tCrD_32 = thr_copy_D_32.partition_sg_fragment_S(gC);
-      auto tCgD_32 = thr_copy_D_32.partition_D(gC);
       clear(tCrC);
       gemm_TTS(A_33_tensor, A_32_tensor_T, tCrC, 0, 0, mma);
       reorder(tCrC, tCrA);
       clear(tCrC);
       gemm_STS(tCrA, A_22_tensor_T, tCrC, 0, 0, mma);
-      CUTE_UNROLL
-      for (int i = 0; i < tCrC.size(); ++i) {
-        tCrC(i) *= -1.0f;
-      }
-      reorder(tCrC, tCrD_32);
-      copy(copy_D_32, tCrD_32, tCgD_32);
+      store_block(A_32_tensor, true);
 
-      auto copy_D_42 = get_block_2d_copy_D<void>(mma, A_42_tensor);
-      auto thr_copy_D_42 = copy_D_42.get_slice(local_id);
-      auto tCrD_42 = thr_copy_D_42.partition_sg_fragment_S(gC);
-      auto tCgD_42 = thr_copy_D_42.partition_D(gC);
       clear(tCrC);
       gemm_TTS(A_42_tensor, A_22_tensor_T, tCrC, 0, 0, mma);
       gemm_TTS(A_43_tensor, A_32_tensor_T, tCrC, 0, 0, mma);
-      reorder(tCrC, tCrD_42);
-      copy(copy_D_42, tCrD_42, tCgD_42);
+      store_block(A_42_tensor, false);
       clear(tCrC);
       gemm_TTS(A_44_tensor, A_42_tensor_T, tCrC, 0, 0, mma);
-      CUTE_UNROLL
-      for (int i = 0; i < tCrC.size(); ++i) {
-        tCrC(i) *= -1.0f;
-      }
-      reorder(tCrC, tCrD_42);
-      copy(copy_D_42, tCrD_42, tCgD_42);
+      store_block(A_42_tensor, true);
 
-      auto copy_D_43 = get_block_2d_copy_D<void>(mma, A_43_tensor);
-      auto thr_copy_D_43 = copy_D_43.get_slice(local_id);
-      auto tCrD_43 = thr_copy_D_43.partition_sg_fragment_S(gC);
-      auto tCgD_43 = thr_copy_D_43.partition_D(gC);
       clear(tCrC);
       gemm_TTS(A_44_tensor, A_43_tensor_T, tCrC, 0, 0, mma);
       reorder(tCrC, tCrA);
       clear(tCrC);
       gemm_STS(tCrA, A_33_tensor_T, tCrC, 0, 0, mma);
-      CUTE_UNROLL
-      for (int i = 0; i < tCrC.size(); ++i) {
-        tCrC(i) *= -1.0f;
-      }
-      reorder(tCrC, tCrD_43);
-      copy(copy_D_43, tCrD_43, tCgD_43);
+      store_block(A_43_tensor, true);
 
       chunk_id += global_chunk_range;
     }
@@ -1402,7 +1088,7 @@ CUTE_DEVICE void chunk_kda_compute_wu_kernel(
 // Sequences flagged in `fallback_flags` by `prepare` are skipped entirely:
 // their output and state are produced by the sequential backend afterwards.
 // ---------------------------------------------------------------------------
-template <typename T, typename StateT, class TiledMMA>
+template <typename T, class TiledMMA>
 CUTE_DEVICE void chunk_kda_fwd_o_kernel(
     const sycl::local_accessor<float, 1>& slm_mem_const,
     T* core_attn_out,
@@ -1413,7 +1099,7 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
     const T* Kb,
     const T* Kd,
     const float* Tl,
-    StateT* state,  // [batch, heads, dim, dim], one row per sequence
+    float* state,  // [batch, heads, dim, dim], one row per sequence
     const int* query_start_loc,
     // False when `state` was not initialized, so the first chunk starts empty.
     const bool has_initial_state,
@@ -1475,7 +1161,7 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
     }
     const bool initial_state = has_initial_state;
 
-    StateT* state_ptr =
+    float* state_ptr =
         state + (static_cast<int64_t>(batch_id) * num_heads + head_id) *
                     head_dim * head_dim;
     auto S_tensor = make_tensor(
@@ -1496,9 +1182,7 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
         const int64_t block = static_cast<int64_t>(dv) * block_elems;
         for (int e = local_id; e < block_elems; e += local_range) {
           checkpoints.state.store(
-              batch_id,
-              head_base + block + e,
-              static_cast<float>(state_ptr[block + e]));
+              batch_id, head_base + block + e, state_ptr[block + e]);
         }
       }
     };
@@ -1551,10 +1235,6 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
           make_gmem_ptr(Kb + operand_offset),
           make_layout(
               make_shape(chunk_size, head_dim), make_stride(head_dim, _1{})));
-      auto Kb_tensor_T = make_tensor(
-          make_gmem_ptr(Kb + operand_offset),
-          make_layout(
-              make_shape(head_dim, chunk_size), make_stride(_1{}, head_dim)));
       auto Kd_tensor_T = make_tensor(
           make_gmem_ptr(Kd + operand_offset),
           make_layout(
@@ -1765,10 +1445,6 @@ CUTE_DEVICE void chunk_kda_fwd_o_kernel(
           store_state(tSrS, gS_C);
         }
       }
-    }
-    if (checkpoint_chunk == current_chunks) {
-      sycl::group_barrier(item.get_group());
-      copy_checkpoint();
     }
     return;
   }

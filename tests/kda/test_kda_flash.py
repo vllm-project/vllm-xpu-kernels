@@ -275,14 +275,16 @@ def _require_chunk_build():
     code = (
         "import torch, vllm_xpu_kernels._xpu_C\n"
         "t = torch.zeros(1, 1, 1, 64, dtype=torch.bfloat16, device='xpu')\n"
+        "o = torch.empty_like(t)\n"
         "try:\n"
-        "    torch.ops._xpu_C.kda_prefill(t, t, t, t, t,\n"
+        "    torch.ops._xpu_C.kda_prefill(o, t, t, t, t,\n"
         "        torch.zeros(1, 1, 1, dtype=torch.bfloat16, device='xpu'),\n"
         "        torch.zeros(1, device='xpu'), None, 1.0, None, True,\n"
         "        torch.tensor([0, 1], dtype=torch.int32, device='xpu'))\n"
         "except RuntimeError as e:\n"
         "    if 'has no chunked KDA prefill' in str(e):\n"
         "        raise SystemExit(2)\n"
+        "    raise\n"
     )
     done = subprocess.run([sys.executable, "-c", code],
                           env=env,

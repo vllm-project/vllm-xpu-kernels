@@ -66,7 +66,8 @@ inline void check_activation(
       "], got ",
       t.sizes());
   TORCH_CHECK(
-      t.stride(3) == 1 && t.stride(2) == shape.dim && t.stride(1) >= 0,
+      t.stride(3) == 1 && (shape.heads == 1 || t.stride(2) == shape.dim) &&
+          t.stride(1) >= 0,
       name,
       " must be dense within each token");
   TORCH_CHECK(t.scalar_type() == dtype, name, " must have the dtype of q");
@@ -157,7 +158,7 @@ inline void check_state(
       " must have shape [*, heads, dim, dim]");
   TORCH_CHECK(
       t.stride(3) == 1 && t.stride(2) == shape.dim &&
-          t.stride(1) == shape.dim * shape.dim,
+          (shape.heads == 1 || t.stride(1) == shape.dim * shape.dim),
       name,
       " must be dense within each row");
   dtype_code(t.scalar_type(), name);
@@ -298,21 +299,6 @@ inline void check_out_overlap(
       "exactly");
 }
 
-inline void check_no_input_overlap(
-    const torch::Tensor& t,
-    const char* name,
-    const torch::Tensor& q,
-    const torch::Tensor& k,
-    const torch::Tensor& v,
-    const torch::Tensor& raw_g,
-    const torch::Tensor& raw_beta) {
-  TORCH_CHECK(
-      !overlaps(t, q) && !overlaps(t, k) && !overlaps(t, v) &&
-          !overlaps(t, raw_g) && !overlaps(t, raw_beta),
-      name,
-      " must not overlap the activations");
-}
-
 // Gate mode, mirroring `linear_attn_config.gate_lower_bound`: unset selects
 // the softplus gate, a negative value the bounded sigmoid gate.
 inline float resolve_lower_bound(const std::optional<double>& lower_bound) {
@@ -360,12 +346,24 @@ inline PrefillLayout check_prefill(
     }
   }
   check_out_overlap(out, q, k, v, raw_g, raw_beta);
+  const std::initializer_list<Named> inputs = {
+      {&q, "q"},
+      {&k, "k"},
+      {&v, "v"},
+      {&raw_g, "raw_g"},
+      {&raw_beta, "raw_beta"}};
+  const std::initializer_list<Named> params = {
+      {&a_log, "A_log"},
+      {opt(dt_bias), "dt_bias"},
+      {&cu_seqlens, "cu_seqlens"},
+      {opt(checkpoint_offsets), "checkpoint_offsets"}};
+  check_disjoint(out, "out", {{opt(initial_state), "initial_state"}});
+  check_disjoint(out, "out", params);
   if (final_state.has_value()) {
     check_writable_state(*final_state, shape, "final_state");
-    check_no_input_overlap(
-        *final_state, "final_state", q, k, v, raw_g, raw_beta);
-    TORCH_CHECK(
-        !overlaps(*final_state, out), "final_state must not overlap out");
+    check_disjoint(*final_state, "final_state", inputs);
+    check_disjoint(*final_state, "final_state", {{&out, "out"}});
+    check_disjoint(*final_state, "final_state", params);
     TORCH_CHECK(
         !initial_state.has_value() || same_view(*final_state, *initial_state) ||
             !overlaps(*final_state, *initial_state),
@@ -377,15 +375,14 @@ inline PrefillLayout check_prefill(
   if (checkpoint_state.has_value()) {
     check_state(*checkpoint_state, shape, device, "checkpoint_state");
     check_writable_state(*checkpoint_state, shape, "checkpoint_state");
-    check_no_input_overlap(
-        *checkpoint_state, "checkpoint_state", q, k, v, raw_g, raw_beta);
-    TORCH_CHECK(
-        !overlaps(*checkpoint_state, out) &&
-            !(final_state.has_value() &&
-              overlaps(*checkpoint_state, *final_state)) &&
-            !(initial_state.has_value() &&
-              overlaps(*checkpoint_state, *initial_state)),
-        "checkpoint_state must not overlap out, initial_state or final_state");
+    check_disjoint(*checkpoint_state, "checkpoint_state", inputs);
+    check_disjoint(
+        *checkpoint_state,
+        "checkpoint_state",
+        {{&out, "out"},
+         {opt(initial_state), "initial_state"},
+         {opt(final_state), "final_state"}});
+    check_disjoint(*checkpoint_state, "checkpoint_state", params);
     TORCH_CHECK(
         checkpoint_state->size(0) >= num_seqs,
         "checkpoint_state needs one row per sequence");
@@ -394,19 +391,6 @@ inline PrefillLayout check_prefill(
         checkpoint_offsets->dim() == 1 && checkpoint_offsets->is_contiguous() &&
             checkpoint_offsets->size(0) >= num_seqs,
         "checkpoint_offsets must be contiguous with one value per sequence");
-  }
-  check_disjoint(out, "out", {{opt(initial_state), "initial_state"}});
-  const std::initializer_list<Named> params = {
-      {&a_log, "A_log"},
-      {opt(dt_bias), "dt_bias"},
-      {&cu_seqlens, "cu_seqlens"},
-      {opt(checkpoint_offsets), "checkpoint_offsets"}};
-  check_disjoint(out, "out", params);
-  if (final_state.has_value()) {
-    check_disjoint(*final_state, "final_state", params);
-  }
-  if (checkpoint_state.has_value()) {
-    check_disjoint(*checkpoint_state, "checkpoint_state", params);
   }
   return {shape, num_seqs};
 }
@@ -440,8 +424,15 @@ inline RecurrentLayout check_recurrent(
           state.scalar_type() == q.scalar_type(),
       "state must be float32 or have the activation dtype");
   check_out_overlap(out, q, k, v, raw_g, raw_beta);
-  check_no_input_overlap(state, "state", q, k, v, raw_g, raw_beta);
-  TORCH_CHECK(!overlaps(out, state), "out must not overlap state");
+  check_disjoint(
+      state,
+      "state",
+      {{&q, "q"},
+       {&k, "k"},
+       {&v, "v"},
+       {&raw_g, "raw_g"},
+       {&raw_beta, "raw_beta"},
+       {&out, "out"}});
   const int64_t num_seqs = check_cu_seqlens(cu_seqlens, device);
   check_int32(ssm_state_indices, device, "ssm_state_indices");
   const bool spec = ssm_state_indices.dim() == 2;

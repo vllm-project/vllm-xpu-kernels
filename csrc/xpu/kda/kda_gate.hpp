@@ -30,10 +30,6 @@ static constexpr float no_lower_bound = 0.0f;
 
 inline bool use_lower_bound(float lower_bound) { return lower_bound < 0.0f; }
 
-inline float softplus(float x) {
-  return x < 20.0f ? sycl::log1p(sycl::exp(x)) : x;
-}
-
 // Branch-free so the `prepare` cumsum unrolls cleanly: for x >= 20 the
 // exponential saturates to +inf and log1p(inf) = inf, which the select then
 // discards, so no NaN can escape.
@@ -41,8 +37,6 @@ inline float native_softplus(float x) {
   const float saturated = sycl::log1p(sycl::native::exp(x));
   return x < 20.0f ? saturated : x;
 }
-
-inline float sigmoid(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 
 inline float native_sigmoid(float x) {
   return sycl::native::recip(1.0f + sycl::native::exp(-x));
@@ -54,22 +48,15 @@ inline float native_sigmoid(float x) {
 // [num_tokens, num_heads]. This matches FLA, vLLM, FlashInfer and SGLang, and
 // the Gated DeltaNet kernels in this repository, which all sigmoid `b`
 // in-kernel.
-inline float beta_from_logit(float raw_beta) { return sigmoid(raw_beta); }
-
 inline float native_beta_from_logit(float raw_beta) {
   return native_sigmoid(raw_beta);
 }
 
 // `x` is `raw_gate + dt_bias`, `head_a` is `-exp(A_log[head])` (so `-head_a` is
 // the positive decay coefficient the sigmoid form scales its input by).
-inline float log_gate(float x, float head_a, float lower_bound) {
-  return use_lower_bound(lower_bound) ? lower_bound * sigmoid(-head_a * x)
-                                      : head_a * softplus(x);
-}
-
-// Same, built from the hardware-accelerated transcendentals. The result feeds
-// exp(g) and is consumed at activation precision, so the extra ulps of the
-// native ops are irrelevant here.
+// Built from the hardware-accelerated transcendentals: the result feeds exp(g)
+// and is consumed at activation precision, so the extra ulps of the native ops
+// are irrelevant here.
 inline float native_log_gate(float x, float head_a, float lower_bound) {
   return use_lower_bound(lower_bound)
              ? lower_bound * native_sigmoid(-head_a * x)

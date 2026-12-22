@@ -11,26 +11,24 @@
 
 namespace kda_xe2 {
 
-template <typename T, typename StateT>
-class ChunkKdaPrepareKernel;
-template <typename T, typename StateT, int V>
+template <typename T, int V>
 class ChunkKdaPrepareVecKernel;
-template <typename T, typename StateT>
+template <typename T>
 class ChunkKdaComputeAKernel;
-template <typename T, typename StateT>
+template <typename T>
 class ChunkKdaInverseKernel;
-template <typename T, typename StateT>
+template <typename T>
 class ChunkKdaInverseOptKernel;
-template <typename T, typename StateT>
+template <typename T>
 class ChunkKdaComputeWUKernel;
-template <typename T, typename StateT>
+template <typename T>
 class ChunkKdaFwdOKernel;
 
 // When `fallback_flags` is set, stage 1 flags every sequence whose cumulative
 // log-decay the later stages cannot represent and stage 5 leaves its output and
 // state untouched, so the caller can rerun just those sequences on the
 // token-serial kernel without a host round trip.
-template <typename T, typename StateT>
+template <typename T>
 void chunk_kda_launcher(
     sycl::queue& queue,
     T* core_attn_out,
@@ -54,7 +52,7 @@ void chunk_kda_launcher(
     T* W,
     T* U,
     float* Tl,
-    StateT* state,
+    float* state,
     const int* query_start_loc,
     const bool has_initial_state,
     const kda::PrefillCheckpoints checkpoints,
@@ -83,77 +81,31 @@ void chunk_kda_launcher(
       syclex::sub_group_size<prepare_sub_group_size>};
 
   // --- stage 1: prepare -----------------------------------------------------
-  // The vectorized variant needs `head_dim == prepare_sub_group_size * V` with
-  // a power-of-two V so the per-lane pack is naturally aligned. Everything else
-  // falls back to the scalar one-thread-per-channel kernel.
+  // `chunk_kda_xe2_supported` and `kda_validation.hpp` restrict `head_dim` to
+  // {64, 128, 256}, so `V = head_dim / prepare_sub_group_size` is always 2, 4,
+  // or 8. One sub-group owns a whole (chunk, head); the kernel drops any tail
+  // sub-group that maps past num_heads.
   const int prepare_vec_width = head_dim / prepare_sub_group_size;
-  const bool prepare_vectorizable =
+  TORCH_CHECK(
       head_dim == prepare_vec_width * prepare_sub_group_size &&
-      (prepare_vec_width == 2 || prepare_vec_width == 4 ||
-       prepare_vec_width == 8);
+          (prepare_vec_width == 2 || prepare_vec_width == 4 ||
+           prepare_vec_width == 8),
+      "chunk_kda_launcher requires head_dim in {64, 128, 256}, got ",
+      head_dim);
 
-  if (prepare_vectorizable) {
-    // One sub-group owns a whole (chunk, head), so the launch is sized in
-    // sub-groups; the kernel drops any tail sub-group that maps past num_heads.
-    const int sgs_per_wg = prepare_work_group_size / prepare_sub_group_size;
-    const int wg_count = (chunk_head_wgs + sgs_per_wg - 1) / sgs_per_wg;
-    sycl::range<3> local(1, 1, prepare_work_group_size);
-    sycl::range<3> global(1, wg_count, 1);
+  const int sgs_per_wg = prepare_work_group_size / prepare_sub_group_size;
+  const int wg_count = (chunk_head_wgs + sgs_per_wg - 1) / sgs_per_wg;
+  sycl::range<3> prepare_local(1, 1, prepare_work_group_size);
+  sycl::range<3> prepare_global(1, wg_count, 1);
 
-    auto submit = [&](auto width) {
-      constexpr int V = decltype(width)::value;
-      queue.submit([&](sycl::handler& cgh) {
-        cgh.parallel_for<ChunkKdaPrepareVecKernel<T, StateT, V>>(
-            sycl::nd_range<3>{global * local, local}, prepare_props, [=](auto) {
-              chunk_kda_prepare_vec_kernel<T, V>(
-                  Ka,
-                  Kb,
-                  Kd,
-                  Qt,
-                  Vp,
-                  Tl,
-                  q,
-                  k,
-                  v,
-                  raw_gate,
-                  raw_beta,
-                  a_log,
-                  dt_bias,
-                  lower_bound,
-                  scale,
-                  use_qk_l2norm,
-                  fallback_flags,
-                  query_start_loc,
-                  total_virtual_seqlen,
-                  batch_size,
-                  num_heads,
-                  head_dim);
-            });
-      });
-    };
-
-    if (prepare_vec_width == 2) {
-      submit(std::integral_constant<int, 2>{});
-    } else if (prepare_vec_width == 4) {
-      submit(std::integral_constant<int, 4>{});
-    } else {
-      submit(std::integral_constant<int, 8>{});
-    }
-  } else {
-    // Phase B of `prepare` assigns one thread per key channel, so sizing the
-    // work-group to head_dim keeps every lane busy through the serial cumsum
-    // instead of idling half of a fixed 256-wide group at head_dim == 128.
-    const int prepare_wg =
-        std::max(prepare_sub_group_size * 2, std::min(512, (int)head_dim));
-    sycl::range<3> local(1, 1, prepare_wg);
-    sycl::range<3> global(1, chunk_head_wgs, 1);
-    const int slm_size = chunk_size * 4;
+  auto submit_prepare = [&](auto width) {
+    constexpr int V = decltype(width)::value;
     queue.submit([&](sycl::handler& cgh) {
-      sycl::local_accessor<float, 1> local_mem(sycl::range<1>(slm_size), cgh);
-      cgh.parallel_for<ChunkKdaPrepareKernel<T, StateT>>(
-          sycl::nd_range<3>{global * local, local}, prepare_props, [=](auto) {
-            chunk_kda_prepare_kernel<T>(
-                local_mem,
+      cgh.parallel_for<ChunkKdaPrepareVecKernel<T, V>>(
+          sycl::nd_range<3>{prepare_global * prepare_local, prepare_local},
+          prepare_props,
+          [=](auto) {
+            chunk_kda_prepare_vec_kernel<T, V>(
                 Ka,
                 Kb,
                 Kd,
@@ -178,6 +130,14 @@ void chunk_kda_launcher(
                 head_dim);
           });
     });
+  };
+
+  if (prepare_vec_width == 2) {
+    submit_prepare(std::integral_constant<int, 2>{});
+  } else if (prepare_vec_width == 4) {
+    submit_prepare(std::integral_constant<int, 4>{});
+  } else {
+    submit_prepare(std::integral_constant<int, 8>{});
   }
 
   // --- stage 2: A = I + tril_strict(Ka @ Kb^T) ------------------------------
@@ -193,7 +153,7 @@ void chunk_kda_launcher(
     sycl::range<3> local(1, 1, wg_size);
     sycl::range<3> global(1, chunk_head_wgs, 1);
     queue.submit([&](sycl::handler& cgh) {
-      cgh.parallel_for<ChunkKdaComputeAKernel<T, StateT>>(
+      cgh.parallel_for<ChunkKdaComputeAKernel<T>>(
           sycl::nd_range<3>{global * local, local}, kernel_props, [=](auto) {
             chunk_kda_compute_A_kernel<T, MMAComputeA>(
                 A,
@@ -224,7 +184,7 @@ void chunk_kda_launcher(
     // count has to stay a whole multiple of num_heads.
     sycl::range<3> global(1, chunk_head_wgs, 1);
     queue.submit([&](sycl::handler& cgh) {
-      cgh.parallel_for<ChunkKdaInverseOptKernel<T, StateT>>(
+      cgh.parallel_for<ChunkKdaInverseOptKernel<T>>(
           sycl::nd_range<3>{global * local, local}, kernel_props, [=](auto) {
             chunk_kda_inverse_opt_kernel<T, MMAInverse>(
                 A,
@@ -247,7 +207,7 @@ void chunk_kda_launcher(
     const int slm_size = chunk_size * chunk_size * 2;
     queue.submit([&](sycl::handler& cgh) {
       sycl::local_accessor<float, 1> local_mem(sycl::range<1>(slm_size), cgh);
-      cgh.parallel_for<ChunkKdaInverseKernel<T, StateT>>(
+      cgh.parallel_for<ChunkKdaInverseKernel<T>>(
           sycl::nd_range<3>{global * local, local}, [=](auto) {
             chunk_kda_inverse_kernel<T>(
                 local_mem,
@@ -274,7 +234,7 @@ void chunk_kda_launcher(
     sycl::range<3> local(1, 1, wg_size);
     sycl::range<3> global(1, chunk_head_wgs, 1);
     queue.submit([&](sycl::handler& cgh) {
-      cgh.parallel_for<ChunkKdaComputeWUKernel<T, StateT>>(
+      cgh.parallel_for<ChunkKdaComputeWUKernel<T>>(
           sycl::nd_range<3>{global * local, local}, kernel_props, [=](auto) {
             chunk_kda_compute_wu_kernel<T, MMAComputeWU>(
                 A,
@@ -309,9 +269,9 @@ void chunk_kda_launcher(
     sycl::range<3> global(batch_size, num_heads * dv_groups, 1);
     queue.submit([&](sycl::handler& cgh) {
       sycl::local_accessor<float, 1> local_mem(sycl::range<1>(head_dim), cgh);
-      cgh.parallel_for<ChunkKdaFwdOKernel<T, StateT>>(
+      cgh.parallel_for<ChunkKdaFwdOKernel<T>>(
           sycl::nd_range<3>{global * local, local}, kernel_props, [=](auto) {
-            chunk_kda_fwd_o_kernel<T, StateT, MMAFwdO>(
+            chunk_kda_fwd_o_kernel<T, MMAFwdO>(
                 local_mem,
                 core_attn_out,
                 A,

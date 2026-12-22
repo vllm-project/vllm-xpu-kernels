@@ -123,7 +123,7 @@ void chunk_kda_xe2(
 
   using T = cutlass::bfloat16_t;
   auto* base = reinterpret_cast<T*>(wide.data_ptr());
-  kda_xe2::chunk_kda_launcher<T, float>(
+  kda_xe2::chunk_kda_launcher<T>(
       queue,
       reinterpret_cast<T*>(out.data_ptr()),
       reinterpret_cast<const T*>(q.data_ptr()),

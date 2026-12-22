@@ -87,14 +87,15 @@ def test_rms_norm_gated_per_head(
     """Per-(token, head) normalization with a head_dim weight, i.e. how the
     linear-attention output norm is applied."""
     torch.manual_seed(0)
-    torch.set_default_device("xpu")
-    torch.xpu.set_device(device)
 
-    layer = RMSNormGated(head_dim, activation=activation).to(dtype=dtype)
+    layer = RMSNormGated(head_dim, activation=activation).to(device=device,
+                                                             dtype=dtype)
     layer.weight.data.normal_(mean=1.0, std=0.1)
 
-    x = torch.randn(num_tokens, num_heads, head_dim, dtype=dtype)
-    gate = torch.randn(num_tokens, num_heads, head_dim, dtype=dtype)
+    x = torch.randn(num_tokens, num_heads, head_dim, device=device,
+                    dtype=dtype)
+    gate = torch.randn(num_tokens, num_heads, head_dim, device=device,
+                       dtype=dtype)
 
     ref_out = layer.forward_native(x, gate)
     out = layer(x, gate)
@@ -108,13 +109,14 @@ def test_rms_norm_gated_strided(activation: str, dtype: torch.dtype) -> None:
     """The gate typically arrives as a slice of a fused projection, so both
     input and gate may be non-contiguous views."""
     torch.manual_seed(0)
-    torch.set_default_device("xpu")
 
     num_tokens, num_heads, head_dim = 17, 8, 128
-    layer = RMSNormGated(head_dim, activation=activation).to(dtype=dtype)
+    layer = RMSNormGated(head_dim, activation=activation).to(device="xpu",
+                                                             dtype=dtype)
     layer.weight.data.normal_(mean=1.0, std=0.1)
 
-    fused = torch.randn(num_tokens, 2 * num_heads * head_dim, dtype=dtype)
+    fused = torch.randn(num_tokens, 2 * num_heads * head_dim, device="xpu",
+                        dtype=dtype)
     x, gate = fused.split([num_heads * head_dim] * 2, dim=-1)
     x = x.view(num_tokens, num_heads, head_dim)
     gate = gate.view(num_tokens, num_heads, head_dim)
@@ -179,8 +181,7 @@ def test_rms_norm_gated_reads_strided_rows_in_place(layout: str,
 
 @torch.inference_mode()
 def test_rms_norm_gated_rejects_unknown_activation() -> None:
-    torch.set_default_device("xpu")
-    x = torch.randn(4, 128, dtype=torch.bfloat16)
+    x = torch.randn(4, 128, device="xpu", dtype=torch.bfloat16)
     gate = torch.randn_like(x)
     out = torch.empty_like(x)
     with pytest.raises(RuntimeError, match="unsupported activation"):
