@@ -4760,10 +4760,11 @@ def test_spec_decode_packed_hd256_16row(
 
 # Mixed batch: spec decodes first (q_len each), then prefills. With the host
 # counts the decode part must take the spec-decode path and the result must
-# match the all-chunk-prefill path.
+# match the all-chunk-prefill path, also with the KV lengths as host_kv_lens.
 @pytest.mark.parametrize("q_len", [2, 4])
 @pytest.mark.parametrize("prefill_lens", [[37], [128, 5]])
-def test_spec_decode_mixed_batch(q_len, prefill_lens, monkeypatch):
+@pytest.mark.parametrize("host_lens", [False, True])
+def test_spec_decode_mixed_batch(q_len, prefill_lens, host_lens, monkeypatch):
     import vllm_xpu_kernels.flash_attn_interface as fai
     torch.set_default_device("xpu")
     torch.manual_seed(11)
@@ -4781,6 +4782,8 @@ def test_spec_decode_mixed_batch(q_len, prefill_lens, monkeypatch):
     cu_query_lens = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(
         0, dtype=torch.int32)
     seq_k = torch.tensor(kv_lens, dtype=torch.int32)
+    kv_kw = (dict(host_kv_lens=seq_k.cpu())
+             if host_lens else dict(seqused_k=seq_k))
     max_kv_len = max(kv_lens)
     block_tables = torch.randint(0, num_blocks,
                                  (num_seqs, (max_kv_len + block_size - 1) //
@@ -4790,10 +4793,9 @@ def test_spec_decode_mixed_batch(q_len, prefill_lens, monkeypatch):
     def run(**kw):
         return flash_attn_varlen_func(query, key_cache, value_cache,
                                       max(q_lens), cu_query_lens, max_kv_len,
-                                      seqused_k=seq_k,
                                       softmax_scale=head_size**-0.5,
                                       causal=True, block_table=block_tables,
-                                      **kw)
+                                      **kv_kw, **kw)
 
     ref = run()
     orig = fai._spec_decode_varlen_fwd
