@@ -9,7 +9,7 @@ import vllm_xpu_kernels._xpu_C  # noqa: F401
 DEVICE = "xpu"
 SHAPES = [
     *((rows, vocab) for rows in (1, 32, 1024) for vocab in (1024, 2048, 4096)),
-    *((4, vocab) for vocab in (33, 50, 513)),
+    *((4, vocab) for vocab in (33, 50, 257, 511, 512, 513)),
     *((rows, 131072) for rows in (1, 4, 16, 64, 128, 512, 1024, 2048)),
     (4, 4099),
     (1024, 151936),
@@ -162,30 +162,24 @@ def test_topk_topp_filter_recovers_candidates_on_the_same_lane(top_k):
 
 def test_top_p_high_tail_has_no_latency_cliff(record_property):
     generator = torch.Generator().manual_seed(42)
-    source = torch.randn((64, 131072), generator=generator)
+    source = torch.randn((64, 131072), generator=generator).to(DEVICE)
     # At p=0.9 the four peaks suffice; at p=0.9995 the cutoff is in the tail.
     source[:, :4] = 18.0
-    source = source.to(DEVICE)
-    top_ps = [
-        torch.full((source.size(0),), p, dtype=torch.float32, device=DEVICE)
-        for p in (0.9, 0.9995)
-    ]
+    top_ps = torch.tensor([0.9, 0.9995], dtype=torch.float32, device=DEVICE)
+    top_ps = top_ps[:, None].repeat(1, source.size(0))
     apply_filter = torch.ops._xpu_C.topk_topp_filter_
-    for top_p in top_ps:
-        apply_filter(source.clone(), None, top_p)
-    torch.xpu.synchronize()
-
+    start = torch.xpu.Event(enable_timing=True)
+    end = torch.xpu.Event(enable_timing=True)
     times: tuple[list[float], list[float]] = ([], [])
-    for trial in range(5):
+    for trial in range(6):
         for i in (0, 1) if trial % 2 == 0 else (1, 0):
             logits = source.clone()
-            start = torch.xpu.Event(enable_timing=True)
-            end = torch.xpu.Event(enable_timing=True)
             start.record()
             apply_filter(logits, None, top_ps[i])
             end.record()
             end.synchronize()
-            times[i].append(start.elapsed_time(end))
+            if trial:
+                times[i].append(start.elapsed_time(end))
 
     base_ms, tail_ms = map(median, times)
     record_property("top_p_0.9_ms", base_ms)
