@@ -10,11 +10,9 @@ import sys
 from pathlib import Path
 from shutil import which
 
-from packaging.version import Version
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 from setuptools_scm import get_version
-from torch.utils.cpp_extension import SYCL_HOME
 
 
 def load_module_from_path(module_name, path):
@@ -50,17 +48,16 @@ def is_url_available(url: str) -> bool:
     return status == 200
 
 
-def get_oneapi_version() -> Version:
-    """Get the oneapi version from
-    """
-    assert SYCL_HOME is not None, "SYCL_HOME environment variable is not set."
-    icpx_output = subprocess.check_output([SYCL_HOME + "/bin/icpx", "-v"],
-                                          universal_newlines=True)
-    print("=============== icpx version ===============")
-    print(f"sycl home: {SYCL_HOME}")
-    print(icpx_output)
-    print("=============== icpx version ===============")
-    # output = icpx_output.split()
+def print_sycl_compiler_version(build_dir: str) -> None:
+    """Report the driver CMake selected, even on incremental builds."""
+    with (Path(build_dir) / "CMakeCache.txt").open() as cache:
+        for line in cache:
+            if line.startswith("CMAKE_CXX_COMPILER:"):
+                compiler = line.split("=", 1)[1].strip()
+                print(f"SYCL compiler: {compiler}", flush=True)
+                subprocess.check_call([compiler, "--version"])
+                return
+    raise RuntimeError("CMAKE_CXX_COMPILER not found in CMakeCache.txt")
 
 
 def _build_custom_ops() -> bool:
@@ -125,8 +122,6 @@ class cmake_build_ext(build_ext):
                     num_jobs,
                 )
 
-        get_oneapi_version()
-
         return num_jobs
 
     #
@@ -148,6 +143,7 @@ class cmake_build_ext(build_ext):
         cmake_args = [
             '-DCMAKE_BUILD_TYPE={}'.format(cfg),
             '-DVLLM_TARGET_DEVICE={}'.format(VLLM_TARGET_DEVICE),
+            f'-DXPU_SYCL_COMPILER={envs.XPU_SYCL_COMPILER}',
             '-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain.cmake'
         ]
 
@@ -230,20 +226,10 @@ class cmake_build_ext(build_ext):
         else:
             # Default build tool to whatever cmake picks.
             build_tool = []
-        my_env = os.environ.copy()
-        icx_path = shutil.which('icx')
-        icpx_path = shutil.which('icpx')
-        build_option_gpu = {
-            "CMAKE_C_COMPILER": f"{icx_path}",
-            "CMAKE_CXX_COMPILER": f"{icpx_path}",
-        }
-        for key, value in build_option_gpu.items():
-            if value is not None:
-                cmake_args.append("-D{}={}".format(key, value))
         subprocess.check_call(
             ['cmake', ext.cmake_lists_dir, *build_tool, *cmake_args],
-            cwd=self.build_temp,
-            env=my_env)
+            cwd=self.build_temp)
+        print_sycl_compiler_version(self.build_temp)
 
     def build_extensions(self) -> None:
         # Ensure that CMake is present and working
@@ -332,6 +318,8 @@ class cmake_build_ext(build_ext):
 
     def run(self):
         self.build_temp = "build/temp"
+        if envs.XPU_SYCL_COMPILER == "dpclang":
+            self.build_temp += "-dpclang"
         # First, run the standard build_ext command to compile the extensions
         super().run()
 

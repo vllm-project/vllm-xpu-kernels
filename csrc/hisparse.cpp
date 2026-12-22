@@ -190,6 +190,7 @@ struct ResolveParams {
   const int32_t* request_state_indices;
   const int32_t* num_valid_rows;  // [1] or nullptr
   int32_t request_state_count;
+  int32_t num_state_rows;  // rows of device_global_indices and lru_slots
   int64_t host_rows;
   int64_t hot_table_stride;
   int32_t hot_block_size;
@@ -269,6 +270,8 @@ class ResolveResidencyKernel : public xpu::SyclKernelConfigConvention {
                       ? p.request_state_indices[request_row]
                       : -1;
     }
+    // A state past the allocated state rows has no hot-buffer region.
+    if (state_row >= p.num_state_rows) state_row = -1;
     if (state_row < 0) {
       for (int i = tid; i < top_k; i += nthreads) {
         p.hot_indices[static_cast<int64_t>(first_row) * top_k + i] = -1;
@@ -650,9 +653,18 @@ class InvalidateWrittenSlotsKernel {
     int32_t* row = reinterpret_cast<int32_t*>(static_cast<uintptr_t>(
                        static_cast<uint64_t>(tables_[item.get_group(1)]))) +
                    static_cast<int64_t>(state) * region_stride_;
+    // Work-groups of other tokens of the same request scan the same row and
+    // may clear its entries concurrently. They only ever store -1, so relaxed
+    // atomic accesses suffice to make the scan race free.
     for (int64_t i = item.get_local_id(1); i < region_stride_;
          i += item.get_local_range(1)) {
-      if (row[i] == slot) row[i] = -1;
+      sycl::atomic_ref<
+          int32_t,
+          sycl::memory_order::relaxed,
+          sycl::memory_scope::device,
+          sycl::access::address_space::global_space>
+          entry(row[i]);
+      if (entry.load() == slot) entry.store(-1);
     }
   }
 
@@ -933,6 +945,7 @@ void hisparse_resolve_residency(
   p.hot_indices = hot_indices.data_ptr<int32_t>();
   p.device_global_indices = device_global_indices.data_ptr<int32_t>();
   p.lru_slots = lru_slots.data_ptr<int16_t>();
+  p.num_state_rows = static_cast<int32_t>(device_global_indices.size(0));
   p.host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
   p.hot_table_stride = hot_block_table.stride(0);
   p.hot_block_size = static_cast<int32_t>(hot_block_size);
