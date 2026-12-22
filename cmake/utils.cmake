@@ -542,14 +542,14 @@ endfunction()
 #
 # Resolve SYCL AOT compile and link flags for a comma-separated device list.
 #
-# Supported Intel GPU devices (BMG, CRI, NVL-P, PTL) are mapped directly to
+# Supported Intel GPU devices (PVC, BMG, CRI, NVL-P, PTL) are mapped directly to
 # -fsycl-targets=intel_gpu_<arch>,... (deduplicated), avoiding the deprecated
 # spir64_gen backend and enabling per-arch target macros. Other devices or
-# stepping-specific overrides (for example "pvc", "bmg-g21-a0", or a hex ID)
-# fall back to spir64_gen with -Xsycl-target-backend=spir64_gen "-device
-# <remaining>". An empty device list yields no target flags (JIT, generic
-# spir64). The SPIR-V extensions in SYCL_SPIRV_EXT_FLAGS (if set) are forwarded
-# to llvm-spirv for every target.
+# stepping-specific overrides (for example "bmg-g21-a0", or a hex ID) fall back
+# to spir64_gen with -Xsycl-target-backend=spir64_gen "-device <remaining>". An
+# empty device list yields no target flags (JIT, generic spir64). The SPIR-V
+# extensions in SYCL_SPIRV_EXT_FLAGS (if set) are forwarded to llvm-spirv for
+# every target.
 #
 # Usage: resolve_sycl_aot_flags("<devices_csv>" COMPILE_FLAGS_OUT <out_var>
 # LINK_FLAGS_OUT <out_var>)
@@ -578,6 +578,8 @@ function(resolve_sycl_aot_flags DEVICES_CSV)
     set(_mapped "")
     if(_dev_lower MATCHES "^intel_gpu_")
       set(_mapped "${_dev_lower}")
+    elseif(_dev_lower STREQUAL "pvc")
+      set(_mapped "intel_gpu_pvc")
     elseif(_dev_lower STREQUAL "cri" OR _dev_lower STREQUAL "cri-a0")
       set(_mapped "intel_gpu_cri")
     elseif(
