@@ -8,7 +8,7 @@ import torch
 
 import vllm_xpu_kernels._C  # noqa: F401
 import vllm_xpu_kernels._moe_C  # noqa: F401
-from tests.utils import seed_everything
+from tests.utils import e8m0_filled_empty, seed_everything
 from vllm_xpu_kernels.moe_utils import (canonical_activation,
                                         fused_act_quant_xpu,
                                         fused_silu_mul_quant_act_xpu,
@@ -29,8 +29,12 @@ RECIPES = ["mxfp8", "mxfp4", "mxfp4_fp8"]
 DTYPES = [torch.bfloat16]
 
 MINI_PYTEST_PARAMS = {
-    "rows_per_expert_list": [[16, 0, 33, 100]],
-    "hidden": [128],
+    "default": {
+        "rows_per_expert_list": [[16, 0, 33, 100]],
+        "hidden": [128],
+    },
+    # Keep the original > 4096-row cases, which take the SLM path.
+    "test_quant_act_moe_scale_layout_mxfp4_slm": {},
 }
 
 
@@ -42,6 +46,7 @@ def _desc(rows_list, device):
     padded = torch.cat(
         [zero, torch.cumsum((rows + 3) & ~3, 0, dtype=torch.int32)])
     return rows, torch.stack([src, padded])
+
 
 
 @pytest.mark.parametrize("rows_per_expert_list", ROWS_PER_EXPERT)
@@ -63,7 +68,9 @@ def test_quant_act_moe_scale_layout(rows_per_expert_list, hidden, recipe,
     rows, desc = _desc(rows_per_expert_list, x.device)
     total_padded = mxfp_scale_padded_rows(buf_rows, num_experts)
 
-    fused_q, fused_s = quant_act_xpu(x, recipe, desc, total_padded)
+    # Poison the uninitialized surface so unwritten padding bytes show up.
+    with e8m0_filled_empty():
+        fused_q, fused_s = quant_act_xpu(x, recipe, desc, total_padded)
     ref_q, ref_s = quant_act_xpu(x, recipe)
 
     assert fused_s.dtype == torch.float8_e8m0fnu
@@ -75,15 +82,31 @@ def test_quant_act_moe_scale_layout(rows_per_expert_list, hidden, recipe,
 
     expected = reorder_mxfp_scales(ref_s[:num_rows], rows) \
         if num_rows > 0 else fused_s[:0]
-    got = fused_s[:expected.shape[0]]
+    # The surface is allocated uninitialized and poisoned above. Compare the
+    # per-expert blocks, including their M padding (which the kernel zeroes
+    # itself); the slack past the last block is never read by the grouped
+    # GEMM.
+    blocks = int(desc[1, -1])
+    got = fused_s[:blocks]
     torch.testing.assert_close(got.view(torch.uint8),
-                               expected.view(torch.uint8),
+                               expected[:blocks].view(torch.uint8),
                                atol=0,
                                rtol=0)
-    # Nothing past the reordered region may be touched.
-    tail = fused_s[expected.shape[0]:].view(torch.uint8)
-    assert torch.all(tail == 0)
 
+
+
+@pytest.mark.parametrize("rows_per_expert_list", [
+    [1031, 0, 2047, 1, 1022, 0],
+    [0, 4093, 6],
+])
+@torch.inference_mode()
+def test_quant_act_moe_scale_layout_mxfp4_slm(rows_per_expert_list):
+    """At >= 4096 routed rows the MXFP4 quant kernel stages its scales in SLM
+    before scattering them into the expert blocks; that path must zero each
+    expert's M padding too, including around expert boundaries inside a tile
+    and trailing empty experts."""
+    test_quant_act_moe_scale_layout(rows_per_expert_list, 2560, "mxfp4",
+                                    torch.bfloat16)
 
 @pytest.mark.parametrize("rows_per_expert_list", ROWS_PER_EXPERT)
 @pytest.mark.parametrize("hidden", HIDDEN_SIZES)
@@ -103,8 +126,9 @@ def test_fused_silu_mul_quant_act_moe_scale_layout(rows_per_expert_list,
     rows, desc = _desc(rows_per_expert_list, gate_up.device)
     total_padded = mxfp_scale_padded_rows(buf_rows, num_experts)
 
-    fused_q, fused_s = fused_silu_mul_quant_act_xpu(gate_up, recipe, desc,
-                                                    total_padded)
+    with e8m0_filled_empty():
+        fused_q, fused_s = fused_silu_mul_quant_act_xpu(
+            gate_up, recipe, desc, total_padded)
     ref_q, ref_s = fused_silu_mul_quant_act_xpu(gate_up, recipe)
 
     assert fused_s.dtype == torch.float8_e8m0fnu
@@ -117,13 +141,16 @@ def test_fused_silu_mul_quant_act_moe_scale_layout(rows_per_expert_list,
 
     expected = reorder_mxfp_scales(ref_s[:num_rows], rows) \
         if num_rows > 0 else fused_s[:0]
-    got = fused_s[:expected.shape[0]]
+    # The surface is allocated uninitialized and poisoned above. Compare the
+    # per-expert blocks, including their M padding (which the kernel zeroes
+    # itself); the slack past the last block is never read by the grouped
+    # GEMM.
+    blocks = int(desc[1, -1])
+    got = fused_s[:blocks]
     torch.testing.assert_close(got.view(torch.uint8),
-                               expected.view(torch.uint8),
+                               expected[:blocks].view(torch.uint8),
                                atol=0,
                                rtol=0)
-    tail = fused_s[expected.shape[0]:].view(torch.uint8)
-    assert torch.all(tail == 0)
 
 
 @pytest.mark.parametrize("hidden", HIDDEN_SIZES)
