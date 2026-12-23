@@ -15,12 +15,14 @@ namespace FLASH_NAMESPACE {
 // Tuned XE3P decode (xpu/attn/paged_decode_tuning.h): head-size bucket 128 or
 // 256 (0 if untuned), Q/KV precision, the byte distance between consecutive
 // tokens of one KV head in the paged cache and whether the launcher runs the
-// packed 32/64-row head_dim-128 tiles.
+// packed 32/64-row head_dim-128 tiles, plus the rows per work-group of the
+// head_dim-256 tile it launches (0 elsewhere).
 struct TunedDecodeConfig {
   int head_dim = 0;
   vllm::xpu::paged_decode_tuning::Precision precision{};
   int64_t kv_token_stride_bytes = 0;
   bool q32_q64_tile = false;
+  int h256_tile_rows = 0;
 };
 
 inline int get_num_splits(
@@ -69,6 +71,59 @@ inline int get_num_splits(
 
   namespace tuning = vllm::xpu::paged_decode_tuning;
   if (tuning::is_tuned(tuned.head_dim, kv_tile)) {
+    // Full fp8 head_dim 256 with 17..32 packed Q rows per KV head (e.g. MTP
+    // spec decode packing q_len 3..4 into the rows) runs two 16-row
+    // work-groups per KV head (xe_3/paged_decode_xe3.cpp). Sweeps on CRI
+    // (18K..100K, batch 1..4) peak at about 2 * num_xe_cores split
+    // work-groups per q-tile row.
+    //
+    // That stream count alone drops to one split from batch 17 (two KV heads)
+    // on. With ragged lengths (serving batches) one split leaves the longest
+    // sequence on a single work-group chain while the short ones are long
+    // done: Qwen3.6 MTP verify (16 Q / 2 KV heads, q_len 4) at batch 20..32
+    // over 11K..236K tokens is 2.4-4x slower than with 16-32 splits on CRI.
+    // get_num_splits only sees max_seqlen_k, so it also bounds the work of
+    // the longest sequence: at most kMaxTilesPerSplit KV tiles per split.
+    constexpr int kMaxTilesPerSplit = 256;  // 16K tokens at kv_tile 64
+    const int group = num_heads_q / std::max(1, num_heads_kv);
+    // Full fp8 head_dim 256 with 33..64 packed Q rows per KV head (e.g.
+    // Qwen3.5/3.6, 16 Q / 2 KV heads, verifying 4..7 draft tokens) on the
+    // 64-row tile: one 8-subgroup work-group per KV head and split. A split
+    // sweep on CRI (batch 1..64, 4K..62K tokens, q_len 5/6/8, block 64 and
+    // 2176) streams best at about 3 work-groups per Xe core, and 4 still fit
+    // in one wave. The tuned model below stops splitting at 2 streams per Xe
+    // core, which leaves half of the slots empty: batch 32 at 8K..62K tokens
+    // ran 1.13-1.33x slower unsplit than with 2 splits.
+    //
+    // As in the 17..32-row branch below, max_seqlen_k also bounds the work
+    // of the longest sequence, here at most kMaxTilesPerSplit64 KV tiles per
+    // split: with ragged lengths the stream count alone leaves the longest
+    // sequence on one work-group chain. Batch 24..64 with one or four
+    // sequences of 62K..236K tokens among 4K..16K ones ran 1.9-8.4x slower
+    // with the stream count than with the best split; at 64 tiles per split
+    // the geomean is within 1% of the best (worst 4%), against 1.25x (worst
+    // 1.72x) at 256. Uniform lengths pay a geomean 4% for it.
+    constexpr int kMaxTilesPerSplit64 = 64;  // 4K tokens at kv_tile 64
+    if (tuned.head_dim == 256 &&
+        tuned.precision == tuning::Precision::kFullFp8 &&
+        tuned.h256_tile_rows == 64 && kv_tiles >= tuning::kMinTilesForSplit) {
+      const int streams = std::max(1, batch_size * num_heads_kv);
+      const int fill = (3 * num_xe_cores + streams - 1) / streams;
+      const int one_wave = 4 * num_xe_cores / streams;
+      const int splits = std::max(
+          std::min(fill, one_wave),
+          (kv_tiles + kMaxTilesPerSplit64 - 1) / kMaxTilesPerSplit64);
+      return std::clamp(splits, 1, std::min(32, std::max(1, kv_tiles / 4)));
+    }
+    if (tuned.head_dim == 256 &&
+        tuned.precision == tuning::Precision::kFullFp8 && group > 16 &&
+        group <= 32 && kv_tiles >= tuning::kMinTilesForSplit) {
+      const int streams = std::max(1, batch_size * num_heads_kv);
+      const int splits = std::max(
+          2 * num_xe_cores / streams,
+          (kv_tiles + kMaxTilesPerSplit - 1) / kMaxTilesPerSplit);
+      return std::clamp(splits, 1, std::min(32, kv_tiles / 4));
+    }
     // The kernel also caps work-groups per Xe core for these shapes.
     return tuning::num_splits(
         tuned.head_dim,
@@ -170,7 +225,11 @@ inline TunedDecodeConfig tuned_decode_config(
                        : Precision::k16Bit,
       std::max(k.stride(1) * k.element_size(), v.stride(1) * v.element_size()),
       paged_decode_uses_q32_q64_tile(
-          q, k, max_seqlen_k, is_local, is_sink, spec_q_len, batch_size)};
+          q, k, max_seqlen_k, is_local, is_sink, spec_q_len, batch_size),
+      bucket(q.size(-1)) == 256
+          ? paged_decode_tile_rows(
+                q, k, max_seqlen_k, is_local, is_sink, spec_q_len, batch_size)
+          : 0};
 }
 
 int64_t get_paged_decode_num_splits(
@@ -235,12 +294,17 @@ std::vector<at::Tensor> spec_decode_expand_meta(
 //   unless a subgroup's 8 rows span more than two positions (GQA ratio < 6,
 //   except 4, which splits the rows evenly; at head_dim 256 only 4 and
 //   multiples of 8 keep up);
+// - full fp8 also loads Q once but loses below 8 rows per position (and at
+//   head_dim 256 off multiples of 8), and on the q32/q64 tiles once the grid
+//   exceeds 4 work-groups per Xe core (16-row subgroups that straddle
+//   positions) while each work-group streams <= 8 KV tiles, or with a sink
+//   above 32 rows;
 // - a 16-bit KV cache reloads Q every KV tile: only the 8-row-subgroup q32/q64
 //   head_dim-128 tiles (plain decode, ratio >= 8) and head_dim 256 (ratio 4 or
 //   a multiple of 8) keep up.
-// Anything else, including head_dim 64, full fp8, fp16 Q with an fp8 KV cache
-// and other head sizes, gathers Q first. VLLM_XPU_SPEC_DECODE_NATIVE=1 (or 0)
-// forces native (or gathered) Q.
+// Anything else, including head_dim 64, fp16 Q with an fp8 KV cache and other
+// head sizes, gathers Q first. VLLM_XPU_SPEC_DECODE_NATIVE=1 (or 0) forces
+// native (or gathered) Q.
 static bool native_spec_decode_wins(
     const sycl::queue& queue,
     const at::Tensor& q,
@@ -262,8 +326,54 @@ static bool native_spec_decode_wins(
   const int64_t head_dim = q.size(-1);
   const int64_t num_heads_kv = k.size(2);
   const int64_t hg = q.size(1) / num_heads_kv;
+  const int64_t rows = hg * spec_q_len;
   if (num_heads_kv == 1 && q.stride(0) == q.size(1) * q.stride(1)) return true;
   if (head_dim != 128 && head_dim != 256) return false;
+  if (is_fp8(q.scalar_type())) {
+    if (hg < 8 || (head_dim == 256 && hg % 8 != 0)) return false;
+    if (head_dim != 128) return true;
+    if (is_sink && rows > 32) return false;
+    if (!paged_decode_uses_q32_q64_tile(
+            q,
+            k,
+            max_seqlen_k,
+            false,
+            is_sink,
+            static_cast<int>(spec_q_len),
+            static_cast<int>(batch))) {
+      return true;
+    }
+    const int block_size = static_cast<int>(k.size(1));
+    const int splits = std::max(
+        1,
+        num_splits.value_or(get_num_splits(
+            queue,
+            static_cast<int>(batch),
+            static_cast<int>(q.size(1) * spec_q_len),
+            static_cast<int>(num_heads_kv),
+            max_seqlen_k,
+            block_size,
+            tuned_decode_config(
+                q,
+                k,
+                v,
+                max_seqlen_k,
+                false,
+                is_sink,
+                static_cast<int>(spec_q_len),
+                static_cast<int>(batch)))));
+    const auto device = queue.get_device();
+    const int num_xe_cores =
+        device.get_info<sycl::ext::intel::info::device::gpu_slices>() *
+        device.get_info<
+            sycl::ext::intel::info::device::gpu_subslices_per_slice>();
+    const int kv_tile = std::max(1, get_paged_decode_kv_tile(block_size));
+    const int64_t kv_tiles = (int64_t{max_seqlen_k} + kv_tile - 1) / kv_tile;
+    const int64_t q_tiles = (rows + 63) / 64;
+    return vllm::xpu::paged_decode_tuning::split_q_rows(
+               batch * num_heads_kv * q_tiles * splits, num_xe_cores) ||
+           (kv_tiles + splits - 1) / splits > 8;
+  }
   if (is_fp8(k.scalar_type())) {
     return q.scalar_type() == at::kBFloat16 &&
            (hg == 4 || (head_dim == 128 ? hg >= 6 : hg % 8 == 0));

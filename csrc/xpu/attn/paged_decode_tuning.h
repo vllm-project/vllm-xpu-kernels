@@ -94,16 +94,17 @@ inline int occupancy_cap(
   // cores * wgs, e.g. 64 WGs on 32 cores at cap_streams=2) avoids reserving
   // 64 KiB of dummy SLM per WG, keeping the unified L1 cache free for large
   // 16-bit KV tiles (D=256 needs 64 KiB/WG for K+V). Likewise, a grid of short
-  // work-groups (<= 16 KV tiles) or narrow-stride (< 4 KB) 16-bit head_dim
-  // <= 128 at most 1.5 capped waves deep (and fitting inside one hardware
-  // wave) runs in one wave uncapped without DRAM thrashing, avoiding
-  // partial-wave tails (16-bit head_dim 256, 80 WGs of 16 tiles on 32 Xe
-  // cores run about 13% faster uncapped than at 2 per Xe core).
+  // work-groups (<= 16 KV tiles), full-FP8 (D=128/256), or narrow-stride
+  // (< 4 KB) 16-bit head_dim <= 128 at most 1.5 capped waves deep (and fitting
+  // inside one hardware wave) runs in one wave uncapped without DRAM thrashing,
+  // avoiding partial-wave tails (16-bit head_dim 256, 80 WGs of 16 tiles on
+  // 32 Xe cores run about 13% faster uncapped than at 2 per Xe core).
   if (prec == Precision::k16Bit && num_wgs <= int64_t{num_xe_cores} * wgs) {
     return 0;
   }
-  if ((tiles_per_wg <= 16 || (prec == Precision::k16Bit && head_dim <= 128 &&
-                              kv_token_stride_bytes < 4096)) &&
+  if ((tiles_per_wg <= 16 || prec == Precision::kFullFp8 ||
+       (prec == Precision::k16Bit && head_dim <= 128 &&
+        kv_token_stride_bytes < 4096)) &&
       2 * num_wgs <= 3 * int64_t{num_xe_cores} * wgs &&
       num_wgs <= int64_t{num_xe_cores} * max_wgs) {
     return 0;
@@ -112,6 +113,14 @@ inline int occupancy_cap(
                          (prec != Precision::kFp8KV || tiles_per_wg >= 4) &&
                          num_wgs >= 4 * int64_t{num_xe_cores} * wgs;
   return (tiles_per_wg >= 8 || deep_grid) ? wgs : 0;
+}
+
+// Full fp8 head_dim 128 on the 16/32/64-row tiles: 16 Q rows per subgroup
+// read K/V once per work-group on throughput-bound grids, while 8 Q rows per
+// subgroup halve per-subgroup serial work on latency-bound grids (<= 4
+// work-groups per Xe core).
+constexpr bool split_q_rows(int64_t num_wgs, int num_xe_cores) {
+  return num_wgs <= 4 * int64_t{num_xe_cores};
 }
 
 // Split count for uniform-length decode: minimise, in KV-tile units,
@@ -169,20 +178,23 @@ inline int num_splits(
   // wgs_per_kv_head rule nor the 3/4 rule below applies there. q_tiles stays
   // in 8-row units: the split-K reduction still scales with the rows.
   // VLLM_XPU_DECODE_Q32=0, or a build without those tuples, runs these rows
-  // on the 16-row tile with the same split counts. Full fp8 keeps the
-  // 16-row tile.
+  // on the 16-row tile with the same split counts. Full fp8 on the 64-row
+  // tile (33..64 rows) is planned in flash_api.cpp get_num_splits instead.
   const bool row_tile_32_64 = head_dim == 256 && prec != Precision::kFullFp8 &&
                               q_tiles > 2 && q_tiles <= 8;
-  // At head_dim <= 128 with 17..64 rows per KV head (q_tiles 3..8), a 16-bit
-  // query runs on the single-WG q32/q64 tiles when q32_q64_tile is set: up
-  // to 4 work-groups per Xe core (8 of its 32 hardware threads each), or
-  // fewer when the launcher caps occupancy (occupancy_cap with one
+  // At head_dim <= 128 with 17..64 rows per KV head (q_tiles 3..8), 16-bit Q
+  // and full fp8 alike run on the single-WG q32/q64 tiles when q32_q64_tile is
+  // set: up to 4 work-groups per Xe core (8 of its 32 hardware threads each),
+  // or fewer when the launcher caps occupancy (occupancy_cap with one
   // work-group per KV head, e.g. 2 for 16-bit Q/KV with >= 4 KB token
-  // strides). The wave slots follow the cap the launcher applies at each
-  // split count, including its short-grid exceptions. Grids between whole
-  // waves (e.g. B=20,28 x 8 KV heads = 160,224 streams on 128 slots) end in
-  // a partial wave when unsplit, so keep splitting fractional waves below 8
-  // streams per Xe core; grids of whole unsplit waves are not split.
+  // strides). Full fp8 switches to 4-subgroup work-groups (16 Q rows per
+  // subgroup, up to 6 per Xe core under its cap) once the grid exceeds 4
+  // work-groups per Xe core (split_q_rows). The wave slots follow the layout
+  // and cap the launcher applies at each split count, including its
+  // short-grid exceptions. Grids between whole waves (e.g. B=20,28 x 8 KV
+  // heads = 160,224 streams on 128 slots) end in a partial wave when unsplit,
+  // so keep splitting fractional waves below 8 streams per Xe core; grids of
+  // whole unsplit waves are not split.
   const bool hd128_q32_q64 =
       q32_q64_tile && head_dim <= 128 && q_tiles > 2 && q_tiles <= 8;
   int sat_quarters = cal.sat_quarters;
@@ -207,15 +219,26 @@ inline int num_splits(
   //   fills the GPU cleanly when streams <= num_xe_cores; for 1..1.75
   //   streams/core, 1 split leaves a 2:1 core imbalance, so allow up to 3
   //   streams/core to balance with 2 splits.
+  // - For non-q32/q64 full-FP8 head_dim <= 128, split_streams=4 keeps small
+  //   latency-bound grids within split_q_rows (<= 4 WGs/core); once streams >
+  //   2/core (e.g. 68 streams on 32 cores), align to cap_streams=6 (192 slots)
+  //   capped to one wave so grids pick 2 splits instead of overshooting to 5.
   const auto split_slots = [&](int s) -> int64_t {
     const int64_t tiles_per_wg = (int64_t{kv_tiles} + s - 1) / s;
     int per_core = cal.split_streams;
     if (prec == Precision::k16Bit && head_dim <= 128 &&
         streams > num_xe_cores && kv_token_stride_bytes < 4096) {
       per_core = 3;
+    } else if (
+        prec == Precision::kFullFp8 && head_dim <= 128 && !hd128_q32_q64 &&
+        streams > 2 * int64_t{num_xe_cores}) {
+      per_core = cal.cap_streams;
     }
     if (hd128_q32_q64) {
-      const int subgroups = 8;
+      const int subgroups = (prec == Precision::kFullFp8 &&
+                             !split_q_rows(streams * s, num_xe_cores))
+                                ? 4
+                                : 8;
       const int max_wgs = 32 / subgroups;
       const int cap = occupancy_cap(
           head_dim,
@@ -273,9 +296,13 @@ inline int num_splits(
       (prec == Precision::kFullFp8 && head_dim > 128 && q_tiles == 1) ? 1 : 0;
   // At most 32 splits, within every tuned kernel's max_num_kv_splits.
   int max_splits = std::min(32, kv_tiles);
-  // 16-bit head_dim 128 saturates DRAM within one wave of slots, so a deeper
-  // grid streams no faster: extra splits only add waves and reduction work.
-  if (!hd128_q32_q64 && prec == Precision::k16Bit && head_dim <= 128) {
+  // 16-bit head_dim 128 (and mid-sized non-q32/q64 full-FP8 head_dim 128 with
+  // > 2 streams per Xe core) saturates DRAM within one wave of slots, so a
+  // deeper grid streams no faster: extra splits only add waves and reduction
+  // work.
+  if (!hd128_q32_q64 && ((prec == Precision::k16Bit && head_dim <= 128) ||
+                         (prec == Precision::kFullFp8 && head_dim <= 128 &&
+                          streams > 2 * int64_t{num_xe_cores}))) {
     max_splits = static_cast<int>(std::clamp<int64_t>(
         slots / std::max<int64_t>(1, streams), 1, max_splits));
   }

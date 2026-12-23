@@ -37,10 +37,12 @@
 // only included by the generated *_fp8_* translation units, so changes here
 // cannot affect the bf16/fp16 chunk-prefill kernels.
 
+#pragma once
+
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/dispatch_policy.hpp"
 #include "cutlass/gemm/gemm.h"
-#include "cutlass/kernel_hardware_info.h"
+#include "cutlass/kernel_hardware_info.hpp"
 
 #include "cute/util/type_traits.hpp"
 #include "csrc/xpu/attn/fmha_fusion.hpp"
@@ -198,7 +200,8 @@ class XeFMHAFwdKernel {
             args.kernel.shape,
             args.hw_info,
             TileShapeO{},
-            int(sizeof(ElementK)))};
+            int(sizeof(ElementK)),
+            SGPerWG::value)};
   }
 
   static bool can_implement(Arguments const& args) {
@@ -275,12 +278,41 @@ class XeFMHAFwdKernel {
       // Skip decode batches when is_prefill mask is provided
       if (p.is_prefill != nullptr && !p.is_prefill[idx_b]) continue;
 
-      auto blk_qv = make_coord(blk_q, blk_v);
       int head = head_q / head_group_q;
 
       auto sequence_length_shape = get_sequence_length_shape(s, idx_b);
       auto [seq_len_qo, seq_len_kv] = sequence_length_shape;
-      if (blk_q * get<0>(TileShapeQK{}) >= seq_len_qo) continue;
+      // Causal query rows shifted past this tile by a partial tile placed
+      // first (see below).
+      int q_shift = 0;
+      if constexpr (CausalMask) {
+        constexpr int kTileQ = get<0>(TileShapeQK{});
+        // blk_q is the dispatch rank. Every sequence runs its own heaviest
+        // (last) Q tile first, so in a varlen batch the short sequences'
+        // heavy tiles do not wait behind the longest one's light tiles.
+        blk_q = cute::ceil_div(seq_len_qo, kTileQ) - 1 - blk_q;
+        if (blk_q < 0) continue;
+        if constexpr (!LocalMask) {
+          // Tail first: a partial Q tile takes rows
+          // [0, tail) (shortest key range) instead of the last rows
+          // (longest), so it no longer costs about a full tile at the end of
+          // the heavy-first order. The full tiles move down by tail rows.
+          int const tail = seq_len_qo % kTileQ;
+          if (params.scheduler.tail_first && tail != 0 && seq_len_qo > kTileQ) {
+            if (blk_q == 0) {
+              seq_len_kv -= seq_len_qo - tail;
+              seq_len_qo = tail;
+            } else {
+              q_shift = tail;
+              seq_len_qo -= tail;
+              blk_q -= 1;
+            }
+          }
+        }
+      } else {
+        if (blk_q * get<0>(TileShapeQK{}) >= seq_len_qo) continue;
+      }
+      auto blk_qv = make_coord(blk_q, blk_v);
 
       auto full_tile_offset = seq_len_kv - seq_len_qo;
       int seq_coord =
@@ -306,6 +338,10 @@ class XeFMHAFwdKernel {
       const int sg_k_blocks_causal =
           CausalMask ? (seq_coord + full_tile_offset) / get<1>(TileShapeQK{})
                      : 0;
+      // Local mask "safe" block bounds: K blocks in [l_safe, r_safe] lie fully
+      // within the local window, so the per-element local masking can be
+      // skipped for them. Only tiles with K < l_safe (need left mask) or
+      // K > r_safe (need right mask) require the masking pass.
       const int sg_k_block_local_l_safe =
           LocalMask ? cute::ceil_div(
                           cute::max(
@@ -321,6 +357,21 @@ class XeFMHAFwdKernel {
                     1
               : 0;
 
+      // Every subgroup in the workgroup runs the same K-loop range (they
+      // split its K/V prefetches). Reduce the per-SG bounds across the WG:
+      //   k_block0        = min across WG (start no later than any SG)
+      //   k_blocks        = max across WG (end no earlier than any SG)
+      //   seq_len         = max across WG (common LocalMask upper bound)
+      //   k_blocks_causal = min across WG (turn on causal masking no later
+      //                                    than any SG needs it)
+      //   k_block_local_l_safe = max across WG (left mask off no earlier
+      //                                         than any SG needs it on)
+      //   k_block_local_r_safe = min across WG (right mask on no earlier
+      //                                         than any SG needs it on)
+      // Per-element causal / local / remainder masking inside the mainloop
+      // handles the widened range safely for SGs that didn't need it.
+      // Causal bounds grow with the SG's first row, so without a local window
+      // the WG max/min are the last/first SG's, computed without a reduction.
       auto causal_bounds = [&](int sg_off) {
         int const coord =
             cute::min(seq_len_qo, blk_q * get<0>(TileShapeQK{}) + sg_off);
@@ -399,16 +450,19 @@ class XeFMHAFwdKernel {
             blk_q * get<0>(TileShapeQK{}) + q_offset_sg >= seq_len_qo;
       }
 
+      // 64-bit: stride * cumulative_length exceeds 2^31 for large batches.
       int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
       if constexpr (is_var_len) {
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
         auto kv_cumulative = s.seq_len_kv.cumulative_length;
-        // Use actual seq strides in 64-bit arithmetic to prevent overflow.
+        // Use actual seq strides for offset computation
         offset_q = int64_t(get<0>(p.dQ)) * qo_cumulative[idx_b];
         offset_k = PagedKV ? 0 : int64_t(get<0>(p.dK)) * kv_cumulative[idx_b];
         offset_v = PagedKV ? 0 : int64_t(get<1>(p.dV)) * kv_cumulative[idx_b];
         offset_o = int64_t(get<0>(p.dO)) * qo_cumulative[idx_b];
       }
+      offset_q += int64_t(get<0>(p.dQ)) * q_shift;
+      offset_o += int64_t(get<0>(p.dO)) * q_shift;
 
       auto batch_dim = is_var_len ? 1 : s.batch;
       auto total_seqlen_kv =
@@ -495,6 +549,9 @@ class XeFMHAFwdKernel {
         static_assert(
             size<3>(typename TiledMMAPV::ThrLayoutVMNK{}) == 1,
             "softmax_lse requires ReduceK == 1 in TiledMMAPV");
+        // Only the first V-block of a (q-tile, head, batch) writes LSE: the
+        // softmax stats (tA_max/tA_sum) are reduced over keys and are therefore
+        // identical for every V-block covering the same query rows.
         if (get<1>(blk_qv) == 0) {
           using ElementA = typename FragA::value_type;
           constexpr float kLn2 = 0.6931471805599453f;
@@ -503,7 +560,12 @@ class XeFMHAFwdKernel {
           if constexpr (is_var_len) {
             qo_cumul = s.seq_len_qo.cumulative_length[idx_b];
           }
+          qo_cumul += q_shift;
 
+          // Same row ownership as the bf16 kernel (chunk_prefill_kernel.hpp):
+          // after the key reduction a subgroup's logical row r lives in lane
+          // (r % sg_size), register (r / sg_size), so every work-item writes
+          // the rows it owns. Lanes past q_sg_tile hold no row.
           int lane_id = thr_id % intel::sg_size;
           CUTLASS_PRAGMA_UNROLL
           for (int i = 0; i < tA_sum.size(); i++) {
@@ -530,7 +592,9 @@ class XeFMHAFwdKernel {
               float lse = static_cast<float>(max_val) * kLn2 +
                           sycl::log(static_cast<float>(sum_val));
               int global_q = qo_cumul + q_in_batch;
-              p.softmax_lse[head_q * p.lse_stride + global_q] = lse;
+              // softmax_lse is (num_heads_q, total_seqlen_q); write directly
+              // in that layout so no transpose/copy is needed by callers.
+              p.softmax_lse[int64_t(head_q) * p.lse_stride + global_q] = lse;
             }
           }
         }
