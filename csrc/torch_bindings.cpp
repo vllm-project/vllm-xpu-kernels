@@ -355,6 +355,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("xpu_host_unregister(int ptr) -> bool");
   ops.impl("xpu_host_unregister", &xpu_host_unregister);
 
+  // Allocate exactly n_bytes of USM host memory as a uint8 CPU tensor.
+  ops.def("xpu_host_alloc(int n_bytes) -> Tensor");
+  ops.impl("xpu_host_alloc", &xpu_host_alloc);
+
   // Merge attn states
   // Implements section 2.2 of https://www.arxiv.org/pdf/2501.01005
   // can be used to combine partial attention results (in the split-KV case)

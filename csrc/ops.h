@@ -481,6 +481,8 @@ bool xpu_host_register(int64_t ptr, int64_t n_bytes);
 
 bool xpu_host_unregister(int64_t ptr);
 
+torch::Tensor xpu_host_alloc(int64_t n_bytes);
+
 void merge_attn_states(
     torch::Tensor& output,
     std::optional<torch::Tensor> output_lse,
