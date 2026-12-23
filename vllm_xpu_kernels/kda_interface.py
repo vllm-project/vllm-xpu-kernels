@@ -264,8 +264,9 @@ def _dense_heads(x: torch.Tensor, D: int) -> torch.Tensor:
 
 
 def _dense_beta(raw_beta: torch.Tensor) -> torch.Tensor:
-    return (raw_beta if raw_beta.ndim < 1 or raw_beta.stride(-1) == 1 else
-            raw_beta.contiguous())
+    if raw_beta.ndim < 1 or raw_beta.shape[-1] == 1 or raw_beta.stride(-1) == 1:
+        return raw_beta
+    return raw_beta.contiguous()
 
 
 def _f32(t: torch.Tensor) -> torch.Tensor:

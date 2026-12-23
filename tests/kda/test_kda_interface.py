@@ -380,6 +380,7 @@ def test_packed_cu_seqlens_cache(monkeypatch):
     replay)."""
     stream = ["a"]
     monkeypatch.setattr(kda, "_ARANGES", {})
+    monkeypatch.setattr(kda, "_is_capturing", lambda: False)
     monkeypatch.setattr(kda, "_current_stream", lambda index: stream[0])
     cpu = torch.device("cpu")
     first = kda._arange_int32(5, cpu)
@@ -794,10 +795,12 @@ def test_packed_decode_in_a_graph(ref, monkeypatch, cached):
 
 @torch.inference_mode()
 def test_single_head_non_canonical_stride(ref):
-    """Contiguous H=1 tensors may carry stride 1 on the size-1 head dim."""
+    """Contiguous H=1 tensors can have any head stride."""
     H, D, T = 1, 64, 5
     q, k, v, raw_g, raw_beta, A_log, dt_bias = ref._make(T, H, D,
                                                          torch.bfloat16)
+    raw_beta = raw_beta.contiguous().view(1, 1, T).transpose(1, 2)
+    assert raw_beta.is_contiguous() and raw_beta.stride(-1) == T
 
     def act_view(x):
         y = x.view(1, T, D, 1).transpose(2, 3)

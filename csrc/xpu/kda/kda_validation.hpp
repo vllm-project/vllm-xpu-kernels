@@ -109,7 +109,7 @@ inline Shape check_activations(
           raw_beta.size(1) == shape.tokens && raw_beta.size(2) == shape.heads,
       "raw_beta must have shape [1, tokens, heads]");
   TORCH_CHECK(
-      raw_beta.stride(2) == 1 && raw_beta.stride(1) >= 0,
+      (shape.heads == 1 || raw_beta.stride(2) == 1) && raw_beta.stride(1) >= 0,
       "raw_beta must be dense along heads");
   dtype_code(raw_beta.scalar_type(), "raw_beta");
   check_device(raw_beta, device, "raw_beta");
