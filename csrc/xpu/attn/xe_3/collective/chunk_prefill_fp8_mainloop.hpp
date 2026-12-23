@@ -50,7 +50,7 @@
 #include "csrc/xpu/attn/fmha_fusion.hpp"
 
 #ifndef VLLM_GRF_SIZE
-  #define VLLM_GRF_SIZE 256
+  #define VLLM_GRF_SIZE 512
 #endif
 
 #ifdef __SYCL_DEVICE_ONLY__
@@ -95,11 +95,14 @@ using namespace cute;
 
 // The Xe LSC 2D block descriptor stores the surface height in a 24-bit field,
 // so one block-load surface addresses at most 2^24 rows. A paged K/V pool can
-// be taller; the host then runs the paged mainloop in has_large_surface mode,
-// which splits K/V into sub-surfaces of kXeMaxSurfaceRows rows and routes
-// each physical K tile to the sub-surface holding it.
+// be taller (e.g. head-major lb2hnc/lbhn2c or cross-layer caches); the host
+// then runs the paged mainloop in has_large_surface mode, which splits K/V
+// into sub-surfaces of kXeMaxSurfaceRows rows and routes each physical K tile
+// to the sub-surface holding it.
 inline constexpr int kXeMaxSurfaceRows = 1 << 24;
 
+// Sub-surface holding physical K tile `tile` (a shift since tiles are a power
+// of two in rows).
 template <int TileK>
 CUTLASS_DEVICE int xe_kv_surface(int tile) {
   static_assert(
@@ -108,6 +111,8 @@ CUTLASS_DEVICE int xe_kv_surface(int tile) {
       static_cast<unsigned>(tile) / (kXeMaxSurfaceRows / TileK));
 }
 
+// View of sub-surface `surf` of a 2D K or V tensor. RowMode is the token
+// mode: 0 for K (k,d), 1 for V (d,k).
 template <int RowMode, class Tensor2D>
 CUTLASS_DEVICE auto xe_kv_sub_surface(Tensor2D const& t, int surf) {
   int64_t const row0 = int64_t(surf) * kXeMaxSurfaceRows;
@@ -119,6 +124,9 @@ CUTLASS_DEVICE auto xe_kv_sub_surface(Tensor2D const& t, int surf) {
       make_layout(replace<RowMode>(t.shape(), int(rows)), t.stride()));
 }
 
+// Re-point an existing block 2D payload at sub-surface `surf` of `t` by
+// rewriting its base address and height in place, so a sub-surface switch
+// needs no new copy atoms.
 template <int RowMode, class Tensor2D>
 CUTLASS_DEVICE void
 xe_kv_retarget_payload(int* payload, Tensor2D const& t, int surf) {
@@ -131,6 +139,7 @@ xe_kv_retarget_payload(int* payload, Tensor2D const& t, int surf) {
 #endif
 }
 
+// Re-point every payload of a prepared K/V copy at sub-surface `surf`.
 template <int RowMode, int N, class BaseT, class Tensor2D>
 CUTLASS_DEVICE void xe_kv_retarget_payloads(
     Xe2DPreparedPayloads<N, BaseT>& prepared, Tensor2D const& t, int surf) {
@@ -140,6 +149,7 @@ CUTLASS_DEVICE void xe_kv_retarget_payloads(
   }
 }
 
+// Sub-surface 0 of `t` in large-surface mode, `t` itself otherwise.
 template <bool LargeSurface, int RowMode, class Tensor2D>
 CUTLASS_DEVICE decltype(auto) xe_kv_first_sub_surface(Tensor2D const& t) {
   if constexpr (LargeSurface) {
@@ -291,8 +301,28 @@ struct FMHAFwdMainloop<
       decltype(make_block_2d_copy_B(TiledMMAPV{}, TensorV2D{})),
       TiledCopyV_>;
 
-  // Register footprint estimates (64 B / GRF on Xe3) used to gate V preload
-  // and double-buffering so 256-GRF builds avoid spilling.
+  // Preloaded / wide-B K operand (full-fp8 datapath only; SYCL-TLA preload_k).
+  //
+  // The baseline GEMM1 does `copy(K -> tKrK); reorder(tKrK -> tSrK); dpas`
+  // immediately before Q*K. That costs (a) a full KV-tile register shuffle
+  // every iteration, (b) a second KV-tile-sized register buffer (tSrK), and
+  // (c) a fully exposed global-load latency, because the DPAS consuming the
+  // tile is the very next instruction.
+  //
+  // When the DPAS B operand is 8-bit, the block-2D copy fragment already holds
+  // the tile in an order the DPAS can consume directly if each pair of K-atoms
+  // is addressed as one wide B vector (see gemm_qk_wide_b). That removes the
+  // reorder and tSrK entirely, and lets the K tile for block i+1 be loaded
+  // during block i (issued just before GEMM2), so its latency hides under the
+  // P*V DPAS instead of stalling GEMM1.
+  //
+  // Requirements mirror the upstream SYCL-TLA FMHA mainloop:
+  //   * default block-2D K copy (a custom TiledCopyK_ may not be wide-B safe),
+  //   * 8-bit DPAS B operand whose type matches the K tensor element, so the
+  //     raw copy fragment needs no conversion (this excludes the fp8-KV /
+  //     f16-MMA path, which dequantizes tSrK in place),
+  //   * a single D tile (or multi-D paged tiles within GRF budget) with 2 or 4
+  //     K-atoms, so the wide-B pairing is exact.
   static constexpr int kSGQ =
       decltype(get<0>(TileShapeQK{}))::value / SGPerWG::value;
   static constexpr int kOFragGRFs =
@@ -304,8 +334,84 @@ struct FMHAFwdMainloop<
                                      decltype(get<2>(TileShapePV{}))::value) /
                                     64;
 
+  // The register budgets below assume 512 GRF; 256-GRF builds (NVL) keep K
+  // in the copy-and-reorder path so the fp8 mainloop never spills.
+  static constexpr bool PreloadK =
+      VLLM_GRF_SIZE >= 512 && is_void_v<TiledCopyK_> &&
+      sizeof_bits_v<typename TiledMMAQK::ValTypeB> == 8 &&
+      cute::is_same_v<ElementK, typename TiledMMAQK::ValTypeB> &&
+      (kAtomsPerD == 2 || kAtomsPerD == 4) &&
+      (DTiles == 1 ||
+       (PagedKV_ && kOFragGRFs + kKFragGRFs + kVFragGRFs <= 352 &&
+        !LocalMask_));
+
+  // Q*K DPAS over a K tile kept in its native block-2D copy layout.
+  //
+  // Consecutive pairs of DPAS K-atoms share one BWideVector, so K-atom `KAtom`
+  // is the `KAtom % 2`-th half of wide vector `NAtoms * (KAtom / 2) + n`. The
+  // DPAS atom selects that half through its compile-time B byte offset.
+  template <bool NoAcc, int KAtom, class ATensor, class BTensor, class CTensor>
+  CUTE_DEVICE static constexpr void
+  gemm_qk_wide_b(ATensor const& A, BTensor const& B, CTensor& C) {
+    using MMAOp = typename TiledMMAQK::MMA_Op;
+    using DVector = typename remove_extent<typename MMAOp::DRegisters>::type;
+    using AVector = typename remove_extent<typename MMAOp::ARegisters>::type;
+    using BVector = typename remove_extent<typename MMAOp::BRegisters>::type;
+    using BWideVector = typename MMAOp::BWideVector;
+    using CVector = typename remove_extent<typename MMAOp::CRegisters>::type;
+
+    constexpr int MAtoms =
+        decltype(size<1>(typename CTensor::layout_type{}))::value;
+    constexpr int NAtoms =
+        decltype(size<2>(typename CTensor::layout_type{}))::value;
+    constexpr int Owner = NAtoms * (KAtom / 2);
+    constexpr int BByteOffset = (KAtom % 2) * sizeof(BVector);
+
+    static_assert(sizeof(BWideVector) == 2 * sizeof(BVector));
+    // Guard the layout assumption: the K copy fragment must be exactly
+    // NAtoms * (kAtomsPerD / 2) wide B vectors, i.e. every DPAS B operand of
+    // the tile is addressable as one half of one wide vector. If a different
+    // copy atom is ever selected for K this stops compiling instead of
+    // silently reading the wrong operand.
+    constexpr int kBBytes =
+        decltype(size(typename BTensor::layout_type{}))::value *
+        cute::sizeof_bits_v<typename BTensor::engine_type::value_type> / 8;
+    static_assert(
+        kBBytes ==
+            NAtoms * (kAtomsPerD / 2) * static_cast<int>(sizeof(BWideVector)),
+        "Wide-B Q*K expects the K fragment to hold NAtoms * (kAtomsPerD / 2) "
+        "wide DPAS B vectors");
+
+    auto rB = recast<BWideVector>(B);
+    for_each(make_seq<NAtoms>{}, [&](auto n) {
+      for_each(make_seq<MAtoms>{}, [&](auto m) {
+        auto rD = recast<DVector>(C(_, m, n));
+        auto rA = recast<AVector>(A(_, m));
+        // SYCL-TLA selects the null-src0 DPAS through the 3-argument fma
+        // overload instead of the former NoAcc parameter.
+        if constexpr (NoAcc) {
+          MMAOp::template fma<BByteOffset>(
+              rD[0], rA[0], rB[Owner + decltype(n)::value]);
+        } else {
+          auto rC = recast<CVector>(C(_, m, n));
+          MMAOp::template fma<BByteOffset>(
+              rD[0], rA[0], rB[Owner + decltype(n)::value], rC[0]);
+        }
+      });
+    });
+  }
+
+  // TODO: static_asserts on TiledMMAPV here...
+
   //
   // Accumulator types
+  //
+  // FragS:    accumulator for Q*K MMA
+  // FragO:    accumulator for P*V MMAs.
+  //           Note: v mode may be split into multiple pieces
+  //             to reduce register pressure.
+  // Frag*Row types are reductions of the corresponding Frag* types
+  //   over rows.
   //
   template <typename TiledMMA>
   using FragC = decltype(TiledMMA{}.get_slice(0).partition_sg_fragment_C(
@@ -475,7 +581,7 @@ struct FMHAFwdMainloop<
         next_block};
   }
 
-  template <bool LargeSurface = false, typename QVCoord>
+  template <bool has_large_surface, typename QVCoord>
   CUTLASS_DEVICE void operator()(
       TensorQ2D const& Q_2D,    // (q,d)
       TensorK2D const& K_2D,    // (k,d)
@@ -497,7 +603,15 @@ struct FMHAFwdMainloop<
       int prefetch_k1 = 0) {
     using namespace sycl::ext::oneapi::this_work_item;
 
-    constexpr bool has_large_surface = PagedKV && LargeSurface;
+    // Short dimension names:
+    //    q = sequence len dimension for Q
+    //    k = sequence len dimension for K
+    //    d = head size dimension for K/Q
+    //    v = head size dimension for V
+    //   VV = MMA tile indices for V
+    // Capital letters (Q, K, ...) refer to WG block indices.
+    // Primed letters (q', k', ...) refer to atom block indices.
+
     constexpr int tile_k = get<1>(TileShapeQK{});
 
     auto tile_shape_v =
@@ -552,10 +666,13 @@ struct FMHAFwdMainloop<
 
     /* Create register fragments for MMA and copies */
     auto tQrQ = thr_copy_q.partition_sg_fragment_D(gQ(_, _, 0));
-    auto tSrQ = thr_mma_qk.partition_sg_fragment_A(gQ(_, _, 0));
+    [[maybe_unused]] auto tSrQ =
+        thr_mma_qk.partition_sg_fragment_A(gQ(_, _, 0));
     std::array<decltype(tSrQ), DTiles> tSrQ_arr;
     auto tKrK = thr_copy_k.partition_sg_fragment_D(gK(_, _, 0, 0));
-    auto tSrK = thr_mma_qk.partition_sg_fragment_B(gK(_, _, 0, 0));
+    /* Unused on the PreloadK path, where the DPAS reads tKrK directly. */
+    [[maybe_unused]] auto tSrK =
+        thr_mma_qk.partition_sg_fragment_B(gK(_, _, 0, 0));
     auto tSrS = thr_mma_qk.partition_sg_fragment_C(cP);
     auto tArP = thr_mma_pv.partition_sg_fragment_A(cP);
     auto tVrV = thr_copy_v.partition_sg_fragment_D(gV_split(_, _, 0, 0));
@@ -587,13 +704,14 @@ struct FMHAFwdMainloop<
     // Kernel
     // ------
 
-    /* Initialization steps for first block: Q load, K/V payloads, O init */
+    /* Initialization steps for first block: Q/K prefetch, O init */
     using PreparedK_t = decltype(prepare_payloads(copy_k, tKgK(_, _, _, 0, 0)));
     using PreparedV_t = decltype(prepare_payloads(copy_v, tVgV(_, _, _, 0, 0)));
     std::array<PreparedK_t, DTiles> prepared_k;
     std::array<PreparedV_t, VTiles> prepared_v;
-    auto k_seq_delta = [](auto rows) { return make_coord(rows, _0{}); };
-    auto v_seq_delta = [](auto rows) { return make_coord(_0{}, rows); };
+
+    auto k_seq_delta = [](auto n) { return make_coord(n, _0{}); };
+    auto v_seq_delta = [](auto n) { return make_coord(_0{}, n); };
 
     /* Preload + reorder Q once; reused across all K iterations. */
     CUTLASS_PRAGMA_UNROLL
@@ -608,7 +726,7 @@ struct FMHAFwdMainloop<
     int row_base = get<0>(blk_qv) * get<0>(TileShapeQK{}) +
                    (thr_id / intel::sg_size) * sg_tile_q;
 
-    // Collective K/V prefetch runs two KV tiles ahead (Stages=2):
+    // Collective K/V prefetch runs two KV tiles ahead (SYCL-TLA Stages=2):
     // prime blk_k0 and blk_k0+1 here, then step one tile per iteration.
     constexpr int kv_stride = get<1>(TileShapeQK{});
     constexpr int kPrefetchDistance = 2;
@@ -641,15 +759,15 @@ struct FMHAFwdMainloop<
         prepare_payloads(prefetch_v, pVgV(_, _, _, next_page_idx));
 
     // Large-surface mode: payloads address tiles relative to their sub-surface.
-    // Payload deltas move the block Y offset, which is the token mode of both
-    // K (k,d) and V (d,k).
-    [[maybe_unused]] int kv_surf = 0, pf_surf = 0, last_surf = 0;
-    [[maybe_unused]] int kv_row = next_page_idx * tile_k;
-    [[maybe_unused]] int pf_row = kv_row;
+    // Track kv_surf (load payloads, tile K) and pf_surf (prefetch payloads,
+    // tile K+1) independently because kPrefetchDistance == 2 can straddle a
+    // sub-surface boundary between tile K and tile K+1.
+    [[maybe_unused]] int kv_surf = 0, pf_surf = 0, last_surf = 0, pf_row = 0;
     if constexpr (has_large_surface) {
       last_surf = xe_kv_surface<1>(get<0>(K_2D.shape()) - 1);
       kv_surf = cute::min(xe_kv_surface<tile_k>(next_page_idx), last_surf);
       pf_surf = kv_surf;
+      pf_row = next_page_idx * tile_k;
       if (kv_surf != 0) {
         int const rows = -kv_surf * kXeMaxSurfaceRows;
         CUTLASS_PRAGMA_UNROLL
@@ -663,37 +781,50 @@ struct FMHAFwdMainloop<
           xe_kv_retarget_payloads<1>(prepared_v[VV], V_2D, kv_surf);
         }
         prepared_pk += k_seq_delta(rows);
-        xe_kv_retarget_payloads<0>(prepared_pk, K_2D, pf_surf);
+        xe_kv_retarget_payloads<0>(prepared_pk, K_2D, kv_surf);
         prepared_pv += v_seq_delta(rows);
-        xe_kv_retarget_payloads<1>(prepared_pv, V_2D, pf_surf);
+        xe_kv_retarget_payloads<1>(prepared_pv, V_2D, kv_surf);
       }
     }
 
     bool const do_prefetch = PagedKV
                                  ? (prefetch_sg_active && blk_k0 < prefetch_k1)
                                  : prefetch_sg_active;
-    if (do_prefetch) {
+    if constexpr (has_large_surface) {
+      if (do_prefetch) {
+        prefetch(prefetch_k, prepared_pk);
+        prefetch(prefetch_v, prepared_pv);
+      }
+      if constexpr (kPrefetchDistance == 2) {
+        // Advance the prefetch tracker from tile blk_k0 to tile blk_k0+1 and
+        // express pf_page_offset relative to the new sub-surface. Keep this
+        // outside `if (do_prefetch)` so the load cursor sees the same offset
+        // and target sub-surface even on non-prefetching subgroups.
+        pf_row += pf_page_offset;
+        int const next_pf_surf = cute::min(xe_kv_surface<1>(pf_row), last_surf);
+        pf_page_offset -= (next_pf_surf - pf_surf) * kXeMaxSurfaceRows;
+        if (next_pf_surf != pf_surf) {
+          pf_surf = next_pf_surf;
+          if (do_prefetch) {
+            xe_kv_retarget_payloads<0>(prepared_pk, K_2D, pf_surf);
+            xe_kv_retarget_payloads<1>(prepared_pv, V_2D, pf_surf);
+          }
+        }
+        if (do_prefetch) {
+          prepared_pk += k_seq_delta(pf_page_offset);
+          prepared_pv += v_seq_delta(pf_page_offset);
+          prefetch(prefetch_k, prepared_pk);
+          prefetch(prefetch_v, prepared_pv);
+        }
+      }
+    } else if (do_prefetch) {
       prefetch(prefetch_k, prepared_pk);
       prefetch(prefetch_v, prepared_pv);
       if constexpr (kPrefetchDistance == 2) {
         /* Prime tile blk_k0+1 as well; the loop then advances to K+2. */
         int const prime_offset = PagedKV ? pf_page_offset : kv_stride;
-        int prime_delta = prime_offset;
-        if constexpr (has_large_surface) {
-          int const new_pf_row = pf_row + prime_offset;
-          int const new_pf_surf =
-              cute::min(xe_kv_surface<1>(new_pf_row), last_surf);
-          prime_delta =
-              prime_offset - (new_pf_surf - pf_surf) * kXeMaxSurfaceRows;
-          if (new_pf_surf != pf_surf) {
-            xe_kv_retarget_payloads<0>(prepared_pk, K_2D, new_pf_surf);
-            xe_kv_retarget_payloads<1>(prepared_pv, V_2D, new_pf_surf);
-          }
-          pf_row = new_pf_row;
-          pf_surf = new_pf_surf;
-        }
-        prepared_pk += k_seq_delta(prime_delta);
-        prepared_pv += v_seq_delta(prime_delta);
+        prepared_pk += k_seq_delta(prime_offset);
+        prepared_pv += v_seq_delta(prime_offset);
         prefetch(prefetch_k, prepared_pk);
         prefetch(prefetch_v, prepared_pv);
       }
@@ -704,32 +835,54 @@ struct FMHAFwdMainloop<
     fill(tA_max, cutlass::platform::numeric_limits<ElementA>::lowest());
     clear(tA_sum);
 
+    /* Preload the first K tile; subsequent tiles are loaded one block ahead
+     * inside the loop so their latency hides under GEMM2. The cursor is
+     * advanced to phys(K+1) inside each iteration, once page_offset is
+     * known. */
+    if constexpr (PreloadK) {
+      if constexpr (PagedKV) {
+        if (blk_k0 < blk_k1) {
+          copy(copy_k, prepared_k[0], tKrK);
+        }
+      } else {
+        copy(copy_k, prepared_k[0], tKrK);
+      }
+    }
+
     bool check_remainder_k = (seq_len % tile_k != 0);
 
     // Per-tensor fp8 scales. Fold the q/k descales into the softmax scale
-    // (S = Q*K is linear in Q and K) and defer scale_v to a single post-loop
-    // output rescale (O = sum P_i*V_i is linear in V). K/V are then consumed
+    // (S = Q·K is linear in Q and K) and defer scale_v to a single post-loop
+    // output rescale (O = sum P_i·V_i is linear in V). K/V are then consumed
     // directly as fp8 by the DPAS GEMMs, so no per-element dequantize.
-    float const scale_k = (params.scale_k != nullptr)
-                              ? *static_cast<const float*>(params.scale_k)
-                              : 1.0f;
-    float const scale_v = (params.scale_v != nullptr)
-                              ? *static_cast<const float*>(params.scale_v)
-                              : 1.0f;
+    float const scale_k = *static_cast<const float*>(params.scale_k);
+    float const scale_v = *static_cast<const float*>(params.scale_v);
     ElementS effective_scale = params.scale * ElementS(scale_k);
     if (params.scale_q != nullptr) {
       effective_scale = effective_scale *
                         ElementS(*static_cast<const float*>(params.scale_q));
     }
 
-    // Gate V preload and double-buffering on the GRF budget so 256-GRF builds
-    // avoid spilling registers (which can hang Xe3 hardware).
+    // Double-buffer K/V fragments on paged tiles when GRF budget allows; skip
+    // V[0] preload on paged LocalMask to eliminate register spills.
+    constexpr bool kDoubleK = PagedKV && PreloadK && (DTiles > 1) &&
+                              !LocalMask &&
+                              (kOFragGRFs + 2 * kKFragGRFs <= 320);
+    // 256-GRF builds (NVL) preload V only within a smaller budget and never
+    // double-buffer it, so they avoid register spills (which can hang Xe3).
     static constexpr int kPreloadVBudget = (VLLM_GRF_SIZE >= 512) ? 320 : 112;
     constexpr bool kPreloadV =
-        !LocalMask && (kOFragGRFs + kVFragGRFs <= kPreloadVBudget);
+        (VLLM_GRF_SIZE >= 512 && !PagedKV) ||
+        (!LocalMask && (kOFragGRFs + kVFragGRFs <= kPreloadVBudget));
     constexpr bool kDoubleV = PagedKV && kPreloadV && !LocalMask &&
-                              (VLLM_GRF_SIZE >= 512) &&
+                              VLLM_GRF_SIZE >= 512 &&
                               (kOFragGRFs + 2 * kVFragGRFs <= 320);
+    [[maybe_unused]] auto tKrK_alt = [&] {
+      if constexpr (kDoubleK)
+        return thr_copy_k.partition_sg_fragment_D(gK(_, _, 0, 0));
+      else
+        return cute::tuple<>{};
+    }();
     [[maybe_unused]] auto tVrV_alt = [&] {
       if constexpr (kDoubleV)
         return thr_copy_v.partition_sg_fragment_D(gV_split(_, _, 0, 0));
@@ -743,6 +896,22 @@ struct FMHAFwdMainloop<
         return cute::tuple<>{};
     }();
 
+    /* Main loop, blocked in k. The body is a generic lambda so the final K
+     * tile can be peeled (SYCL-TLA run_mainloop_body<IsLastBlock>): only
+     * that tile can need the k-remainder mask or skip the next-K preload, so
+     * steady-state iterations then carry
+     * neither the remainder-mask test nor the `K + 1 < blk_k1` guard on the
+     * next-K preload, leaving GEMM1 -> softmax -> K preload as one basic
+     * block for the finalizer scheduler.
+     *
+     * Causal masking is likewise a compile-time property of
+     * the body (do_causal): the K range below the diagonal band [blk_k0,
+     * blk_k1_causal) runs the unmasked body, the band itself runs a masked
+     * copy. The mask is a no-op for tiles that lie fully below the diagonal,
+     * so applying it to the whole band is safe for every subgroup.
+     *
+     * single_tile_page unswitches tiles_per_page == 1 out of the non-causal
+     * paged steady-state loop. */
     auto mainloop_body = [&](auto is_last_block,
                              auto do_causal,
                              auto single_tile_page,
@@ -751,94 +920,143 @@ struct FMHAFwdMainloop<
       constexpr bool DoCausal = CausalMask && decltype(do_causal)::value;
       constexpr bool SingleTilePage = decltype(single_tile_page)::value;
 
+      [[maybe_unused]] int next_kv_surf = 0;
+      [[maybe_unused]] bool kv_surf_switch = false;
       if constexpr (PagedKV) {
         page_offset = pf_page_offset;
-        pf_page_offset = walker.template step_offset<SingleTilePage>();
-      }
-
-      // Compute sub-surface retargeting deltas once per iteration if needed.
-      int kv_delta = page_offset;
-      [[maybe_unused]] int new_kv_surf = kv_surf;
-      [[maybe_unused]] int new_kv_row = kv_row;
-      if constexpr (has_large_surface) {
-        new_kv_row = kv_row + page_offset;
-        new_kv_surf = cute::min(xe_kv_surface<1>(new_kv_row), last_surf);
-        kv_delta = page_offset - (new_kv_surf - kv_surf) * kXeMaxSurfaceRows;
-      }
-
-      int pf_delta = pf_page_offset;
-      [[maybe_unused]] int new_pf_surf = pf_surf;
-      [[maybe_unused]] int new_pf_row = pf_row;
-      if constexpr (has_large_surface) {
-        new_pf_row = pf_row + pf_page_offset;
-        new_pf_surf = cute::min(xe_kv_surface<1>(new_pf_row), last_surf);
-        pf_delta = pf_page_offset - (new_pf_surf - pf_surf) * kXeMaxSurfaceRows;
+        if constexpr (has_large_surface) {
+          next_kv_surf = pf_surf;
+          kv_surf_switch = (next_kv_surf != kv_surf);
+          int const raw_pf_step = walker.template step_offset<SingleTilePage>();
+          pf_row += raw_pf_step;
+          int const next_pf_surf =
+              cute::min(xe_kv_surface<1>(pf_row), last_surf);
+          pf_page_offset =
+              raw_pf_step - (next_pf_surf - pf_surf) * kXeMaxSurfaceRows;
+          if (next_pf_surf != pf_surf) {
+            pf_surf = next_pf_surf;
+            if (prefetch_sg_active) {
+              xe_kv_retarget_payloads<0>(prepared_pk, K_2D, pf_surf);
+              xe_kv_retarget_payloads<1>(prepared_pv, V_2D, pf_surf);
+            }
+          }
+        } else {
+          pf_page_offset = walker.template step_offset<SingleTilePage>();
+        }
       }
 
       /* V prefetch for tile K+kPrefetchDistance */
       if (prefetch_sg_active) {
-        prepared_pv += v_seq_delta(pf_delta);
-        if constexpr (has_large_surface) {
-          if (new_pf_surf != pf_surf) {
-            xe_kv_retarget_payloads<1>(prepared_pv, V_2D, new_pf_surf);
-          }
-        }
+        prepared_pv += v_seq_delta(pf_page_offset);
         prefetch(prefetch_v, prepared_pv);
       }
 
       /* GEMM 1: S = Q * K^T */
-      CUTLASS_PRAGMA_UNROLL
-      for (int D = 0; D < DTiles; D++) {
-        copy(copy_k, prepared_k[D], tKrK);
-        prepared_k[D] += k_seq_delta(kv_delta);
+      if constexpr (PreloadK && DTiles == 1) {
+        /* tKrK already holds this block's K tile in its native copy layout;
+         * feed the DPAS directly with wide-B operand offsets. */
+        auto const& tSrQ_d = tSrQ_arr[0];
+        for_each(make_seq<kAtomsPerD>{}, [&](auto k) {
+          constexpr int KAtom = decltype(k)::value;
+          gemm_qk_wide_b<KAtom == 0, KAtom>(tSrQ_d(_, _, k), tKrK, tSrS);
+        });
+        /* Move the K cursor to phys(K+1) for the next-K load issued before
+         * GEMM2. */
+        prepared_k[0] += k_seq_delta(page_offset);
         if constexpr (has_large_surface) {
-          if (new_kv_surf != kv_surf) {
-            xe_kv_retarget_payloads<0>(prepared_k[D], K_2D, new_kv_surf);
+          if (kv_surf_switch) {
+            xe_kv_retarget_payloads<0>(prepared_k[0], K_2D, next_kv_surf);
           }
         }
-        reorder(tKrK, tSrK);
-
-        auto const& tSrQ_d = tSrQ_arr[D];
-        if (D == 0) {
-          // Null-src0 DPAS on the first K atom initializes tSrS without
-          // clear().
-          cute::gemm(
-              mma_qk.without_acc(), tSrQ_d(_, _, 0), tSrK(_, _, 0), tSrS);
-          CUTLASS_PRAGMA_UNROLL
-          for (int k = 1; k < kAtomsPerD; k++) {
-            cute::gemm(mma_qk, tSrQ_d(_, _, k), tSrK(_, _, k), tSrS);
+      } else if constexpr (PreloadK) {
+        // Multi-D PreloadK: overlap D+1's K load with D's wide-B DPAS.
+        prepared_k[0] += k_seq_delta(page_offset);
+        if constexpr (has_large_surface) {
+          if (kv_surf_switch) {
+            xe_kv_retarget_payloads<0>(prepared_k[0], K_2D, next_kv_surf);
           }
-        } else {
-          cute::gemm(mma_qk, tSrQ_d, tSrK, tSrS);
+        }
+        for_each(make_seq<DTiles>{}, [&](auto d) {
+          constexpr int D = decltype(d)::value;
+          auto& tKrK_cur = [&]() -> auto& {
+            if constexpr (kDoubleK && D % 2 == 1)
+              return tKrK_alt;
+            else
+              return tKrK;
+          }();
+          if constexpr (kDoubleK && D + 1 < DTiles) {
+            auto& tKrK_nxt = [&]() -> auto& {
+              if constexpr (D % 2 == 0)
+                return tKrK_alt;
+              else
+                return tKrK;
+            }();
+            copy(copy_k, prepared_k[D + 1], tKrK_nxt);
+            prepared_k[D + 1] += k_seq_delta(page_offset);
+          }
+          auto const& tSrQ_d = tSrQ_arr[D];
+          for_each(make_seq<kAtomsPerD>{}, [&](auto k) {
+            constexpr int KAtom = decltype(k)::value;
+            gemm_qk_wide_b<(D == 0 && KAtom == 0), KAtom>(
+                tSrQ_d(_, _, k), tKrK_cur, tSrS);
+          });
+          if constexpr (!kDoubleK && D + 1 < DTiles) {
+            copy(copy_k, prepared_k[D + 1], tKrK);
+            prepared_k[D + 1] += k_seq_delta(page_offset);
+          }
+        });
+        if constexpr (has_large_surface) {
+          if (kv_surf_switch) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int D = 1; D < DTiles; D++) {
+              xe_kv_retarget_payloads<0>(prepared_k[D], K_2D, next_kv_surf);
+            }
+          }
+        }
+      } else {
+        CUTLASS_PRAGMA_UNROLL
+        for (int D = 0; D < DTiles; D++) {
+          copy(copy_k, prepared_k[D], tKrK);
+          prepared_k[D] += k_seq_delta(page_offset);
+          reorder(tKrK, tSrK);
+
+          auto const& tSrQ_d = tSrQ_arr[D];
+          if (D == 0) {
+            // Null-src0 DPAS on the first K atom initializes tSrS without a
+            // clear() (mma.without_acc(), as in chunk_prefill_mainloop.hpp).
+            cute::gemm(
+                mma_qk.without_acc(), tSrQ_d(_, _, 0), tSrK(_, _, 0), tSrS);
+            CUTLASS_PRAGMA_UNROLL
+            for (int k = 1; k < kAtomsPerD; k++) {
+              cute::gemm(mma_qk, tSrQ_d(_, _, k), tSrK(_, _, k), tSrS);
+            }
+          } else {
+            cute::gemm(mma_qk, tSrQ_d, tSrK, tSrS);
+          }
+        }
+        if constexpr (has_large_surface) {
+          if (kv_surf_switch) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int D = 0; D < DTiles; D++) {
+              xe_kv_retarget_payloads<0>(prepared_k[D], K_2D, next_kv_surf);
+            }
+          }
         }
       }
 
       /* K prefetch for tile K+kPrefetchDistance */
       if (prefetch_sg_active) {
-        prepared_pk += k_seq_delta(pf_delta);
-        if constexpr (has_large_surface) {
-          if (new_pf_surf != pf_surf) {
-            xe_kv_retarget_payloads<0>(prepared_pk, K_2D, new_pf_surf);
-          }
-        }
+        prepared_pk += k_seq_delta(pf_page_offset);
         prefetch(prefetch_k, prepared_pk);
       }
 
-      auto load_v_tile = [&](int idx_vv, auto& tVrV_dst, auto& tArV_dst) {
-        copy(copy_v, prepared_v[idx_vv], tVrV_dst);
-        prepared_v[idx_vv] += v_seq_delta(kv_delta);
-        if constexpr (has_large_surface) {
-          if (new_kv_surf != kv_surf) {
-            xe_kv_retarget_payloads<1>(prepared_v[idx_vv], V_2D, new_kv_surf);
-          }
-        }
-        reorder(tVrV_dst, tArV_dst);
-      };
-
-      /* Early V-load for VV=0: overlap memory latency with softmax scalar work
-       * when the GRF budget allows. */
+      /* Early V-load for VV=0: overlap memory latency with softmax scalar
+       * work. Also reorder into tArV here so GEMM2 of VV=0 has no
+       * copy/reorder left (SYCL-TLA preload_v). */
       if constexpr (kPreloadV) {
-        load_v_tile(0, tVrV, tArV);
+        copy(copy_v, prepared_v[0], tVrV);
+        prepared_v[0] += v_seq_delta(page_offset);
+        reorder(tVrV, tArV);
       }
 
       /* Causal masking and k remainder masking */
@@ -861,6 +1079,7 @@ struct FMHAFwdMainloop<
       }
       /* k masking for remainder tiles; only the final K tile can need it. */
       if (IsLastBlock && check_remainder_k) {
+        // Tensor-free remainder masking
         constexpr int n_reps = tile_k / intel::sg_size;
         constexpr int elems_per_n = tSrS.size() / n_reps;
         int k_base = K * tile_k + lane_id;
@@ -874,25 +1093,23 @@ struct FMHAFwdMainloop<
           }
         }
       }
-      /* Local masking (tensor-free to avoid register pressure at 256 GRF). */
+      /* Local masking */
       if constexpr (LocalMask) {
         const bool need_left = (K < blk_local_l_safe);
         const bool need_right = (K > blk_local_r_safe);
         if (need_left || need_right) {
-          constexpr int n_reps = tile_k / intel::sg_size;
-          constexpr int elems_per_n = tSrS.size() / n_reps;
-          int k_base = K * tile_k;
+          Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
+          Tensor gP = local_tile(
+              cPgP, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), K));
+          auto cS_thread = thr_mma_qk.partition_C(gP);
           CUTLASS_PRAGMA_UNROLL
-          for (int n = 0; n < n_reps; n++) {
-            int col = k_base + n * intel::sg_size + lane_id;
-            int shifted = col - full_tile_offset - row_base;
-            int left_bound = shifted + params.local_left;
-            int right_bound = shifted - params.local_right;
-            CUTLASS_PRAGMA_UNROLL
-            for (int j = 0; j < elems_per_n; j++) {
-              if (j > left_bound || j < right_bound) {
-                tSrS(n * elems_per_n + j) = ElementS(-INFINITY);
-              }
+          for (int i = 0; i < tSrS.size(); ++i) {
+            int row_idx = get<0>(cS_thread(i));
+            int col_idx = get<1>(cS_thread(i)) - full_tile_offset;
+            bool left_mask = col_idx < row_idx - params.local_left;
+            bool right_mask = col_idx > row_idx + params.local_right;
+            if (left_mask || right_mask) {
+              tSrS(i) = ElementS(-INFINITY);
             }
           }
         }
@@ -906,58 +1123,116 @@ struct FMHAFwdMainloop<
       constexpr bool kSumDivVT = (kSumSize % VTiles == 0);
       constexpr int kSumPerVT = kSumDivVT ? (kSumSize / VTiles) : 0;
 
+      /* With the <512,64,64> tiles the generic cute::reorder (coalesced
+       * Xe_Reorder fcvt atoms) beats a pairwise fp8 cvt pack by ~5 % causal /
+       * ~2 % paged on CRI (A/B at 75.6k, 40 heads). */
       reorder(tSrS, tArP);
 
-      /* GEMM 2: A += P * V, split in v dimension. */
-      for_each(make_seq<VTiles>{}, [&](auto vv) {
-        constexpr int VV = decltype(vv)::value;
-        if constexpr (!kPreloadV) {
-          load_v_tile(VV, tVrV, tArV);
-        }
-        auto& tArV_cur = [&]() -> auto& {
-          if constexpr (kDoubleV) {
-            if constexpr (VV % 2 == 1) return tArV_alt;
+      /* Issue the next block's K load now: GEMM1 for this block is done, so
+       * tKrK is free, and the load latency overlaps the GEMM2 DPAS below. */
+      if constexpr (PreloadK && DTiles == 1 && !IsLastBlock) {
+        copy(copy_k, prepared_k[0], tKrK);
+      }
+
+      /* GEMM 2: A += P * V, split in v dimension. tArV already holds this
+       * tile; on paged tiles, double-buffer V when GRF budget allows. */
+      if constexpr (!PagedKV) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int VV = 0; VV < VTiles; VV++) {
+          if (subgroup_needs_rescale) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = tArA.size() / VTiles - 1; i >= 0; i--)
+              tArA(_, _, _, VV)(i) *= broadcast<0>(rescale, tArA, i);
           }
-          return tArV;
-        }();
-        if constexpr (kDoubleV) {
-          if constexpr (VV + 1 < VTiles) {
-            if constexpr (VV % 2 == 0) {
-              load_v_tile(VV + 1, tVrV_alt, tArV_alt);
-            } else {
-              load_v_tile(VV + 1, tVrV, tArV);
+          /* Rescale + accumulate per-lane partial row sums, fused into V loop.
+           */
+          if constexpr (kSumDivVT) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int j = 0; j < kSumPerVT; j++) {
+              int const i = VV * kSumPerVT + j;
+              // rescale is subgroup-interleaved: row i lives in lane
+              // i % sg_size, register i / sg_size.
+              tA_sum(i) =
+                  tA_sum(i) *
+                      group_broadcast(
+                          sg, rescale(i / intel::sg_size), i % intel::sg_size) +
+                  tS_partial_sum(i);
             }
           }
-        }
-        if (subgroup_needs_rescale) {
-          CUTLASS_PRAGMA_UNROLL
-          for (int i = tArA.size() / VTiles - 1; i >= 0; i--)
-            tArA(_, _, _, VV)(i) *= broadcast<0>(rescale, tArA, i);
-        }
-        /* Rescale + accumulate per-lane partial row sums, fused into V loop. */
-        if constexpr (kSumDivVT) {
-          CUTLASS_PRAGMA_UNROLL
-          for (int j = 0; j < kSumPerVT; j++) {
-            int const i = VV * kSumPerVT + j;
-            tA_sum(i) =
-                tA_sum(i) *
-                    group_broadcast(
-                        sg, rescale(i / intel::sg_size), i % intel::sg_size) +
-                tS_partial_sum(i);
+          cute::gemm(mma_pv, tArP, tArV, tArA(_, _, _, VV));
+
+          if (VV + 1 < VTiles) {
+            int const next_vv = VV + 1;
+            copy(copy_v, prepared_v[next_vv], tVrV);
+            prepared_v[next_vv] += v_seq_delta(page_offset);
+            reorder(tVrV, tArV);
           }
         }
-        cute::gemm(mma_pv, tArP, tArV_cur, tArA(_, _, _, VV));
+      } else {
+        for_each(make_seq<VTiles>{}, [&](auto vv) {
+          constexpr int VV = decltype(vv)::value;
+          auto load_v = [&](int idx_vv, auto& tVrV_dst, auto& tArV_dst) {
+            copy(copy_v, prepared_v[idx_vv], tVrV_dst);
+            prepared_v[idx_vv] += v_seq_delta(page_offset);
+            reorder(tVrV_dst, tArV_dst);
+          };
+          if constexpr (!kPreloadV) {
+            load_v(VV, tVrV, tArV);
+          }
+          auto& tArV_cur = [&]() -> auto& {
+            if constexpr (kDoubleV && VV % 2 == 1)
+              return tArV_alt;
+            else
+              return tArV;
+          }();
+          if constexpr (kDoubleV && VV + 1 < VTiles) {
+            if constexpr (VV % 2 == 0) {
+              load_v(VV + 1, tVrV_alt, tArV_alt);
+            } else {
+              load_v(VV + 1, tVrV, tArV);
+            }
+          }
+          if constexpr (
+              PreloadK && DTiles > 1 && !IsLastBlock && VV == VTiles - 1) {
+            copy(copy_k, prepared_k[0], tKrK);
+          }
+          if (subgroup_needs_rescale) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = tArA.size() / VTiles - 1; i >= 0; i--)
+              tArA(_, _, _, VV)(i) *= broadcast<0>(rescale, tArA, i);
+          }
+          /* Rescale + accumulate per-lane partial row sums, fused into V loop.
+           */
+          if constexpr (kSumDivVT) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int j = 0; j < kSumPerVT; j++) {
+              int const i = VV * kSumPerVT + j;
+              // rescale is subgroup-interleaved: row i lives in lane
+              // i % sg_size, register i / sg_size.
+              tA_sum(i) =
+                  tA_sum(i) *
+                      group_broadcast(
+                          sg, rescale(i / intel::sg_size), i % intel::sg_size) +
+                  tS_partial_sum(i);
+            }
+          }
+          cute::gemm(mma_pv, tArP, tArV_cur, tArA(_, _, _, VV));
 
-        if constexpr (kPreloadV && !kDoubleV && VV + 1 < VTiles) {
-          load_v_tile(VV + 1, tVrV, tArV);
-        }
-      });
+          if constexpr (kPreloadV && !kDoubleV && VV + 1 < VTiles) {
+            load_v(VV + 1, tVrV, tArV);
+          }
+        });
+      }
 
+      // Large-surface mode: V loads switch once all V tiles for K are issued.
       if constexpr (has_large_surface) {
-        kv_row = new_kv_row;
-        kv_surf = new_kv_surf;
-        pf_row = new_pf_row;
-        pf_surf = new_pf_surf;
+        if (kv_surf_switch) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int VV = 0; VV < VTiles; VV++) {
+            xe_kv_retarget_payloads<1>(prepared_v[VV], V_2D, next_kv_surf);
+          }
+        }
+        kv_surf = next_kv_surf;
       }
     };
 
@@ -972,7 +1247,9 @@ struct FMHAFwdMainloop<
         mainloop_body(cute::C<false>{}, cute::C<false>{}, single_tile_page, K);
       }
     };
-    if constexpr (PagedKV && !CausalMask && !LocalMask) {
+    // Causal paged kernels keep the single loop: the unswitched copy costs
+    // them ~2% (the extra loop perturbs the finalizer schedule).
+    if constexpr (PagedKV && !CausalMask && !LocalMask && !has_large_surface) {
       auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
       if (sycl::group_broadcast(sg, walker.tiles_per_page == 1, 0)) {
         steady_loop(cute::C<true>{});
@@ -995,25 +1272,27 @@ struct FMHAFwdMainloop<
     // remaining K/V tiles up to the work-group bound.
     if constexpr (PagedKV && (CausalMask || LocalMask)) {
       for (int Kt = cute::max(blk_k0, blk_k1); Kt < prefetch_k1; Kt++) {
-        pf_page_offset = walker.step_offset();
-        int pf_delta = pf_page_offset;
         if constexpr (has_large_surface) {
-          int const new_pf_row = pf_row + pf_page_offset;
-          int const new_pf_surf =
-              cute::min(xe_kv_surface<1>(new_pf_row), last_surf);
-          pf_delta =
-              pf_page_offset - (new_pf_surf - pf_surf) * kXeMaxSurfaceRows;
-          if (prefetch_sg_active && new_pf_surf != pf_surf) {
-            xe_kv_retarget_payloads<1>(prepared_pv, V_2D, new_pf_surf);
-            xe_kv_retarget_payloads<0>(prepared_pk, K_2D, new_pf_surf);
+          int const raw_pf_step = walker.step_offset();
+          pf_row += raw_pf_step;
+          int const next_pf_surf =
+              cute::min(xe_kv_surface<1>(pf_row), last_surf);
+          pf_page_offset =
+              raw_pf_step - (next_pf_surf - pf_surf) * kXeMaxSurfaceRows;
+          if (next_pf_surf != pf_surf) {
+            pf_surf = next_pf_surf;
+            if (prefetch_sg_active) {
+              xe_kv_retarget_payloads<0>(prepared_pk, K_2D, pf_surf);
+              xe_kv_retarget_payloads<1>(prepared_pv, V_2D, pf_surf);
+            }
           }
-          pf_row = new_pf_row;
-          pf_surf = new_pf_surf;
+        } else {
+          pf_page_offset = walker.step_offset();
         }
         if (prefetch_sg_active) {
-          prepared_pv += v_seq_delta(pf_delta);
+          prepared_pv += v_seq_delta(pf_page_offset);
           prefetch(prefetch_v, prepared_pv);
-          prepared_pk += k_seq_delta(pf_delta);
+          prepared_pk += k_seq_delta(pf_page_offset);
           prefetch(prefetch_k, prepared_pk);
         }
       }
@@ -1028,17 +1307,19 @@ struct FMHAFwdMainloop<
 
   // Single step of blocked softmax.
   // Returns (rescale, per-lane vertical partial sum). The cross-lane horizontal
-  // reduction of the row-sum is deferred: tA_sum keeps per-lane partial sums
+  // reduction of the row-sum is deferred: tS_sum keeps per-lane partial sums
   // and is collapsed once in the epilogue (reduce<0, Horizontal>).
   CUTLASS_DEVICE
   auto softmax(
-      ElementS scale,    // Effective softmax scale (q/k descales folded)
+      ElementS scale,    // Effective softmax scale (fp8 q/k descales folded in)
       FragS& tS,         // Softmax src/dst block
       FragARow& tA_max,  // Softmax row-wise max accumulator
       FragSPartialRow& tA_sum) {  // Softmax row-wise partial sum (per-lane)
 
     // Full-fp8: no exponent bias on P. P = exp2(scale*S - max) lies in (0, 1]
-    // and is cast to fp8 as-is for the P*V GEMM.
+    // and is cast to fp8 as-is for the P*V GEMM, matching the SYCL-TLA fp8
+    // FMHA reference. (A +8 bias was tried; every formulation of it cost 5-6%
+    // in the prefill mainloop.)
 
     /* Compute row-wise maxima for this block */
     auto tS_bmax =
@@ -1066,7 +1347,11 @@ struct FMHAFwdMainloop<
     for (int i = 0; i < tS.size(); i++)
       tS(i) = scale * tS(i) - broadcast<0>(tA_max, tS, i);
 
-    /* exp2 in place (dst == src). */
+    /* exp2 in place (dst == src). With a fresh destination, register
+     * allocation recycles exp sources as destinations of nearby mad/add
+     * instructions, which adds WAR stalls on the math pipe. Overwriting the
+     * source measured +2-3% on CRI full-fp8 prefill without any vISA
+     * finalizer options. */
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < tS.size(); i++) {
       if constexpr (std::is_same_v<ElementS, float>)
@@ -1088,6 +1373,8 @@ struct FMHAFwdMainloop<
       auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < kSumSize; i++) {
+        // rescale is subgroup-interleaved: row i lives in lane
+        // i % sg_size, register i / sg_size.
         tA_sum(i) =
             tA_sum(i) *
                 group_broadcast(
@@ -1106,6 +1393,8 @@ CUTLASS_HOST_DEVICE constexpr auto get_sg_layout_pv(SGLayoutQK const&) {
       get<0>(SGLayoutQK{}), Layout<_1, _0>{}, get<1>(SGLayoutQK{}));
 }
 
+// Get a P*V TiledMMA given K*Q tile size and SG configuration, for mainloops
+//   not supporting S data interchange among subgroups (e.g. XeDefault).
 template <
     typename MMAOp,
     typename WGTileQK,

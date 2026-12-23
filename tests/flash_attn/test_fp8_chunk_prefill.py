@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for XE3 full-FP8 chunk_prefill (fp8 Q/K/V -> fp8 DPAS GEMMs)."""
 
+import contextlib
 import math
 import os
 from typing import Optional
@@ -36,6 +37,15 @@ pytestmark = pytest.mark.skipif(
     reason="Full-FP8 chunk_prefill requires XE3P (CRI/NVL_P) or "
     "FORCE_XE3P_KERNEL=1.",
 )
+
+
+def _expect_block_size_check(head_size: int, block_size: int):
+    """CRI's 512-GRF head-128 tiles read 64 keys per step, so they reject
+    paged block sizes that are not a multiple of 64 before launch."""
+    if head_size == 128 and block_size % 64 and torch.ops._xpu_C.is_cri(0):
+        return pytest.raises(RuntimeError, match="multiple of 64")
+    return contextlib.nullcontext()
+
 
 MINI_PYTEST_PARAMS = {
     "default": {
@@ -391,19 +401,20 @@ def test_chunk_prefill_full_fp8_qwen3_shapes(
     use_graph: bool,
 ) -> None:
     """Covers Qwen3-30B-A3B / Qwen3-32B MXFP8-FP8ATTN prefill & mix batches."""
-    _run_full_fp8_case(
-        monkeypatch,
-        seq_lens=seq_lens,
-        num_heads=num_heads,
-        head_size=128,
-        fp8_dtype=torch.float8_e4m3fn,
-        o_dtype=torch.bfloat16,
-        is_paged=True,
-        is_causal=True,
-        block_size=block_size,
-        is_mix_batch=is_mix_batch,
-        use_graph=use_graph,
-    )
+    with _expect_block_size_check(128, block_size):
+        _run_full_fp8_case(
+            monkeypatch,
+            seq_lens=seq_lens,
+            num_heads=num_heads,
+            head_size=128,
+            fp8_dtype=torch.float8_e4m3fn,
+            o_dtype=torch.bfloat16,
+            is_paged=True,
+            is_causal=True,
+            block_size=block_size,
+            is_mix_batch=is_mix_batch,
+            use_graph=use_graph,
+        )
 
 
 @pytest.mark.parametrize("head_size", [128, 256])
@@ -449,17 +460,18 @@ def test_chunk_prefill_full_fp8_large_q_tiles(
     block_size: int,
 ) -> None:
     """Exercises both main and small-Q / low-wave tile dispatch paths."""
-    _run_full_fp8_case(
-        monkeypatch,
-        seq_lens=seq_lens,
-        num_heads=(16, 2),
-        head_size=head_size,
-        fp8_dtype=torch.float8_e4m3fn,
-        o_dtype=torch.bfloat16,
-        is_paged=True,
-        is_causal=True,
-        block_size=block_size,
-    )
+    with _expect_block_size_check(head_size, block_size):
+        _run_full_fp8_case(
+            monkeypatch,
+            seq_lens=seq_lens,
+            num_heads=(16, 2),
+            head_size=head_size,
+            fp8_dtype=torch.float8_e4m3fn,
+            o_dtype=torch.bfloat16,
+            is_paged=True,
+            is_causal=True,
+            block_size=block_size,
+        )
 
 
 @torch.inference_mode()

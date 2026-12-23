@@ -882,15 +882,18 @@ def flash_attn_varlen_func(
                 "FA2 only supports both KV cache descaled")
 
         batch = cu_seqlens_q.numel() - 1
-        # Speculative-decoding fast path conditions.
-        # TODO: We could also support the case where q_descale is not None.
+        device_index = (q.device.index if q.device.index is not None else
+                        torch.xpu.current_device())
+        # Speculative-decoding fast path conditions. q_descale (fp8 query)
+        # is only supported by the XE3 paged decode kernel.
         spec_eligible = (block_table is not None and causal
                          and dynamic_causal is None and bidir_range is None
                          and num_sink_tokens == 0 and not return_softmax_lse
                          and softcap == 0.0 and alibi_slopes is None
-                         and q_v is None and q_descale is None
-                         and scheduler_metadata is None
-                         and seqused_k is not None)
+                         and q_v is None and scheduler_metadata is None
+                         and seqused_k is not None
+                         and (q_descale is None
+                              or _spec_decode_packed_supported(device_index)))
         # Mixed batch (e.g. 1 prefill + 3 spec decodes): the caller orders
         # decodes first and passes host-side counts, so the uniform decode
         # head of the batch can take the spec-decode path below while the

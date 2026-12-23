@@ -172,8 +172,8 @@ are combined with the triangular mask for causal sequences.
   decode (no sliding window or sink; excluding `fp16` Q with `fp8` KV), `17..32`
   packed rows per KV head (`(num_heads_q / num_heads_kv) * q_len`) dispatch
   `32,128,64` and `33..64` rows dispatch `64,128,64`, so one work-group reads
-  K/V once instead of `ceil(rows / 16)` work-groups (16-bit Q only; full fp8
-  keeps `16`); set `VLLM_XPU_DECODE_Q32=0` (or `false`) to keep `16` (the host split
+  K/V once instead of `ceil(rows / 16)` work-groups (16-bit Q and full fp8
+  alike); set `VLLM_XPU_DECODE_Q32=0` (or `false`) to keep `16` (the host split
   heuristic follows the same eligibility, so it plans for the tile that
   launches). On XE3, head sizes above `128` use the `8` bucket (split into
   `ceil(ratio / 8)` work-groups), except that `headsize=256` with more than 8
@@ -183,9 +183,11 @@ are combined with the triangular mask for causal sequences.
   rows are the GQA ratio, times q_len for packed speculative decode (e.g. 24 Q /
   4 KV heads verifying 2 or more draft tokens). With no sliding window or sink,
   17..32 rows use the `32,256,64` tile and 33..64 rows the `64,256,64` tile
-  instead (16-bit Q only), in one work-group that reads K/V once (e.g.
+  instead (16-bit Q or full fp8), in one work-group that reads K/V once (e.g.
   16 Q / 2 KV heads verifying 2..7 draft tokens); set `VLLM_XPU_DECODE_Q32=0`
-  (or `false`) to use the `16` tile there. Only the plain
+  (or `false`) to use the `16` tile there. Tiny full-fp8 grids
+  (`batch * num_heads_kv <= 2` at 32K or more tokens) keep the `16` tile above
+  32 rows, so the split cap does not leave Xe cores idle. Only the plain
   (`false,false,false`) tuple of `32` / `64` is reachable, so it is the only one
   generated for them, also in `all` mode; a config without those tuples falls
   back to the `16` tile. XE2 skips `32` / `64` entries. On XE3, fp16 Q with an
@@ -208,7 +210,7 @@ are combined with the triangular mask for causal sequences.
 
 For a given model you need:
 1. **head_size**: `hidden_size / num_attention_heads`
-2. **GQA ratio** (decode only): `num_attention_heads / num_key_value_heads` → qgroup `8` (ratio ≤ 8) or `16` (ratio > 8, including large MQA ratios). On XE3, head_size > 128 uses `8` for any ratio except as follows: with a block size that is a multiple of 64, head_size 128 also uses `32,128,64` / `64,128,64` when ratio × q_len is 17..32 / 33..64 (plain decode, 16-bit Q), and head_size 256 with ratio > 8 (or ratio × q_len > 8 with speculative decoding) needs `16,256,64` instead, plus `32,256,64` / `64,256,64` (16-bit Q) when ratio × q_len is 17..32 / 33..64 (e.g. Qwen3.5/3.6, 16 Q / 2 KV heads, with 2..7 draft tokens).
+2. **GQA ratio** (decode only): `num_attention_heads / num_key_value_heads` → qgroup `8` (ratio ≤ 8) or `16` (ratio > 8, including large MQA ratios). On XE3, head_size > 128 uses `8` for any ratio except as follows: with a block size that is a multiple of 64, head_size 128 also uses `32,128,64` / `64,128,64` when ratio × q_len is 17..32 / 33..64 (plain decode, 16-bit Q or full fp8), and head_size 256 with ratio > 8 (or ratio × q_len > 8 with speculative decoding) needs `16,256,64` instead, plus `32,256,64` / `64,256,64` (16-bit Q or full fp8; tiny full-fp8 grids, `batch * num_heads_kv <= 2` at 32K or more tokens, keep `16,256,64` above 32 rows) when ratio × q_len is 17..32 / 33..64 (e.g. Qwen3.5/3.6, 16 Q / 2 KV heads, with 2..7 draft tokens).
 3. **page_size** (decode only): your vLLM deployment's `--block-size` (default: 16)
 
 Common model parameters:
@@ -274,7 +276,7 @@ lse       = model.uses_distributed_attn  # multi-GPU chunked prefill merge
 qgroup    = 8 if (num_q_heads / num_kv_heads) <= 8 else 16
 # XE3: head_size > 128 uses qgroup 8 except as below. With page_size % 64 == 0,
 # head_size 128 uses qgroup 32 / 64 for 17..32 / 33..64 rows (plain decode,
-# 16-bit Q); head_size 256 with ratio * q_len > 8 uses qgroup 16,
+# 16-bit Q or full fp8); head_size 256 with ratio * q_len > 8 uses qgroup 16,
 # or 32 / 64 for 17..32 / 33..64 rows with a 16-bit query (no sliding window or
 # sink)
 page_size = 64  # default vLLM-xpu --block-size

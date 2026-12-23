@@ -208,6 +208,7 @@ struct fp8_chunk_policy_head256 {
   using ShapeOut = Shape<_256, _256>;
   using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
 
+  // Causal tile for short queries (rule in fp8_policy_dispatch_impl).
   using ShapeQK_CausalSmallQ = Shape<_64, _32, _128>;
   using ShapePV_CausalSmallQ = Shape<_64, _64, _32>;
   using ShapeOut_CausalSmallQ = Shape<_64, _256>;

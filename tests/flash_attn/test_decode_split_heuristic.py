@@ -207,6 +207,44 @@ def test_cri_hd256_policy_scope():
     assert _query(16, 2048, **shape, block_size=32) != 2
 
 
+# Full fp8 (fp8 Q and KV) decode uses its own calibration of the split model
+# (csrc/xpu/attn/paged_decode_tuning.h): 128 slots for head_dim 128 and 96 for
+# head_dim 256, where grids of >= 64 streams are not split and the 8-row tile
+# adds a per-split reduction cost.
+@pytest.mark.parametrize("head_dim,batch,heads_q,heads_kv,length,expected", [
+    (128, 1, 16, 2, 16384, 32),
+    (128, 2, 16, 2, 8192, 32),
+    (128, 4, 16, 2, 4096, 16),
+    (128, 16, 16, 2, 2048, 4),
+    (128, 32, 16, 2, 4096, 2),
+    (128, 64, 16, 2, 1024, 1),
+    (128, 1, 16, 2, 256, 4),
+    (128, 1, 16, 2, 192, 1),
+    (128, 2, 64, 4, 4096, 16),
+    (128, 16, 64, 4, 2048, 2),
+    (128, 68, 8, 1, 4096, 2),
+    (256, 1, 16, 2, 16384, 20),
+    (256, 1, 16, 2, 2048, 8),
+    (256, 4, 16, 2, 4096, 11),
+    (256, 16, 16, 2, 2048, 3),
+    (256, 64, 16, 2, 1024, 1),
+    (256, 1, 16, 2, 256, 1),
+    (256, 1, 64, 4, 16384, 24),
+    (256, 1, 64, 4, 1023, 16),
+    (256, 16, 64, 4, 2047, 1),
+    (256, 32, 16, 2, 4095, 1),
+    (256, 8, 64, 4, 2048, 3),
+    (256, 32, 64, 4, 1024, 1),
+])
+@pytest.mark.parametrize("fp8_dtype",
+                         [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_cri_full_fp8_policy(head_dim, batch, heads_q, heads_kv, length,
+                             expected, fp8_dtype):
+    _require_measured_device()
+    assert _query(batch, length, fp8_dtype, heads_q, head_dim,
+                  heads_kv) == expected
+
+
 # fp8 KV with a 16-bit query uses its own calibration of the split model: 192
 # slots for head_dim 128 (no split from 128 streams) and 128 for head_dim 256
 # (no split from 64 streams for <= 16 KV tiles on the 16-row tile), both with a
@@ -278,6 +316,103 @@ def test_cri_fp8_kv_hd256_packed_spec_decode(kv_dtype, batch, heads_q, length,
     _require_measured_device()
     assert _query(batch, length, torch.bfloat16, heads_q, 256, 4,
                   kv_dtype) == expected
+
+
+# Full fp8 head_dim 256 with 17..32 Q rows per KV head (MTP spec decode packs
+# q_len 3..4 x GQA 6 = 18..24 rows) runs two 16-row work-groups per KV head and
+# takes 2 * num_xe_cores / (batch * heads_kv) splits, capped at 32 and at a
+# quarter of the KV tiles. Group 16 keeps the tuned split model; group 33 runs
+# on the 64-row tile (see the 33..64-row test below).
+@pytest.mark.parametrize("batch,heads_q,heads_kv,length,expected", [
+    (1, 72, 4, 16384, 16),  # 18 rows (q_len 3)
+    (1, 96, 4, 16384, 16),  # 24 rows (q_len 4)
+    (1, 96, 4, 100000, 16),
+    (2, 72, 4, 16384, 8),
+    (4, 96, 4, 16384, 4),
+    (16, 96, 4, 16384, 1),
+    (1, 68, 4, 16384, 16),  # 17 rows
+    (1, 128, 4, 16384, 16),  # 32 rows
+    (1, 36, 2, 16384, 32),  # cap 32
+    (1, 36, 2, 1024, 4),  # cap kv_tiles / 4 (16 tiles)
+    (1, 72, 4, 512, 2),  # cap kv_tiles / 4 (8 tiles)
+    (1, 72, 4, 256, 1),  # 4 tiles: threshold, cap 1
+    (1, 72, 4, 192, 1),  # 3 tiles: below kMinTilesForSplit
+    (1, 64, 4, 16384, 24),  # 16 rows: tuned split model
+    (1, 132, 4, 16384, 24),  # 33 rows: 64-row tile, 3 * 32 cores / 4 streams
+])
+@pytest.mark.parametrize("fp8_dtype",
+                         [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_cri_full_fp8_hd256_multi_tile_policy(batch, heads_q, heads_kv, length,
+                                              expected, fp8_dtype):
+    _require_measured_device()
+    assert _query(batch, length, fp8_dtype, heads_q, 256,
+                  heads_kv) == expected
+
+
+# Same 17..32-row full fp8 path at serving batch sizes: past batch 16 (two KV
+# heads) the stream count gives one split, so the longest sequence bounds the
+# split count instead (at most 256 KV tiles = 16K tokens per split). Qwen3.6
+# MTP verify packs 16 Q heads x q_len 4 = 64 rows over 2 KV heads.
+@pytest.mark.parametrize("batch,length,expected", [
+    (24, 16384, 1),  # 256 tiles: one split, as before
+    (24, 16385, 2),
+    (24, 131072, 8),
+    (32, 236000, 15),  # 3688 tiles
+    (64, 262144, 16),
+    (4, 236000, 15),  # above 2 * 32 cores / 8 streams = 8
+    (1, 262144, 32),  # stream count still wins, capped at 32
+])
+@pytest.mark.parametrize("fp8_dtype",
+                         [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_cri_full_fp8_hd256_multi_tile_long_seq(batch, length, expected,
+                                                fp8_dtype):
+    _require_measured_device()
+    assert _query(batch, length, fp8_dtype, 64, 256, 2) == expected
+
+
+# Full fp8 head_dim 256 with 33..64 Q rows per KV head (Qwen3.5/3.6, 16 Q / 2
+# KV heads, verifying 4..7 draft tokens: q_len 5..8 -> 80..128 packed Q heads)
+# runs one 64-row work-group per KV head. A split sweep on CRI (batch 1..64,
+# 4K..62K tokens, q_len 5/6/8, block 64 and 2176) streams best at about 3
+# work-groups per Xe core: min(ceil(3 * 32 / streams), 4 * 32 / streams)
+# splits. Batch 32 (64 streams) takes 2; unsplit it ran 1.13-1.33x slower.
+# The longest sequence also bounds the count, at most 64 KV tiles (4K tokens)
+# per split, so ragged serving batches do not leave it on one work-group
+# chain. Capped at 32 and at a quarter of the KV tiles. Tiny grids (batch *
+# Hkv <= 2 at >= 32K tokens) keep the 16-row tile and the tuned split model.
+@pytest.mark.parametrize("batch,heads_q,length,block_size,head_major,expected",
+                         [
+                             (32, 96, 8192, 64, False, 2),  # streams
+                             (32, 80, 16384, 2176, True, 4),  # 256 tiles
+                             (32, 128, 62000, 64, False, 16),  # 969 tiles
+                             (24, 96, 8192, 64, False, 2),
+                             (16, 96, 8192, 64, False, 3),
+                             (8, 96, 16384, 2176, True, 6),
+                             (4, 96, 16384, 64, False, 12),
+                             (2, 96, 62000, 64, False, 24),
+                             (1, 96, 16384, 64, False, 32),
+                             (48, 96, 4096, 64, False, 1),
+                             (48, 96, 32768, 64, False, 8),
+                             (64, 128, 62000, 2176, True, 16),
+                             (64, 96, 236000, 2176, True, 32),  # cap 32
+                             (8, 96, 1024, 64, False, 4),  # kv_tiles / 4
+                             (32, 96, 256, 64, False, 1),  # 4 tiles
+                             (1, 96, 32768, 64, False, 32),  # 16-row tile
+                         ])
+@pytest.mark.parametrize("fp8_dtype",
+                         [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_cri_full_fp8_hd256_q64_tile_policy(batch, heads_q, length, block_size,
+                                            head_major, expected, fp8_dtype):
+    _require_measured_device()
+    if heads_q // 2 > 32 and not (batch * 2 <= 2 and length >= 32768):
+        q = torch.empty(batch, heads_q, 256, dtype=torch.bfloat16,
+                        device="xpu").to(fp8_dtype)
+        k = torch.empty(1, block_size, 2, 256, dtype=torch.bfloat16,
+                        device="xpu").to(fp8_dtype)
+        assert torch.ops._vllm_fa2_C.get_paged_decode_tile_rows(
+            q, k, length) == 64
+    assert _query(batch, length, fp8_dtype, heads_q, 256, 2,
+                  block_size=block_size, head_major=head_major) == expected
 
 
 def test_infer_num_xe_cores_and_split_plan():
@@ -611,6 +746,29 @@ def test_cri_hd128_packed_q32_wave_splits(q_dtype, kv_dtype, batch, length,
     assert _query(batch, length, q_dtype, 256, 128, 8, kv_dtype) == expected
 
 
+# Full fp8 on the q32 tile runs 8-subgroup work-groups (4 per Xe core) only
+# while the grid has <= 4 work-groups per Xe core (128 on CRI); larger grids
+# switch to 4-subgroup work-groups, which the launcher caps at 6 per Xe core
+# (192 slots) once the grid exceeds 1.5 capped waves (or one 256-WG hardware
+# wave). Thus batch 28 (224 WGs <= 256) runs uncapped in a single wave (1
+# split), while batch 20 (160 WGs) splits 6x into 5 capped waves of 192.
+@pytest.mark.parametrize("fp8_dtype",
+                         [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("batch,length,expected", [
+    (12, 32768, 2),
+    (16, 32768, 1),
+    (20, 32768, 6),
+    (24, 32768, 1),
+    (28, 32768, 1),
+    (32, 32768, 1),
+    (20, 4096, 1),
+])
+def test_cri_hd128_packed_q32_full_fp8_wave_splits(fp8_dtype, batch, length,
+                                                   expected):
+    _require_measured_device()
+    assert _query(batch, length, fp8_dtype, 256, 128, 8) == expected
+
+
 # 16-bit Q/KV with >= 4 KB token strides keeps the 8/16-row head_dim-128 tiles
 # at two KV-head streams per Xe core (64 slots on CRI) even above 32 streams
 # (batch 10 -> 40 streams stays at 1 split rather than balancing to 96 slots).
@@ -657,6 +815,7 @@ def test_cri_hd128_packed_fp16_q_fp8_kv_keeps_q16_model(batch, expected):
     (1, 80, 2, 1024, torch.bfloat16, torch.bfloat16, 16),
     (2, 80, 2, 1024, torch.bfloat16, torch.bfloat16, 16),
     (1, 320, 8, 1024, torch.bfloat16, torch.bfloat16, 16),
+    (1, 64, 1, 1024, torch.float8_e4m3fn, torch.float8_e4m3fn, 16),
 ])
 def test_cri_hd128_packed_q64_micro_shape_splits(batch, heads_q, heads_kv,
                                                  length, q_dt, kv_dt,
