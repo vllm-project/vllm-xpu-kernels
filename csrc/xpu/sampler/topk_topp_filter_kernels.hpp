@@ -143,20 +143,28 @@ inline int find_tie_boundary(
     }
     return sycl::reduce_over_group(group, first, sycl::minimum<>());
   }
-  for (int base = 0; base <= limit && base < vocab; base += group_size) {
-    const int col = base + local_id;
-    const int match =
-        col <= limit && col < vocab && ordered_key(row[col]) == key;
-    const int tile = sycl::reduce_over_group(group, match, sycl::plus<>());
-    if (rank <= tile) {
-      const int prefix =
-          sycl::inclusive_scan_over_group(group, match, sycl::plus<>());
-      return sycl::reduce_over_group(
-          group, match && rank == prefix ? col : vocab, sycl::minimum<>());
-    }
-    rank -= tile;
+  const int span = sycl::min(limit + 1, vocab);
+  const int slice_size = (span + group_size - 1) / group_size;
+  const int begin = local_id * slice_size;
+  const int end = sycl::min(begin + slice_size, span);
+  int matches = 0;
+  for (int col = begin; col < end; ++col) {
+    matches += ordered_key(row[col]) == key;
   }
-  return limit;
+  const int before =
+      sycl::exclusive_scan_over_group(group, matches, sycl::plus<>());
+  int boundary = vocab;
+  if (before < rank && rank <= before + matches) {
+    int remaining = rank - before;
+    for (int col = begin; col < end; ++col) {
+      if (ordered_key(row[col]) == key && --remaining == 0) {
+        boundary = col;
+        break;
+      }
+    }
+  }
+  boundary = sycl::reduce_over_group(group, boundary, sycl::minimum<>());
+  return boundary == vocab ? limit : boundary;
 }
 
 struct ProbabilityTarget {
