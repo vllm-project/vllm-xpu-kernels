@@ -160,6 +160,62 @@ def test_topk_dispatch_boundaries_and_dirty_padding(
         _assert_exact_rows(logits, output, starts, ends, top_k)
 
 
+def _wide_row_logits(rows, width, top_k, ends):
+    """Wide rows of four kinds, cycling: random, top values at the end of the
+    row, 98 % zeros (ties at the cut) and sorted ascending."""
+    gen = torch.Generator().manual_seed(7)
+    logits = torch.randn(rows, width, generator=gen)
+    for row in range(rows):
+        kind = row % 4
+        if kind == 1:
+            logits[row] = logits[row] * 0.05 - 5.0
+            end = int(ends[row])
+            logits[row, end - top_k:end] = torch.randn(top_k,
+                                                       generator=gen) + 5.0
+        elif kind == 2:
+            noise = torch.randn(width, generator=gen) * 3e-4
+            logits[row] = noise * (torch.rand(width, generator=gen) < 0.02)
+        elif kind == 3:
+            logits[row] = logits[row].sort().values
+    return logits
+
+
+@pytest.mark.parametrize("mode", ["decode", "prefill"])
+@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@torch.inference_mode()
+def test_topk_wide_rows(mode, top_k):
+    """Wide rows of mixed value patterns, within the rows and widths that the
+    delegate select takes where the device allows. Rows it gives up on (top
+    values clustered at the end, ties, sorted) run the radix path. Prefill
+    row starts are misaligned and decode lengths ragged, and columns past a
+    row's end hold values that must not be picked."""
+    rows, width = 20, 131072
+    starts = torch.zeros(rows, dtype=torch.int32)
+    if mode == "prefill":
+        starts = (torch.arange(rows, dtype=torch.int32) * 5 + 1) % 23
+        ends = width - torch.arange(rows, dtype=torch.int32) * 3
+    else:
+        ends = width - torch.arange(rows, dtype=torch.int32) * 997
+    logits = _wide_row_logits(rows, width, top_k, ends)
+    for row in range(rows):
+        logits[row, int(ends[row]):] = 1e20 if row % 2 == 0 else float("nan")
+    xpu_logits = logits.to(KERNEL_DEVICE)
+    output = torch.full((rows, top_k), -777, dtype=torch.int32,
+                        device=KERNEL_DEVICE)
+    if mode == "prefill":
+        torch.ops._C.top_k_per_row_prefill(xpu_logits,
+                                           starts.to(KERNEL_DEVICE),
+                                           ends.to(KERNEL_DEVICE), output,
+                                           rows, xpu_logits.stride(0),
+                                           xpu_logits.stride(1), top_k)
+    else:
+        torch.ops._C.top_k_per_row_decode(xpu_logits, 1,
+                                          ends.to(KERNEL_DEVICE), output,
+                                          rows, xpu_logits.stride(0),
+                                          xpu_logits.stride(1), top_k)
+    _assert_exact_rows(logits, output, starts, ends, top_k)
+
+
 @torch.inference_mode()
 def test_medium_topk_decode_mtp_reused_output():
     """Adapt vLLM's multi-token length expansion and changed-length replay."""
