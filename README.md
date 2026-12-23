@@ -189,6 +189,50 @@ XPU_SYCL_COMPILER=dpclang pip install --no-build-isolation -e . -v
 
 `XPU_SYCL_COMPILER` defaults to `icx`.
 
+**Xe2 validation image (`Dockerfile.dpclang`)**:
+
+Use the paired compiler and Python 3.12 wheels from
+[Intel's dpclang CI run](https://github.com/intel/torch-xpu-ops/actions/runs/41099398586).
+This run built Torch `2.16.0a0+git9a2d3fd` with dpclang 7.2.0, not the
+standard `2.16.0+xpu` release. From the repository root, use an authenticated
+GitHub CLI to prepare a separate Docker build context:
+
+```bash
+artifacts=$(mktemp -d)
+gh run download 41099398586 -R intel/torch-xpu-ops \
+    -n dpclang -n Torch-XPU-Wheel-5950-41099398586-1-dpclang -D "$artifacts"
+docker build -f Dockerfile.dpclang -t xpu-kernels:dpclang "$artifacts"
+```
+
+Keep both artifact directories together for rebuilds. GitHub lists their
+expiration as January 28, 2027. Only the download step requires GitHub
+authentication; do not pass a token to Docker.
+
+The image includes the compiler, runtime, Xe2 GPU compiler stack, SYCL-TLA,
+and a separate Python environment. Do not install `requirements.txt` over
+the CI wheels. The standard oneAPI `Dockerfile.xpu` is unchanged.
+
+Run the committed checkout on card 1 without reusing host build artifacts.
+`git archive` omits Git metadata, so supply a local package version. The
+image defaults to 32 jobs, full Xe2 chunk-prefill and paged-decode presets,
+and disables Xe3p and oneDNN. `mini` limits test parameters, not the build.
+
+```bash
+git archive HEAD | docker run --rm -i --device=/dev/dri \
+    -v /dev/dri/by-path:/dev/dri/by-path:ro --ipc=host \
+    -e ZE_AFFINITY_MASK=1 -e VLLM_VERSION_OVERRIDE=0.0.0.dev0 \
+    -e XPU_KERNEL_TEST_SCOPE=mini xpu-kernels:dpclang bash -ec '
+        tar -x
+        python setup.py install
+        cp -r tests /tmp/
+        cd /tmp
+        python -c "import torch, vllm_xpu_kernels._vllm_fa2_C; print(torch.__version__, torch.xpu.get_device_name())"
+        python -m pytest -q tests/flash_attn tests/test_activation.py \
+            tests/test_layernorm.py tests/test_topk.py tests/test_moe_sum.py \
+            tests/test_topk_topp_sampler.py
+    '
+```
+
 Per-commit wheel CI uses ccache with a persistent, runner-local Docker volume
 (`wheel-ccache`) and a 50 GB cache limit. Scheduled nightly wheels and manual
 builds with `publish_nightly=true` disable compiler caching. This does not
