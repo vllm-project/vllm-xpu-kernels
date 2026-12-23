@@ -352,18 +352,10 @@ inline PrefillLayout check_prefill(
       {&v, "v"},
       {&raw_g, "raw_g"},
       {&raw_beta, "raw_beta"}};
-  const std::initializer_list<Named> params = {
-      {&a_log, "A_log"},
-      {opt(dt_bias), "dt_bias"},
-      {&cu_seqlens, "cu_seqlens"},
-      {opt(checkpoint_offsets), "checkpoint_offsets"}};
-  check_disjoint(out, "out", {{opt(initial_state), "initial_state"}});
-  check_disjoint(out, "out", params);
   if (final_state.has_value()) {
     check_writable_state(*final_state, shape, "final_state");
     check_disjoint(*final_state, "final_state", inputs);
     check_disjoint(*final_state, "final_state", {{&out, "out"}});
-    check_disjoint(*final_state, "final_state", params);
     TORCH_CHECK(
         !initial_state.has_value() || same_view(*final_state, *initial_state) ||
             !overlaps(*final_state, *initial_state),
@@ -382,7 +374,6 @@ inline PrefillLayout check_prefill(
         {{&out, "out"},
          {opt(initial_state), "initial_state"},
          {opt(final_state), "final_state"}});
-    check_disjoint(*checkpoint_state, "checkpoint_state", params);
     TORCH_CHECK(
         checkpoint_state->size(0) >= num_seqs,
         "checkpoint_state needs one row per sequence");
@@ -391,6 +382,19 @@ inline PrefillLayout check_prefill(
         checkpoint_offsets->dim() == 1 && checkpoint_offsets->is_contiguous() &&
             checkpoint_offsets->size(0) >= num_seqs,
         "checkpoint_offsets must be contiguous with one value per sequence");
+  }
+  check_disjoint(out, "out", {{opt(initial_state), "initial_state"}});
+  const std::initializer_list<Named> params = {
+      {&a_log, "A_log"},
+      {opt(dt_bias), "dt_bias"},
+      {&cu_seqlens, "cu_seqlens"},
+      {opt(checkpoint_offsets), "checkpoint_offsets"}};
+  check_disjoint(out, "out", params);
+  if (final_state.has_value()) {
+    check_disjoint(*final_state, "final_state", params);
+  }
+  if (checkpoint_state.has_value()) {
+    check_disjoint(*checkpoint_state, "checkpoint_state", params);
   }
   return {shape, num_seqs};
 }

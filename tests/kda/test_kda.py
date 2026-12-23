@@ -668,6 +668,14 @@ def _prefill_call(H, D, T, **overrides):
     return args
 
 
+@torch.inference_mode()
+def test_checkpoint_pair_checked_before_overlap():
+    args = _prefill_call(2, 32, 4)
+    args["checkpoint_offsets"] = args["out"].view(torch.int32).flatten()[:1]
+    with pytest.raises(RuntimeError, match="must be given together"):
+        torch.ops._xpu_C.kda_prefill(**args)
+
+
 def _alias_case(bad):
     """Arguments for a call whose written tensor overlaps another argument,
     and the name of the tensor the error must mention."""

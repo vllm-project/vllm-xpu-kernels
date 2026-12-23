@@ -790,3 +790,73 @@ def test_packed_decode_in_a_graph(ref, monkeypatch, cached):
     assert bool(kda._ARANGES) == cached
     torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
     torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
+
+
+@torch.inference_mode()
+def test_single_head_non_canonical_stride(ref):
+    """Contiguous H=1 tensors may carry stride 1 on the size-1 head dim."""
+    H, D, T = 1, 64, 5
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = ref._make(T, H, D,
+                                                         torch.bfloat16)
+
+    def act_view(x):
+        y = x.view(1, T, D, 1).transpose(2, 3)
+        assert y.is_contiguous() and y.stride(2) == 1
+        return y
+
+    def state_view(x):
+        y = x.view(x.shape[0], D, D, 1).permute(0, 3, 1, 2)
+        assert y.is_contiguous() and y.stride(1) == 1
+        return y
+
+    q_v, k_v, v_v, g_v = (act_view(x) for x in (q, k, v, raw_g))
+    cu = torch.tensor([0, T], dtype=torch.int32, device="xpu")
+
+    prefill_init = state_view(torch.randn(1, H, D, D, device="xpu") * 0.1)
+    prefill_out = act_view(torch.empty_like(v))
+    out, final = kda.chunk_kda_with_fused_gate(
+        q_v,
+        k_v,
+        v_v,
+        g_v,
+        raw_beta,
+        A_log,
+        dt_bias,
+        initial_state=prefill_init,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu,
+        out=prefill_out,
+    )
+    ref_out, ref_final, _ = ref.ref_prefill(q, k, v, raw_g, raw_beta, A_log,
+                                            dt_bias, D**-0.5, None, True, cu,
+                                            prefill_init, None)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(final, ref_final, atol=6e-2, rtol=6e-2)
+
+    rec_state = state_view(torch.randn(2, H, D, D, device="xpu") * 0.1)
+    ref_state = rec_state.clone()
+    rec_out = act_view(torch.empty_like(v))
+    ref_rec_out = torch.empty_like(v)
+    indices = torch.tensor([1], dtype=torch.int32, device="xpu")
+    out, state = kda.fused_recurrent_kda(
+        q_v,
+        k_v,
+        v_v,
+        g_v,
+        raw_beta,
+        A_log,
+        dt_bias,
+        None,
+        rec_state,
+        cu,
+        indices,
+        out=rec_out,
+    )
+    ref.ref_recurrent(ref_rec_out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
+                      D**-0.5, None, True, ref_state, cu, indices, None)
+    torch.testing.assert_close(out.float(),
+                               ref_rec_out.float(),
+                               atol=6e-2,
+                               rtol=6e-2)
+    torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)

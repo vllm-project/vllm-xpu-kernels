@@ -83,6 +83,11 @@ constexpr int64_t flash_min_avg_seqlen = 8;
 
 inline bool use_flash_prefill(
     const torch::Tensor& q, const Shape& shape, float lower_bound) {
+  // A contiguous copy can fix pitch, but cannot reduce the 24-bit
+  // block-2D surface height (encoded as tokens - 1).
+  if (shape.tokens > (int64_t{1} << 24)) {
+    return false;
+  }
   static thread_local std::unordered_map<int, bool> bmg;
   const int index = q.device().index();
   auto it = bmg.find(index);
