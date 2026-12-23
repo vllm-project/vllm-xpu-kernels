@@ -1,7 +1,9 @@
 #pragma once
 
-// Chunk-prefill declarations kept free of any kernel headers: the argument
-// struct, the causal tile-shape selection and the dispatch entry point.
+// Declarations shared by the bf16/fp16 (chunk_prefill.hpp) and full-fp8
+// (chunk_prefill_fp8.hpp) chunk-prefill paths. Kept free of any kernel headers
+// so the generated *_fp8_* translation units never pull in the bf16/fp16
+// mainloop/epilogue/kernel/scheduler, and vice versa.
 
 #include <sycl/sycl.hpp>
 #include <cute/tensor.hpp>
@@ -64,6 +66,10 @@ struct chunk_prefill_args_t {
   // per-batch mask: true = prefill, false = decode; nullptr = process all
   void* is_prefill = nullptr;
   int page_stride_elements = 0;
+  // Local mask only: [total_q, 2] key range of each query token, or (-1, -1).
+  const int* bidir_range = nullptr;
+  // Keep the bidirectional ranges inside the sliding window.
+  bool bidir_clamp = false;
 };
 
 template <typename Policy, bool Causal, typename = void>
@@ -84,6 +90,67 @@ struct chunk_policy_dispatch_shapes<
   using ShapeOut = typename Policy::ShapeOut_Causal;
   using SubgroupLayoutQK = typename Policy::SubgroupLayoutQK_Causal;
 };
+
+// Smaller causal tile for short queries, if the policy defines one.
+template <typename Policy, typename = void>
+struct chunk_policy_small_q_shapes {
+  static constexpr bool enabled = false;
+};
+
+template <typename Policy>
+struct chunk_policy_small_q_shapes<
+    Policy,
+    cute::void_t<typename Policy::ShapeQK_CausalSmallQ>> {
+  static constexpr bool enabled = true;
+  using ShapeQK = typename Policy::ShapeQK_CausalSmallQ;
+  using ShapePV = typename Policy::ShapePV_CausalSmallQ;
+  using ShapeOut = typename Policy::ShapeOut_CausalSmallQ;
+  using SubgroupLayoutQK = typename Policy::SubgroupLayoutQK_CausalSmallQ;
+};
+
+// 128-row causal tile, if the policy defines one.
+template <typename Policy, typename = void>
+struct chunk_policy_mid_q_shapes {
+  static constexpr bool enabled = false;
+};
+
+template <typename Policy>
+struct chunk_policy_mid_q_shapes<
+    Policy,
+    cute::void_t<typename Policy::ShapeQK_CausalMidQ>> {
+  static constexpr bool enabled = true;
+  using ShapeQK = typename Policy::ShapeQK_CausalMidQ;
+  using ShapePV = typename Policy::ShapePV_CausalMidQ;
+  using ShapeOut = typename Policy::ShapeOut_CausalMidQ;
+  using SubgroupLayoutQK = typename Policy::SubgroupLayoutQK_CausalMidQ;
+};
+
+// Non-causal tile for long K/V, if the policy defines one.
+template <typename Policy, typename = void>
+struct chunk_policy_long_kv_shapes {
+  static constexpr bool enabled = false;
+};
+
+template <typename Policy>
+struct chunk_policy_long_kv_shapes<
+    Policy,
+    cute::void_t<typename Policy::ShapeQK_LongKV>> {
+  static constexpr bool enabled = true;
+  using ShapeQK = typename Policy::ShapeQK_LongKV;
+  using ShapePV = typename Policy::ShapePV_LongKV;
+  using ShapeOut = typename Policy::ShapeOut_LongKV;
+  using SubgroupLayoutQK = typename Policy::SubgroupLayoutQK_LongKV;
+};
+
+// GQA fusion of the causal tile, if the policy enables it.
+template <typename Policy, typename = void>
+struct chunk_policy_gqa_fusion : std::false_type {};
+
+template <typename Policy>
+struct chunk_policy_gqa_fusion<
+    Policy,
+    cute::void_t<decltype(Policy::GqaFusion)>>
+    : std::bool_constant<Policy::GqaFusion> {};
 
 // bf16/fp16 Q (including fp8 KV-cache); defined in chunk_prefill.hpp.
 template <

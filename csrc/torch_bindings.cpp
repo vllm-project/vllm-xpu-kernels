@@ -361,6 +361,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("xpu_host_unregister(int ptr) -> bool");
   ops.impl("xpu_host_unregister", &xpu_host_unregister);
 
+  // Allocate exactly n_bytes of USM host memory as a uint8 CPU tensor.
+  ops.def("xpu_host_alloc(int n_bytes) -> Tensor");
+  ops.impl("xpu_host_alloc", &xpu_host_alloc);
+
   // Merge attn states
   // Implements section 2.2 of https://www.arxiv.org/pdf/2501.01005
   // can be used to combine partial attention results (in the split-KV case)
@@ -417,6 +421,13 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "                     bool skip_scale=False) -> ()");
   cache_ops.impl("concat_and_cache_mla", torch::kXPU, &concat_and_cache_mla);
 
+  cache_ops.def(
+      "mla_norm_rope_cache(Tensor kv_c, Tensor weight, Tensor(a!) norm_out, "
+      "Tensor(b!) query, Tensor(c!) key, Tensor positions, Tensor cos_sin, "
+      "Tensor(d!) kv_cache, Tensor slot_mapping, float epsilon, "
+      "str cache_dtype) -> ()");
+  cache_ops.impl("mla_norm_rope_cache", torch::kXPU, &mla_norm_rope_cache);
+
   // Gather cache blocks from src_cache to dst.
   cache_ops.def(
       "gather_cache(Tensor src_cache, Tensor! dst, Tensor block_table, "
@@ -445,7 +456,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "                              Tensor? gather_lens,"
       "                              Tensor block_table,"
       "                              int block_size,"
-      "                              int offset) -> ()");
+      "                              int offset,"
+      "                              int bytes_per_token=-1) -> ()");
   cache_ops.impl(
       "dequantize_and_gather_k_cache",
       torch::kXPU,

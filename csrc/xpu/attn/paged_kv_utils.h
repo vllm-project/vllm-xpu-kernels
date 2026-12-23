@@ -3,6 +3,16 @@
 #include <limits>
 #include <torch/all.h>
 
+// KV tokens per XE3 decode tile (TileShapeQK's KV extent) for a paged-KV block
+// size, or 0 if unsupported. Shared by the XE3 decode dispatcher and the XE3
+// speculative-decode heuristics; multiples of 128 also use the 64-token tile
+// (see dispatch_by_page_size). The XE2 dispatcher additionally runs any other
+// multiple of 16 on the 16-token tile.
+constexpr int get_paged_decode_kv_tile(int64_t block_size) {
+  if (block_size == 16 || block_size == 32) return static_cast<int>(block_size);
+  return (block_size > 0 && block_size % 64 == 0) ? 64 : 0;
+}
+
 // Normalize the physical page stride to sequence-position units. For a regular
 // contiguous layout [num_blocks, block_size, num_heads, head_size], this equals
 // block_size. For interleaved or cross-layer layouts, it includes the physical

@@ -79,9 +79,8 @@ set(ONEDNN_GIT_REPO
     "https://github.com/uxlfoundation/oneDNN.git"
     CACHE STRING "oneDNN git repository URL")
 
-# v3.14.2
 set(ONEDNN_GIT_TAG
-    "4db284662a37cf46401655b5ee99391d9de52c00"
+    "v3.15"
     CACHE STRING "oneDNN git commit hash or tag")
 # ARCHITECTURE OPTIONS
 option(VLLM_XPU_ENABLE_XE2 "Enable XE2 architecture kernels" ON)
@@ -684,6 +683,9 @@ endfunction()
 
 add_xe3_companion_library(quant_asm_xe_3 BASIC_KERNELS_ENABLED
                           "csrc/quant_asm_entry.cpp" VLLM_XPU_ENABLE_XE3=1)
+if(TARGET quant_asm_xe_3)
+  target_sources(quant_asm_xe_3 PRIVATE "csrc/hy4_mla_norm_rope_cache.cpp")
+endif()
 
 add_xe3_companion_library(
   inv_rope_asm_xe_3 XPU_SPECIFIC_KERNELS_ENABLED
@@ -715,9 +717,15 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/tensor_utils.cpp"
       "csrc/utils/mem_cpy.cpp"
       "csrc/utils/host_register.cpp"
+      "csrc/utils/host_alloc.cpp"
       "csrc/utils/mem_info.cpp"
       "csrc/topk_per_row.cpp"
       "csrc/ngram_embedding_kernels.cpp")
+  # mla_norm_rope_cache lives in the Xe3 companion when it is built; otherwise
+  # _C carries the portable copy so the op stays resolvable.
+  if(NOT TARGET quant_asm_xe_3)
+    list(APPEND VLLM_EXT_SRC "csrc/hy4_mla_norm_rope_cache.cpp")
+  endif()
   include_directories("/usr/include")
 
   define_gpu_extension_target(
@@ -805,6 +813,7 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
       "csrc/xpu/sycl/deepseek_inv_rope_fp8_quant.cpp"
       "csrc/xpu/inv_rope_dispatch.cpp"
       "csrc/xpu/sycl/deepseek_fused_indexer_q_rope_fp8.cpp"
+      "csrc/xpu/sycl/deepseek_fused_indexer_qk_rope_fp8_cache.cpp"
       "csrc/xpu/sycl/deepseek_fused_indexer_q_rope_mxfp4.cpp"
       "csrc/xpu/sycl/fused_input_norm.cpp"
       "csrc/xpu/sycl/fused_kv_compress_norm_rope_insert_sparse_attn.cpp"

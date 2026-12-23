@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import functools
 import os
 import sys
 from typing import Optional
@@ -55,6 +56,124 @@ except ValueError:
     _SPEC_DECODE_MAX_QLEN = 16
 
 
+# Packed variant: instead of expanding each (sequence, position) pair into its
+# own pseudo-sequence (which streams the same KV cache q_len times), fold the
+# q_len positions into the GQA head-group rows of a single decode query per
+# sequence. The kernel then applies the per-position causal limit itself, so
+# KV is read once per sequence. Set VLLM_XPU_SPEC_DECODE_PACKED=0 to use the
+# expanded variant.
+_SPEC_DECODE_PACKED = os.environ.get("VLLM_XPU_SPEC_DECODE_PACKED",
+                                     "1") not in ("0", "false", "False")
+
+
+def _is_env_enabled(env_name: str, default: str = "0") -> bool:
+    value = os.environ.get(env_name, default).strip().upper()
+    return value in ("1", "ON", "TRUE", "YES", "Y")
+
+
+@functools.cache
+def _spec_decode_packed_supported(device_index: int) -> bool:
+    """Packed spec decode (spec_q_len > 1) only exists in the XE3 paged
+    decode kernel, which the dispatcher uses on CRI / NVL_P only (or on any
+    device with FORCE_XE3P_KERNEL set)."""
+    if _is_env_enabled("FORCE_XE3P_KERNEL"):
+        return True
+    try:
+        from . import _xpu_C  # noqa: F401
+        return bool(
+            torch.ops._xpu_C.is_cri(device_index)
+            or torch.ops._xpu_C.is_nvl_p(device_index))
+    except (ImportError, AttributeError, RuntimeError):
+        return False
+
+
+def _spec_decode_packed_varlen_fwd(q,
+                                   k,
+                                   v,
+                                   out,
+                                   batch,
+                                   q_len,
+                                   seqused_k,
+                                   block_table,
+                                   max_seqlen_k,
+                                   k_descale,
+                                   v_descale,
+                                   softmax_scale,
+                                   s_aux,
+                                   softcap,
+                                   q_descale=None,
+                                   split_seq_major=False,
+                                   cu_seqlens_q=None):
+    """Packed speculative decode: one decode query row-group per sequence.
+
+    Passes native ``q [total_q, Hq, D]``, ``out [total_q, Hq, Dv]``,
+    ``cu_seqlens_q [batch + 1]``, and ``s_aux [Hq]`` directly to XE3 paged
+    decode with ``max_seqlen_q == spec_q_len == q_len``. The kernel reads
+    each sequence's actual query length ``q_len_b = cu_seqlens_q[i + 1] -
+    cu_seqlens_q[i]`` directly on device and masks position ``j < q_len_b`` to
+    the first ``seqused_k[i] - (q_len_b - 1 - j)`` keys, so both uniform and
+    ragged / graph-padded verify batches run without host sync. Where native
+    addressing is slower than packing (see ``native_spec_decode_wins`` in
+    flash_api.cpp), varlen_fwd packs Q and unpacks the output on device.
+    """
+    if cu_seqlens_q is None:
+        cu_seqlens_q = torch.arange(0,
+                                    (batch + 1) * q_len,
+                                    q_len,
+                                    dtype=torch.int32,
+                                    device=q.device)
+    need_out_copy = out is not None and out.stride(-1) != 1
+    # .contiguous() copies out, so the copy back keeps its padded tail rows.
+    out_arg = out.contiguous() if need_out_copy else out
+
+    out_res, _ = torch.ops._vllm_fa2_C.varlen_fwd(
+        q,
+        k,
+        v,
+        out_arg,
+        cu_seqlens_q,
+        cu_seqlens_q,  # unused when paged; satisfies int32/device check
+        seqused_k,
+        None,
+        block_table,
+        None,  # alibi_slopes
+        q_len,  # max_seqlen_q == spec_q_len enables native unpacked spec-Q
+        max_seqlen_k,
+        0.0,  # dropout_p
+        q_descale,
+        k_descale,
+        v_descale,
+        softmax_scale,
+        s_aux,
+        False,  # zero_tensors
+        False,  # causal: per-position limit applied via spec_q_len
+        -1,
+        -1,
+        softcap,
+        False,  # return_softmax
+        None,  # gen
+        None,  # num_splits
+        False,  # is_mix_batch
+        None,  # splits_per_seq
+        None,  # work_list
+        None,  # dynamic_causal
+        None,  # bidir_range
+        False,  # bidir_clamp
+        q_len,  # spec_q_len
+        0,  # num_sink_tokens
+        split_seq_major,
+    )
+    if out is None:
+        # Graph-padded tail rows are left unwritten; zero them in our output.
+        is_padding = (torch.arange(q.shape[0], device=q.device)
+                      >= cu_seqlens_q[-1])
+        out_res.masked_fill_(is_padding.view(-1, 1, 1), 0)
+    if need_out_copy:
+        out.copy_(out_res)
+        return out
+    return out_res
+
+
 def _spec_decode_varlen_fwd(
     q,
     k,
@@ -70,27 +189,68 @@ def _spec_decode_varlen_fwd(
     s_aux,
     window_size,
     softcap,
+    q_descale=None,
+    split_seq_major=False,
+    max_seqlen_q=None,
+    uniform_q_len=False,
 ):
-    """Decode causal query rows, including empty requests and query padding."""
+    """Run the split-K decode kernel once for a speculative-decode batch.
+
+    Reads per-request query lengths from device ``cu_seqlens_q`` (no host
+    sync), so both uniform and ragged / FULL-XPU-graph-padded verify batches
+    work safely without assuming ``q_len == q.shape[0] // batch``.
+    ``uniform_q_len`` is accepted for callers that know the batch is uniform;
+    both paths compute the same metadata on device either way.
+    """
     batch = cu_seqlens_q.numel() - 1
     total = q.shape[0]
+    q_len = max_seqlen_q if max_seqlen_q is not None else (total // batch)
 
-    # One decode query per (sequence, position) pair; the row order already
-    # matches q, so the output needs no reordering.
-    cu_seqlens_q_spec = torch.arange(total + 1,
-                                     dtype=torch.int32,
-                                     device=q.device)
-    dummy_cu_seqlens_k = torch.zeros_like(cu_seqlens_q_spec)
-    positions = cu_seqlens_q_spec[:-1]
-    request_ids = torch.searchsorted(cu_seqlens_q[1:], positions,
-                                    right=True).clamp_(max=batch - 1)
-    query_ends = cu_seqlens_q[1:].index_select(0, request_ids)
-    is_padding = positions >= cu_seqlens_q[-1]
-    seqused_k_spec = (seqused_k.index_select(0, request_ids) -
-                     (query_ends - positions - 1)).clamp_(min=1).to(torch.int32)
-    seqused_k_spec.masked_fill_(is_padding, 1)
-    block_table_spec = block_table.index_select(0, request_ids)
-    block_table_spec.masked_fill_(is_padding[:, None], 0)
+    num_heads_q, head_size = q.shape[1], q.shape[2]
+    num_heads_kv = k.shape[2]
+    device_index = (q.device.index if q.device.index is not None else
+                    torch.xpu.current_device())
+    if (_SPEC_DECODE_PACKED and window_size[0] == -1
+            and window_size[1] == -1 and head_size <= 512
+            and num_heads_q % num_heads_kv == 0
+            and _spec_decode_packed_supported(device_index)):
+        try:
+            return _spec_decode_packed_varlen_fwd(
+                q,
+                k,
+                v,
+                out,
+                batch,
+                q_len,
+                seqused_k,
+                block_table,
+                max_seqlen_k,
+                k_descale,
+                v_descale,
+                softmax_scale,
+                s_aux,
+                softcap,
+                q_descale,
+                split_seq_major,
+                cu_seqlens_q=cu_seqlens_q,
+            )
+        except RuntimeError as e:
+            # The packed head group (q_len x GQA ratio) may lack a compiled
+            # decode config; the expanded variant below may still have one.
+            if "not compiled" not in str(e):
+                raise
+
+    # One decode query per token; the row order already matches q, so the
+    # output needs no reordering. Token t of request b sees seqused_k[b] -
+    # (cu_seqlens_q[b + 1] - 1 - t) keys; graph-padded tokens see none. One
+    # kernel derives this from device cu_seqlens_q (no host sync, XPU-graph
+    # safe) for uniform and ragged batches alike.
+    if block_table.stride(-1) != 1:
+        block_table = block_table.contiguous()
+    cu_seqlens_q_spec, seqused_k_spec, block_table_spec = (
+        torch.ops._vllm_fa2_C.spec_decode_expand_meta(
+            cu_seqlens_q, seqused_k.to(torch.int32).contiguous(),
+            block_table.to(torch.int32), total))
 
     out, _ = torch.ops._vllm_fa2_C.varlen_fwd(
         q,
@@ -98,7 +258,7 @@ def _spec_decode_varlen_fwd(
         v,
         out,
         cu_seqlens_q_spec,
-        dummy_cu_seqlens_k,
+        cu_seqlens_q_spec,  # unused when paged; satisfies int32/device check
         seqused_k_spec,
         None,
         block_table_spec,
@@ -106,7 +266,7 @@ def _spec_decode_varlen_fwd(
         1,  # max_seqlen_q
         max_seqlen_k,
         0.0,  # dropout_p
-        None,  # q_scale
+        q_descale,
         k_descale,
         v_descale,
         softmax_scale,
@@ -122,8 +282,18 @@ def _spec_decode_varlen_fwd(
         False,  # is_mix_batch
         None,  # splits_per_seq
         None,  # work_list
+        None,  # dynamic_causal
+        None,  # bidir_range
+        False,  # bidir_clamp
+        1,  # spec_q_len
+        0,  # num_sink_tokens
+        split_seq_major,
     )
-    return out.masked_fill_(is_padding[:, None, None], 0)
+    # A row without visible keys (graph padding past cu_seqlens_q[-1], or a
+    # request whose kv_len is below its q_len) attends to no value, so its
+    # output is zero. XE2's single-split decode skips such rows instead of
+    # writing them.
+    return out.masked_fill_((seqused_k_spec == 0).view(-1, 1, 1), 0)
 
 
 def maybe_contiguous(x):
@@ -172,10 +342,11 @@ def _kv_tile_from_block_size(block_size: int) -> int:
     return 16
 
 
-def _min_blocks_for_split(kv_tile: int) -> int:
+def _min_blocks_for_split(kv_tile: int, tuned_cri: bool = False) -> int:
     # Mirror of XeFMHAFwdSplitKVKernel::kMinBlocksForSplit /
-    # ReduceSplitK::kMinBlocksForSplit. Below this threshold a sequence is
-    # processed as a single split for numerical stability.
+    # paged_decode_tuning::kMinTilesForSplit (4 on tuned 64-token CRI tiles).
+    if tuned_cri and kv_tile == 64:
+        return 4
     return 32 if kv_tile <= 64 else 128
 
 
@@ -185,6 +356,9 @@ def _infer_num_xe_cores(device: torch.device) -> int:
         props = torch.xpu.get_device_properties(device)
     except Exception:
         return 20
+    subslice_count = getattr(props, "gpu_subslice_count", None)
+    if subslice_count is not None and int(subslice_count) > 0:
+        return int(subslice_count)
     slices = (getattr(props, "gpu_slices", None)
               or getattr(props, "num_slices", None)
               or getattr(props, "slices", None))
@@ -203,6 +377,8 @@ def build_decode_split_plan(
     num_xe_cores: int,
     num_heads_kv: int,
     window_size_left: int = -1,
+    head_size: int = 128,
+    head_major: bool = False,
 ):
     """Produce (splits_per_seq, work_list) for the compact-grid decode kernel.
 
@@ -221,7 +397,8 @@ def build_decode_split_plan(
 
     Returns
     -------
-    splits_per_seq  : int32 cpu tensor [batch], splits[i] >= 1.
+    splits_per_seq  : int32 cpu tensor [batch], 0 for empty rows (kv <= 0)
+                      and >= 1 otherwise.
     work_list       : int32 cpu tensor [total_wgs, 4] of
                       (seq_idx, kv_tile_start, kv_tile_count, split_idx).
 
@@ -229,7 +406,8 @@ def build_decode_split_plan(
     ----------
     - sum(splits_per_seq) == work_list.size(0) == total_wgs
     - For every emitted work item, kv_tile_count >= 1
-    - For each seq, the work items partition [0, kv_tiles) exactly once
+    - Empty rows (kv_lens[i] <= 0) get splits_per_seq[i] == 0 and no work items
+    - For each non-empty seq, the work items partition [0, kv_tiles) once
     - splits_per_seq[i] <= num_kv_splits (so Oaccum/softmax_lse_accum
       buffer indexing is safe)
     - splits_per_seq[i] folds in {single-split heuristic, balanced
@@ -245,6 +423,8 @@ def build_decode_split_plan(
     # (kv_len - 1 - W) / kv_tile unreachable. work_list tile indices are
     # relative to k_block0, matching `kv_split_offset = k_block0 + tile_start`.
     def _windowed_tiles(kv: int) -> int:
+        if kv <= 0:
+            return 0
         total = (kv + kv_tile - 1) // kv_tile
         if window_size_left >= 0:
             k_block0 = max(kv - 1 - window_size_left, 0) // kv_tile
@@ -254,32 +434,67 @@ def build_decode_split_plan(
     tiles_per_seq = [_windowed_tiles(kv) for kv in kv_lens_list]
     total_tiles = sum(tiles_per_seq)
 
-    # Target: ~2x oversubscription of Xe cores per kv head, minimum 4 tiles
-    # per WG so split-K overhead stays amortized.
-    min_wgs = max(1, num_xe_cores * 2 // max(1, num_heads_kv))
+    # Target: on 32-core CRI tuned buckets ((96, 128] and (192, 256] at
+    # kv_tile == 64), head_size <= 128 (or dense head-major caches with
+    # num_heads_kv > 2) scales to 4 streams per Xe core; head-major with
+    # num_heads_kv <= 2 targets 2 streams per Xe core to avoid D=256 split-K
+    # reduction overhead; strided/packed head_size > 128 caps target streams at
+    # ~1.25x Xe cores to avoid DRAM tRAS bank thrashing.
+    tuned_cri = (num_xe_cores >= 32 and kv_tile == 64
+                 and ((96 < head_size <= 128) or (192 < head_size <= 256)))
+    if tuned_cri:
+        if head_size <= 128 or (head_major and num_heads_kv > 2):
+            target_streams = num_xe_cores * 4
+        elif head_major:
+            target_streams = num_xe_cores * 2
+        else:
+            target_streams = (num_xe_cores * 5) // 4
+    else:
+        target_streams = num_xe_cores * 2
+    min_wgs = max(1, target_streams // max(1, num_heads_kv))
     target_tiles_per_wg = max(4, total_tiles // min_wgs)
 
     # Mirror of the kernel's is_single_split heuristic: avoid split-reduce
     # for short sequences (numerical stability + overhead).
-    min_blocks_for_split = _min_blocks_for_split(kv_tile)
+    min_blocks_for_split = _min_blocks_for_split(kv_tile, tuned_cri=tuned_cri)
 
-    splits_per_seq = []
+    def _plan_splits(target: int):
+        splits = [
+            0 if n <= 0 else (1 if (n <= target or n < min_blocks_for_split
+                                    or num_kv_splits <= 1) else min(
+                                        (n + target - 1) // target,
+                                        num_kv_splits, n))
+            for n in tiles_per_seq
+        ]
+        max_load = max(
+            ((n + s - 1) // s for n, s in zip(tiles_per_seq, splits) if s > 0),
+            default=0,
+        )
+        return splits, sum(splits), max_load
+
+    splits_per_seq, base_wgs, base_max_load = _plan_splits(target_tiles_per_wg)
+
+    # Tighten target_tiles_per_wg to the longest sequence's post-split load so
+    # slightly shorter sequences do not stay unsplit as stragglers, gated on a
+    # strict drop in wgs * (max_load + 2) so lone outliers cannot double the
+    # grid (invariant on uniform batches).
+    if tiles_per_seq and num_kv_splits > 1:
+        max_i = max(range(len(tiles_per_seq)), key=tiles_per_seq.__getitem__)
+        max_tiles, max_splits = tiles_per_seq[max_i], splits_per_seq[max_i]
+        if max_splits > 1:
+            tight_target = max(4, (max_tiles + max_splits - 1) // max_splits)
+            if tight_target < target_tiles_per_wg:
+                t_splits, t_wgs, t_max = _plan_splits(tight_target)
+                if t_wgs * (t_max + 2) < base_wgs * (base_max_load + 2):
+                    splits_per_seq = t_splits
+
     work_items = []
-    for i, n_tiles in enumerate(tiles_per_seq):
-        if (n_tiles <= target_tiles_per_wg
-                or n_tiles < min_blocks_for_split
-                or num_kv_splits <= 1):
-            n_splits = 1
-        else:
-            n_splits = ((n_tiles + target_tiles_per_wg - 1)
-                        // target_tiles_per_wg)
-            # Cap to the static buffer dim AND to n_tiles, so every emitted
-            # work item has kv_tile_count >= 1.
-            n_splits = min(n_splits, num_kv_splits, n_tiles)
-        splits_per_seq.append(n_splits)
-
+    for i, (n_tiles, n_splits) in enumerate(zip(tiles_per_seq,
+                                                splits_per_seq)):
+        if n_splits <= 0:
+            continue
         # Even partitioning: first `rem` splits get base+1 tiles, the rest
-        # get base. Guarantees count >= 1 since n_splits <= n_tiles.
+        # get base. Guarantees count >= 1 since 1 <= n_splits <= n_tiles.
         base, rem = divmod(n_tiles, n_splits)
         start = 0
         for s in range(n_splits):
@@ -288,8 +503,77 @@ def build_decode_split_plan(
             start += count
 
     splits_t = torch.tensor(splits_per_seq, dtype=torch.int32)
-    work_t = torch.tensor(work_items, dtype=torch.int32)
+    work_t = torch.tensor(work_items, dtype=torch.int32).reshape(-1, 4)
     return splits_t, work_t
+
+
+def is_head_major_kv_cache(k: torch.Tensor, v: torch.Tensor) -> bool:
+    """Return True when paged K/V views ``[B, N, Hkv, D]`` store each KV head's
+    page contiguously (e.g. ``lb2hnc``, ``2lbhnc``, ``lbhnc``, or ``lbhn2c``)
+    rather than striding tokens across KV heads (token-major NHD)."""
+    if k.ndim != 4 or v.ndim != 4:
+        return False
+    return ((k.stride(1) == k.size(-1) and v.stride(1) == v.size(-1))
+            or (k.stride(2) > k.stride(1) and v.stride(2) > v.stride(1)))
+
+
+def select_kv_cache_layout(
+    *,
+    is_fp8: bool,
+    num_kv_heads: int,
+    block_size: int,
+    head_size: int = 128,
+    head_size_v: Optional[int] = None,
+    use_mla: bool = False,
+    has_speculative_decode: bool = False,
+) -> str:
+    """Select the preferred physical KV cache layout for XE3 paged decode.
+
+    Returns one of:
+      - ``"lbhn2c"``: head-major packed ``[L, B, Hkv, N, 2 * D]``
+        (``KVCacheLayout.LBHNC`` with default ``num_head_slots``)
+      - ``"lb2hnc"``: head-major separate-plane ``[L, B, 2 * Hkv, N, D]``
+        (``KVCacheLayout.LBHNC`` with ``num_head_slots = 2 * num_kv_heads``)
+      - ``"nhd_packed"``: token-major packed ``[L, B, N, Hkv, 2 * D]``
+        (``KVCacheLayout.LBNHC``, default)
+
+    Selection is governed by ``packed_row_bytes = 2 * head_size * elem_bytes``
+    relative to the 512 B ``kPackedKVPrefetch`` threshold (for symmetric
+    non-MLA caches with ``num_kv_heads >= 2``, ``block_size in (32, 64)``, and
+    ``packed_row_bytes <= 512``; all other cases default to ``"nhd_packed"``):
+      - FP8 KV (1 B/elem):
+        * ``packed_row_bytes == 512`` (``head_size == 256``) without
+          speculative decoding: ``"lbhn2c"`` (512 B packed [K, V] rows match
+          full DRAM/L2 burst width with ``kPackedKVPrefetch``).
+        * Remaining FP8 cases with ``packed_row_bytes <= 512`` (``D < 256``
+          such as ``D <= 128``, or speculative decoding where multi-Q-tile
+          ``Q*K`` extends packed V L1 lifetime): ``"lb2hnc"``.
+      - 16-bit KV (BF16/FP16, 2 B/elem):
+        * ``packed_row_bytes <= 512`` (``D <= 128``) and token-major stride
+          ``num_kv_heads * packed_row_bytes > 1024`` (e.g. ``D=128`` with
+          ``Hkv >= 4``): ``"lbhn2c"``.
+        * Token-major stride <= 1 KiB (or ``packed_row_bytes > 512``, e.g.
+          ``D=256`` where ``kPackedKVPrefetch`` is disabled): ``"nhd_packed"``.
+    """
+    if head_size_v is None:
+        head_size_v = head_size
+    if (use_mla or head_size <= 0 or head_size != head_size_v
+            or num_kv_heads < 2 or block_size not in (32, 64)):
+        return "nhd_packed"
+
+    elem_bytes = 1 if is_fp8 else 2
+    packed_row_bytes = 2 * head_size * elem_bytes
+    if packed_row_bytes > 512:
+        return "nhd_packed"
+
+    if is_fp8:
+        if packed_row_bytes == 512 and not has_speculative_decode:
+            return "lbhn2c"
+        return "lb2hnc"
+
+    if num_kv_heads * packed_row_bytes > 1024:
+        return "lbhn2c"
+    return "nhd_packed"
 
 
 # Backward-compat shim: previously this returned only splits_per_seq.
@@ -325,6 +609,7 @@ def ref_paged_attn(query: torch.Tensor,
                    is_fp8_query: bool = False,
                    dtype: torch.dtype = torch.bfloat16,
                    return_softmax_lse: bool = False,
+                   num_sink_tokens: int = 0,
                    bidir_range: Optional[torch.Tensor] = None,
                    bidir_clamp: bool = False):
     num_seqs = len(query_lens)
@@ -372,6 +657,7 @@ def ref_paged_attn(query: torch.Tensor,
         attn = torch.einsum("qhd,khd->hqk", q, k).float()
         empty_mask = torch.ones(query_len, kv_len).to(attn.device)
         mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
+        # A query inside a bidirectional range also sees every key of the range.
         bidir_keep = None
         if bidir_range is not None:
             ranges = bidir_range[start_idx:start_idx + query_len].to(
@@ -396,6 +682,8 @@ def ref_paged_attn(query: torch.Tensor,
             mask_left = torch.triu(empty_mask,
                                    diagonal=kv_len - query_len -
                                    window_size_left).bool().logical_not()
+            # Attention-sink tokens stay visible left of the window.
+            mask_left[:, :num_sink_tokens] = False
             if bidir_keep is None:
                 mask_local = mask_right | mask_left
             elif bidir_clamp:
@@ -468,6 +756,11 @@ def flash_attn_varlen_func(
     dynamic_causal: Optional[torch.Tensor] = None,
     bidir_range: Optional[torch.Tensor] = None,
     bidir_clamp: bool = False,
+    split_seq_major: bool = False,
+    num_decodes: Optional[int] = None,
+    num_decode_tokens: Optional[int] = None,
+    num_sink_tokens: int = 0,
+    uniform_q_len: Optional[bool] = None,
 ):
     """
     FlashAttention interface for variable-length sequences, with optional
@@ -484,6 +777,11 @@ def flash_attn_varlen_func(
         host_kv_lens: Optional host-side per-seq KV lengths. If provided,
             this function converts them to an int32 device tensor and uses
             it as seqused_k.
+        num_decodes / num_decode_tokens: Optional host-side counts for a
+            mixed batch whose first ``num_decodes`` sequences are uniform
+            spec decodes (``num_decode_tokens / num_decodes`` tokens each,
+            the rest prefills). The decode part then takes the spec-decode
+            path and only the prefills go through chunk prefill.
         block_table: Optional block table for paged KV cache.
         num_splits: Backend-specific split parameter (non-KV specific),
             typically used to control work partitioning in some FA versions.
@@ -494,11 +792,37 @@ def flash_attn_varlen_func(
         dynamic_causal: Optional int32 tensor with one entry per sequence.
             Nonzero entries use causal masking and zero entries use
             bidirectional attention. When provided, it overrides ``causal``.
-        bidir_range: Optional int32 ``[num_query_tokens, 2]`` tensor.
-            Row i holds the absolute inclusive key range containing query
-            token i, or ``(-1, -1)``. Queries in a range attend to every
-            key in that range.
-        bidir_clamp: Keep ranges inside the sliding window.
+        bidir_range: Optional int32 ``[num_query_tokens, 2]`` tensor, such as
+            vLLM's ``mm_prefix_query_range_tensor``. Row ``i`` holds the
+            absolute inclusive key range ``[start, end]`` (e.g. an image of a
+            multimodal prefix-LM) containing query token ``i``, or
+            ``(-1, -1)``. Such queries also attend to every key of their
+            range. Requires ``causal=True`` and no ``num_sink_tokens``; the
+            spec-decode fast path is skipped.
+        bidir_clamp: Keep the ranges inside the sliding window (Gemma 4)
+            instead of letting them extend it.
+        split_seq_major: Paged decode with KV splits only. Order the split
+            grid sequence-major (all splits of a sequence adjacent) instead of
+            split-major. Useful when the batch is padded with empty sequences
+            (e.g. CUDA-graph padding) so the active work-groups stay
+            contiguous. Has no effect when there is a single split or a
+            work list is used. Also forwarded to the speculative-decode
+            fast path. XE3P (CRI / NVL_P) paged decode kernel only; on other
+            devices it is ignored with a one-time warning.
+        num_sink_tokens: StreamingLLM attention-sink tokens. With a sliding
+            window (``window_size``), the first ``num_sink_tokens`` KV
+            positions of every sequence stay visible in addition to the
+            window; positions in both are counted once. Ignored without a
+            window. Independent of ``s_aux`` (a learned per-head sink logit),
+            and both can be combined. Only supported for paged decode
+            (``max_seqlen_q == 1``) on XE3.
+        uniform_q_len: Optional hint indicating whether every request in the
+            batch is guaranteed to have the same query length equal to
+            ``max_seqlen_q`` (with ``q.shape[0] == batch * max_seqlen_q``).
+            Speculative decode reads per-request query lengths directly from
+            device ``cu_seqlens_q`` without host sync either way, so ragged or
+            graph-padded verify batches never depend on ``q.shape[0] //
+            batch``.
     """
     if host_kv_lens is not None:
         if seqused_k is not None:
@@ -514,6 +838,9 @@ def flash_attn_varlen_func(
         "when enable block_table, seqused_k is needed"
     assert block_table is not None or cu_seqlens_k is not None, \
         "when block_table is disabled, cu_seqlens_k is needed"
+
+    if num_sink_tokens < 0:
+        raise ValueError("num_sink_tokens must be >= 0")
 
     if bidir_range is not None:
         if not causal:
@@ -536,9 +863,11 @@ def flash_attn_varlen_func(
         real_window_size = (window_size[0], window_size[1])
     if (dynamic_causal is not None and real_window_size[1] == 0):
         real_window_size = (real_window_size[0], real_window_size[0])
+    # Like varlen_fwd: without a sliding window every token is visible, so
+    # sinks are a no-op and must not disable spec decode or split planning.
+    if real_window_size == (-1, -1):
+        num_sink_tokens = 0
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-
-    dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
 
     if fa_version == 2:
         if num_splits > 1:
@@ -552,6 +881,66 @@ def flash_attn_varlen_func(
             raise NotImplementedError(
                 "FA2 only supports both KV cache descaled")
 
+        batch = cu_seqlens_q.numel() - 1
+        # Speculative-decoding fast path conditions.
+        # TODO: We could also support the case where q_descale is not None.
+        spec_eligible = (block_table is not None and causal
+                         and dynamic_causal is None and bidir_range is None
+                         and num_sink_tokens == 0 and not return_softmax_lse
+                         and softcap == 0.0 and alibi_slopes is None
+                         and q_v is None and q_descale is None
+                         and scheduler_metadata is None
+                         and seqused_k is not None)
+        # Mixed batch (e.g. 1 prefill + 3 spec decodes): the caller orders
+        # decodes first and passes host-side counts, so the uniform decode
+        # head of the batch can take the spec-decode path below while the
+        # remaining sequences go through chunk prefill. No device sync.
+        if (spec_eligible and num_decodes is not None
+                and num_decode_tokens is not None
+                and 0 < num_decodes < batch
+                and num_decode_tokens % num_decodes == 0
+                and 1 < num_decode_tokens // num_decodes
+                <= _SPEC_DECODE_MAX_QLEN):
+            dec_seqs, dec_tokens = num_decodes, num_decode_tokens
+            if out is None:
+                # Contiguous rows with V's head size (MLA's V is narrower).
+                out = torch.empty(
+                    (q.shape[0], q.shape[1], v.shape[-1]),
+                    dtype=torch.half if q.element_size() == 1 else q.dtype,
+                    device=q.device)
+            common = dict(dropout_p=dropout_p, softmax_scale=softmax_scale,
+                          causal=causal, window_size=window_size,
+                          softcap=softcap, q_descale=q_descale,
+                          k_descale=k_descale, v_descale=v_descale,
+                          fa_version=fa_version, s_aux=s_aux)
+            flash_attn_varlen_func(q[:dec_tokens],
+                                   k,
+                                   v,
+                                   dec_tokens // dec_seqs,
+                                   cu_seqlens_q[:dec_seqs + 1],
+                                   max_seqlen_k,
+                                   seqused_k=seqused_k[:dec_seqs],
+                                   block_table=block_table[:dec_seqs],
+                                   out=out[:dec_tokens],
+                                   split_seq_major=split_seq_major,
+                                   uniform_q_len=True,
+                                   **common)
+            # seqused_k already holds any host_kv_lens; pass only one of them.
+            flash_attn_varlen_func(
+                q[dec_tokens:],
+                k,
+                v,
+                max_seqlen_q,
+                cu_seqlens_q[dec_seqs:] - dec_tokens,
+                max_seqlen_k,
+                seqused_k=seqused_k[dec_seqs:],
+                block_table=block_table[dec_seqs:],
+                out=out[dec_tokens:],
+                num_splits_kv=num_splits_kv,
+                is_mix_batch=is_mix_batch,
+                **common)
+            return out
+
         # Compute per-seq splits and work_list on host, upload to device.
         # Only enable for decode (max_seqlen_q == 1) with paged KV cache,
         # multi-seq batches, and global num_splits_kv > 1.
@@ -559,7 +948,7 @@ def flash_attn_varlen_func(
         work_list_dev = None
         if (block_table is not None and host_kv_lens is not None
                 and num_splits_kv is not None and num_splits_kv > 1
-                and max_seqlen_q == 1):
+                and max_seqlen_q == 1 and num_sink_tokens == 0):
             block_size = k.size(1)
             kv_tile = _kv_tile_from_block_size(block_size)
             num_xe_cores = _infer_num_xe_cores(q.device)
@@ -578,6 +967,8 @@ def flash_attn_varlen_func(
                 num_xe_cores=num_xe_cores,
                 num_heads_kv=num_heads_kv,
                 window_size_left=eff_window_left,
+                head_size=q.size(-1),
+                head_major=is_head_major_kv_cache(k, v),
             )
             if work_list_cpu.numel() > 0:
                 splits_per_seq_dev = splits_cpu.to(
@@ -589,16 +980,10 @@ def flash_attn_varlen_func(
             # Speculative-decoding fast path: redirect small, causal,
             # paged query batches to the split-K decode kernel. See the
             # comment on _SPEC_DECODE_MAX_QLEN above for the rationale.
-            batch = cu_seqlens_q.numel() - 1
-            # TODO: We could also support the case where q_descale is not None.
-            if (block_table is not None and causal and dynamic_causal is None
-                    and bidir_range is None
-                    and not return_softmax_lse and softcap == 0.0
-                    and alibi_slopes is None and q_v is None
-                    and q_descale is None and scheduler_metadata is None
-                    and seqused_k is not None
-                    and 1 < max_seqlen_q <= _SPEC_DECODE_MAX_QLEN
-                    and batch > 0 and q.shape[0] > 0):
+            if (spec_eligible and batch > 0 and q.shape[0] > 0
+                    and 1 < max_seqlen_q <= _SPEC_DECODE_MAX_QLEN):
+                is_uniform = (uniform_q_len is True
+                              and q.shape[0] == batch * max_seqlen_q)
                 return _spec_decode_varlen_fwd(
                     q,
                     k,
@@ -614,6 +999,10 @@ def flash_attn_varlen_func(
                     s_aux,
                     real_window_size,
                     softcap,
+                    q_descale,
+                    split_seq_major=split_seq_major,
+                    max_seqlen_q=max_seqlen_q,
+                    uniform_q_len=is_uniform,
                 )
 
             out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
@@ -622,9 +1011,9 @@ def flash_attn_varlen_func(
                 v,
                 out,
                 cu_seqlens_q,
-                # cu_seqlens_k not used since we use seqused_k, but
-                # flash_api.cpp still wants it so we pass all zeros
-                dummy_cu_seqlens_k if cu_seqlens_k is None else cu_seqlens_k,
+                # cu_seqlens_k is unused when seqused_k/block_table is given;
+                # reuse cu_seqlens_q to satisfy the int32/device check.
+                cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k,
                 seqused_k,
                 None,
                 block_table,
@@ -651,6 +1040,9 @@ def flash_attn_varlen_func(
                 dynamic_causal,
                 bidir_range,
                 bidir_clamp,
+                1,  # spec_q_len
+                num_sink_tokens,
+                split_seq_major,
             )
         except RuntimeError as e:
             if "not compiled" not in str(e) or dynamic_causal is not None:
@@ -681,6 +1073,7 @@ def flash_attn_varlen_func(
                 v_descale=v_descale,
                 s_aux=s_aux,
                 return_softmax_lse=return_softmax_lse,
+                num_sink_tokens=num_sink_tokens,
                 bidir_range=bidir_range,
                 bidir_clamp=bidir_clamp,
             )
@@ -715,6 +1108,7 @@ def _fallback_varlen_attn(
     v_descale: Optional[torch.Tensor] = None,
     s_aux: Optional[torch.Tensor] = None,
     return_softmax_lse: bool = False,
+    num_sink_tokens: int = 0,
     bidir_range: Optional[torch.Tensor] = None,
     bidir_clamp: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -768,6 +1162,7 @@ def _fallback_varlen_attn(
             is_fp8_query=is_fp8_query,
             dtype=compute_dtype,
             return_softmax_lse=return_softmax_lse,
+            num_sink_tokens=num_sink_tokens,
             bidir_range=bidir_range,
             bidir_clamp=bidir_clamp,
         )
@@ -796,6 +1191,7 @@ def _fallback_varlen_attn(
             is_fp8_query=is_fp8_query,
             dtype=compute_dtype,
             return_softmax_lse=return_softmax_lse,
+            num_sink_tokens=num_sink_tokens,
             bidir_range=bidir_range,
             bidir_clamp=bidir_clamp,
         )
