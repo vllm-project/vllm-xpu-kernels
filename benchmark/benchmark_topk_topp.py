@@ -75,7 +75,6 @@ def create_logits(
     batch_size: int,
     vocab_size: int,
     device: str = "xpu",
-    *,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Create random logits mimicking a realistic LLM distribution.
@@ -178,7 +177,6 @@ def create_benchmark_configs(
     batch_sizes: list[int],
     vocab_sizes: list[int],
     device: str = "xpu",
-    *,
     k_dtype: torch.dtype = torch.int64,
 ) -> list[BenchmarkConfig]:
     """Create all benchmark configurations."""
@@ -527,8 +525,7 @@ def run_filter_benchmark(args: argparse.Namespace) -> None:
     baseline_name = "Triton" if baseline == "triton" else "PyTorch"
     backends = (sycl_filter, baseline_filter)
     generator = torch.Generator(device="xpu").manual_seed(args.filter_seed)
-    print(f"GPU: {torch.xpu.get_device_name(0)}")
-    print()
+    print(f"GPU: {torch.xpu.get_device_name(0)}\n")
     header = (
         f"{'Scenario':<19} {'Batch':>6} {'Vocab':>8} {'Ops%':>6} "
         f"{'SYCL (ms)':>12} {baseline_name + ' (ms)':>13} {'Speedup':>8} "
@@ -544,7 +541,7 @@ def run_filter_benchmark(args: argparse.Namespace) -> None:
                 [batch_size], [vocab_size], k_dtype=torch.int32
             )
             for config in configs:
-                name = config.name.split("_b")[0]
+                name = config.name.partition("_b")[0]
                 k, p = config.k_values, config.p_values
                 order = backends if case_index % 2 == 0 else backends[::-1]
                 measurements = {}
