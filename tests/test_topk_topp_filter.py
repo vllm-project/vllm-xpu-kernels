@@ -160,6 +160,16 @@ def test_topk_topp_filter_recovers_candidates_on_the_same_lane(top_k):
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
+def test_topk_topp_filter_retries_when_same_lane_candidates_are_exhausted():
+    logits = torch.full((1, 4096), -torch.inf, device=DEVICE)
+    scores = [1000, 1001, 1002, 1003, *range(1, 13)]
+    logits[0, :256:16] = torch.tensor(scores, dtype=logits.dtype, device=DEVICE)
+    expected = logits.masked_fill(logits < 9, -torch.inf)
+
+    _filter_uniform(logits, 8, None)
+    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+
+
 def test_top_p_high_tail_has_no_latency_cliff(record_property):
     generator = torch.Generator().manual_seed(42)
     source = torch.randn((64, 131072), generator=generator).to(DEVICE)

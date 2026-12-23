@@ -268,8 +268,13 @@ inline Cutoff select_cutoff(
       }
       remaining -= bins[digit];
     }
-    if (choice < 0)
+    if (choice < 0) {
+      if constexpr (!weighted) {
+        // An exhausted small-k candidate list requires a full-row retry.
+        if (candidate_count) return lower;
+      }
       return prefix > lower.key ? Cutoff{prefix, vocab - 1} : lower;
+    }
     selected_mass = bins[choice];
     prefix |= static_cast<uint32_t>(choice) << shift;
     prefix_mask |= digit_mask;
