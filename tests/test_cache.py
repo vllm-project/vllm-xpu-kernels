@@ -131,6 +131,14 @@ MINI_PYTEST_PARAMS = {
         "num_blocks": [4],
         "block_size": [8],
     },
+    "test_reshape_and_cache_flash_strided_layouts": {
+        "layout": ["lb2hnc", "2lbhnc", "lbhn2c"],
+        "head_size": [128],
+        "block_size": [16],
+        "dtype": [torch.bfloat16],
+        "device": ["xpu:0"],
+        "kv_cache_dtype": ["auto", "fp8"],
+    },
     "test_concat_and_cache_mla": {
         "num_tokens": [1],
         "num_blocks": [4],
@@ -479,6 +487,77 @@ def test_reshape_and_cache_flash_unquantized_dtype_name(
                        key)
     assert torch.equal(
         value_cache.view(-1, num_heads, head_size)[slot_mapping], value)
+
+
+@pytest.mark.parametrize("layout",
+                         ["lb2hnc", "2lbhnc", "lbhnc", "lbhn2c", "nhd_packed"])
+@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("block_size", [16, 64])
+@pytest.mark.parametrize("dtype", [torch.half, torch.bfloat16])
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE_ALL)
+@torch.inference_mode()
+def test_reshape_and_cache_flash_strided_layouts(
+    layout: str,
+    head_size: int,
+    block_size: int,
+    dtype: torch.dtype,
+    device: str,
+    kv_cache_dtype: str,
+) -> None:
+    """Strided head-major and packed K/V views get the same bytes as NHD."""
+    torch.set_default_device("xpu")
+    torch.xpu.set_device(device)
+    seed_everything(0)
+
+    num_tokens, num_heads, num_blocks = 37, 4, 16
+    slot_mapping = torch.tensor(random.sample(range(block_size * num_blocks),
+                                              num_tokens),
+                                dtype=torch.long)
+    _, key, value = torch.randn(num_tokens,
+                                3,
+                                num_heads,
+                                head_size,
+                                dtype=dtype).unbind(dim=1)
+    k_scale = (key.abs().amax() / 64.0).to(torch.float32)
+    v_scale = (value.abs().amax() / 64.0).to(torch.float32)
+
+    def _alloc(shape):
+        if kv_cache_dtype == "fp8":
+            return torch.randint(0, 120, shape, dtype=torch.uint8)
+        return torch.randn(shape, dtype=dtype)
+
+    if layout == "lb2hnc":
+        kv_storage = _alloc((num_blocks, 2, num_heads, block_size, head_size))
+        key_cache = kv_storage[:, 0].permute(0, 2, 1, 3)
+        value_cache = kv_storage[:, 1].permute(0, 2, 1, 3)
+    elif layout == "2lbhnc":
+        kv_storage = _alloc((2, num_blocks, num_heads, block_size, head_size))
+        key_cache = kv_storage[0].permute(0, 2, 1, 3)
+        value_cache = kv_storage[1].permute(0, 2, 1, 3)
+    elif layout == "lbhnc":
+        key_cache = _alloc(
+            (num_blocks, num_heads, block_size, head_size)).permute(0, 2, 1, 3)
+        value_cache = _alloc(
+            (num_blocks, num_heads, block_size, head_size)).permute(0, 2, 1, 3)
+    elif layout == "lbhn2c":
+        kv_storage = _alloc((num_blocks, num_heads, block_size, 2, head_size))
+        key_cache = kv_storage[:, :, :, 0, :].permute(0, 2, 1, 3)
+        value_cache = kv_storage[:, :, :, 1, :].permute(0, 2, 1, 3)
+    else:
+        kv_storage = _alloc((num_blocks, block_size, 2, num_heads, head_size))
+        key_cache = kv_storage[:, :, 0]
+        value_cache = kv_storage[:, :, 1]
+
+    # Reference: the same write into contiguous NHD copies of the caches.
+    ref_key_cache = key_cache.contiguous()
+    ref_value_cache = value_cache.contiguous()
+    for kc, vc in ((ref_key_cache, ref_value_cache), (key_cache, value_cache)):
+        reshape_and_cache_flash(key, value, kc, vc, slot_mapping,
+                                kv_cache_dtype, k_scale, v_scale)
+
+    assert torch.equal(key_cache.contiguous(), ref_key_cache)
+    assert torch.equal(value_cache.contiguous(), ref_value_cache)
 
 
 def _create_mla_cache(

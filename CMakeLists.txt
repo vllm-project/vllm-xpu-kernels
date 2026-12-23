@@ -79,9 +79,8 @@ set(ONEDNN_GIT_REPO
     "https://github.com/uxlfoundation/oneDNN.git"
     CACHE STRING "oneDNN git repository URL")
 
-# v3.14.2
 set(ONEDNN_GIT_TAG
-    "4db284662a37cf46401655b5ee99391d9de52c00"
+    "v3.15"
     CACHE STRING "oneDNN git commit hash or tag")
 # ARCHITECTURE OPTIONS
 option(VLLM_XPU_ENABLE_XE2 "Enable XE2 architecture kernels" ON)
@@ -707,6 +706,7 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/tensor_utils.cpp"
       "csrc/utils/mem_cpy.cpp"
       "csrc/utils/host_register.cpp"
+      "csrc/utils/host_alloc.cpp"
       "csrc/utils/mem_info.cpp"
       "csrc/topk_per_row.cpp"
       "csrc/ngram_embedding_kernels.cpp")

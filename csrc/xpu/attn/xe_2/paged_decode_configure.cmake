@@ -209,6 +209,13 @@ function(paged_decode_configure FILENAME_SUFFIX)
       list(GET _parts 1 _headsize)
       list(GET _parts 2 _pagesize)
 
+      # The 32/64-row packed spec-decode tiles exist only on XE3.
+      if("${_qgroup}" STREQUAL "32" OR "${_qgroup}" STREQUAL "64")
+        message(
+          STATUS "XE2 paged decode: skipping XE3-only config entry: ${_entry}")
+        continue()
+      endif()
+
       if(_nparts GREATER_EQUAL 6)
         # Explicit boolean values provided
         list(GET _parts 3 _causal)
