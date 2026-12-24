@@ -12,6 +12,7 @@ constexpr int VEC_SIZE = 16;
 
 constexpr int kCandidatesPerWorkItem = 4;
 constexpr int kMaxKForCandidateSearch = 128;
+constexpr float kHighTopP = 0.999f;
 
 template <bool write_back = false, typename F>
 inline void for_each_logit(
@@ -172,7 +173,7 @@ struct ProbabilityTarget {
   float row_max;
 };
 
-template <typename Target>
+template <typename Mass = float, typename Target>
 inline Cutoff select_cutoff(
     sycl::nd_item<1> item,
     const float* row,
@@ -199,13 +200,13 @@ inline Cutoff select_cutoff(
                        : start / kRadixBits * kRadixBits;
   uint32_t prefix_mask = ~((kBucketMask << shift) | ((1u << shift) - 1u));
   uint32_t prefix = high & prefix_mask;
-  float remaining = 0.0f;
-  if constexpr (!weighted) remaining = static_cast<float>(target);
+  Mass remaining = 0;
+  if constexpr (!weighted) remaining = static_cast<Mass>(target);
   bool first = true;
-  float selected_mass = 0.0f;
+  Mass selected_mass = 0;
   while (shift >= 0) {
     const uint32_t digit_mask = kBucketMask << shift;
-    float bins[kBuckets] = {};
+    Mass bins[kBuckets] = {};
     int populations[kBuckets] = {};
     uint32_t min_keys[kBuckets];
     uint32_t max_keys[kBuckets] = {};
@@ -226,7 +227,7 @@ inline Cutoff select_cutoff(
       // Update only the selected bucket, keeping its index compile-time.
       const auto add = [&](auto bucket) {
         constexpr int i = decltype(bucket)::value;
-        bins[i] += weight;
+        bins[i] += static_cast<Mass>(weight);
         if constexpr (weighted) {
           ++populations[i];
           min_keys[i] = sycl::min(min_keys[i], key);
@@ -263,11 +264,12 @@ inline Cutoff select_cutoff(
     }
     if constexpr (weighted) {
       if (first) {
-        remaining = target.p * ((bins[3] + bins[2]) + (bins[1] + bins[0]));
+        remaining = static_cast<Mass>(target.p) *
+                    ((bins[3] + bins[2]) + (bins[1] + bins[0]));
         first = false;
       }
     }
-    remaining = sycl::fmax(remaining, 0.0f);
+    remaining = sycl::fmax(remaining, Mass{0});
     int choice = -1;
     for (int digit = kBuckets - 1; digit >= 0; --digit) {
       if (bins[digit] > 0.0f && remaining <= bins[digit]) {
@@ -340,7 +342,7 @@ inline Cutoff select_cutoff(
     const float weight =
         sycl::native::exp(from_ordered_key(prefix) - target.row_max);
     keep = static_cast<int>(sycl::ceil(remaining / weight));
-    if (static_cast<float>(keep) * weight >= selected_mass) {
+    if (static_cast<Mass>(keep) * weight >= selected_mass) {
       return {prefix, prefix == lower.key ? lower.last : vocab - 1};
     }
   } else if (selected_mass <= remaining) {
@@ -497,7 +499,7 @@ inline Cutoff select_top_k_cutoff(
   return cutoff;
 }
 
-template <bool has_k, bool has_p>
+template <bool has_k, bool has_p, typename Mass = float>
 inline void filter_row(
     sycl::nd_item<1> item,
     float* row,
@@ -523,20 +525,22 @@ inline void filter_row(
     cutoff = select_top_k_cutoff(
         item, row, vocab, top_k_value, unfiltered, scratch, candidates);
   }
-  if (use_p) {
-    // When both are active, compute the probability mass after top-k.
-    cutoff = select_cutoff(
-        item,
-        row,
-        vocab,
-        sycl::max(ordered_key(candidates.min_val), cutoff.key),
-        ordered_key(candidates.max_val),
-        ProbabilityTarget{top_p_value, candidates.max_val},
-        cutoff,
-        scratch.candidates,
-        scratch.indices,
-        candidates.count,
-        scratch.count);
+  if constexpr (has_p) {
+    if (use_p) {
+      // When both are active, compute the probability mass after top-k.
+      cutoff = select_cutoff<Mass>(
+          item,
+          row,
+          vocab,
+          sycl::max(ordered_key(candidates.min_val), cutoff.key),
+          ordered_key(candidates.max_val),
+          ProbabilityTarget{top_p_value, candidates.max_val},
+          cutoff,
+          scratch.candidates,
+          scratch.indices,
+          candidates.count,
+          scratch.count);
+    }
   }
   mask_row(
       item,
@@ -570,13 +574,18 @@ inline void launch_filter_mode(
         [=](sycl::nd_item<1> item)
             [[sycl::reqd_sub_group_size(sub_group_size)]] {
               const auto batch_id = item.get_group_linear_id();
-              filter_row<has_k, has_p>(
-                  item,
-                  logits + batch_id * vocab_size,
-                  vocab_size,
-                  has_k ? top_k[batch_id] : vocab_size,
-                  has_p ? top_p[batch_id] : 1.0f,
-                  {&candidates[0], &indices[0], &count[0]});
+              float* row = logits + batch_id * vocab_size;
+              const int k = has_k ? top_k[batch_id] : vocab_size;
+              const float p = has_p ? top_p[batch_id] : 1.0f;
+              const FilterScratch scratch{&candidates[0], &indices[0], &count[0]};
+              if constexpr (has_p) {
+                if (p >= kHighTopP && p < 1.0f) {
+                  [[clang::noinline]] filter_row<has_k, has_p, double>(
+                      item, row, vocab_size, k, p, scratch);
+                  return;
+                }
+              }
+              filter_row<has_k, has_p>(item, row, vocab_size, k, p, scratch);
             });
   });
 }

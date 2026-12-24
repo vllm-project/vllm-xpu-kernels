@@ -170,6 +170,29 @@ def test_topk_topp_filter_retries_when_same_lane_candidates_are_exhausted():
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("top_ps", [(0.999995,), (0.999995, 0.9, 1.0)])
+def test_top_p_preserves_small_weights_on_the_same_lane(top_ps):
+    logits = torch.full((1, 131072), -torch.inf, dtype=torch.float32)
+    logits.view(-1, 8192)[:, :256:16] = 3.0
+    logits[0, 0] = 20.0
+    logits[0, 1] = -100.0
+    probs = logits.double().softmax(-1)
+    p = torch.tensor(top_ps, dtype=torch.float32)
+    target = p[0].item()
+    cumulative = probs.sort(descending=True).values.cumsum(-1)
+    expected = (cumulative < target).sum().item() + 1
+
+    xpu_logits = logits.repeat(len(top_ps), 1).to(DEVICE)
+    torch.ops._xpu_C.topk_topp_filter_(xpu_logits, None, p.to(DEVICE))
+
+    kept = xpu_logits.cpu().isfinite()
+    assert kept[0].sum().item() == expected
+    assert probs[kept[:1]].sum().item() >= target - 5e-7
+    if len(top_ps) > 1:
+        assert kept[1].sum().item() == 1
+        torch.testing.assert_close(kept[2], logits[0].isfinite())
+
+
 def test_top_p_high_tail_has_no_latency_cliff(record_property):
     generator = torch.Generator().manual_seed(42)
     source = torch.randn((64, 131072), generator=generator).to(DEVICE)
