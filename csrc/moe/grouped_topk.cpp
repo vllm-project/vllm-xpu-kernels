@@ -510,15 +510,14 @@ template <typename T, typename BiasT, ScoringFunc SF>
 
   float max1 = sycl::reduce_over_group(sg, largest, sycl::maximum<float>());
 
-  float max2 = max1;
-  bool equal_to_max1 = (max1 == largest);
-  int count_max1 =
-      sycl::reduce_over_group(sg, equal_to_max1 ? 1 : 0, sycl::plus<>());
-
-  if (count_max1 == 1) {
-    largest = (largest == max1) ? second_largest : largest;
-    max2 = sycl::reduce_over_group(sg, largest, sycl::maximum<float>());
-  }
+  // Exactly one lane (the lowest tied one) hands over its runner-up, so a
+  // tie at the maximum yields max2 == max1 without a second reduction.
+  uint32_t eq_mask = 0;
+  sycl::ext::oneapi::group_ballot(sg, max1 == largest).extract_bits(eq_mask);
+  uint32_t const win_lane = sycl::ctz(eq_mask);
+  float const cand2 =
+      (static_cast<uint32_t>(lane_id) == win_lane) ? second_largest : largest;
+  float const max2 = sycl::reduce_over_group(sg, cand2, sycl::maximum<float>());
 
   if (lane_id == 0) {
     *output = max1 + max2;
@@ -933,28 +932,22 @@ class grouped_topk_fused_small_expert_count_impl {
       smemScoreBias[threadExpert] = scoreBias;
     }
 
-    // Register staging for top group / expert reductions.
-    float topExpGroupScores[NumTopGroupScores];
-    int32_t topExpGroupIdx[NumTopGroupScores];
+    // Register staging for top group / expert reductions. The final top-k is
+    // lane-owned: lane `laneIdx` keeps only its own rank (no per-lane arrays
+    // that would be indexed dynamically).
     float topGroups[MaxNumTopGroups];
     int32_t topGroupIdx[MaxNumTopGroups];
     float expertScoreGroup[MaxNumTopGroups];
     int32_t expertIdxGroup[MaxNumTopGroups];
-    float topScores[MaxNumTopExperts];
-    int32_t topExperts[MaxNumTopExperts];
+    float laneTopScore = invalidScoreFloat;
+    int32_t laneTopExpert = -1;
 
     if constexpr (UseGroups) {
       if (warp_active) {
-        reduce_topk::reduceTopK(
-            sg,
-            topExpGroupScores,
-            topExpGroupIdx,
-            scoreBias,
-            threadExpert,
-            invalidScoreFloat);
+        float const groupScoreSum = reduce_topk::reduceTop2Sum(
+            sg, scoreBias, invalidScoreFloat, laneIdx);
         if (laneIdx == 0) {
-          smemGroupScores[warpIdx] =
-              topExpGroupScores[0] + topExpGroupScores[1];
+          smemGroupScores[warpIdx] = groupScoreSum;
         }
       }
     }
@@ -975,13 +968,14 @@ class grouped_topk_fused_small_expert_count_impl {
                                      ? smemScoreBias[expertIdxGroup[ii]]
                                      : invalidScoreFloat;
         }
-        reduce_topk::reduceTopK(
+        reduce_topk::reduceTopKForLane<MaxNumTopExperts>(
             sg,
-            topScores,
-            topExperts,
+            laneTopScore,
+            laneTopExpert,
             expertScoreGroup,
             expertIdxGroup,
             invalidScoreFloat,
+            laneIdx,
             topk_i32);
       }
     } else if constexpr (MaxNumExperts > MaxNumExpertsUnit) {
@@ -1004,20 +998,21 @@ class grouped_topk_fused_small_expert_count_impl {
                                      ? smemScoreBias[offset + expertIdx]
                                      : invalidScoreFloat;
         }
-        reduce_topk::reduceTopK(
+        reduce_topk::reduceTopKForLane<MaxNumTopExperts>(
             sg,
-            topScores,
-            topExperts,
+            laneTopScore,
+            laneTopExpert,
             expertScoreGroup,
             expertIdxGroup,
             invalidScoreFloat,
+            laneIdx,
             topk_i32);
 
         if (laneIdx < topk_i32) {
           smemInterTopScores[warpIdx * MaxNumTopExperts + laneIdx] =
-              topScores[laneIdx];
+              laneTopScore;
           smemInterTopExperts[warpIdx * MaxNumTopExperts + laneIdx] =
-              topExperts[laneIdx];
+              laneTopExpert;
         } else if (laneIdx >= topk_i32 && laneIdx < MaxNumTopExperts) {
           smemInterTopScores[warpIdx * MaxNumTopExperts + laneIdx] =
               invalidScoreFloat;
@@ -1042,13 +1037,14 @@ class grouped_topk_fused_small_expert_count_impl {
             intermediateExpert[ii] = MaxNumExperts - 1;
           }
         }
-        reduce_topk::reduceTopK(
+        reduce_topk::reduceTopKForLane<MaxNumTopExperts>(
             sg,
-            topScores,
-            topExperts,
+            laneTopScore,
+            laneTopExpert,
             intermediateScore,
             intermediateExpert,
             invalidScoreFloat,
+            laneIdx,
             topk_i32);
       }
     } else {
@@ -1061,20 +1057,21 @@ class grouped_topk_fused_small_expert_count_impl {
                                      ? smemScoreBias[expertIdx]
                                      : invalidScoreFloat;
         }
-        reduce_topk::reduceTopK(
+        reduce_topk::reduceTopKForLane<MaxNumTopExperts>(
             sg,
-            topScores,
-            topExperts,
+            laneTopScore,
+            laneTopExpert,
             expertScoreGroup,
             expertIdxGroup,
             invalidScoreFloat,
+            laneIdx,
             topk_i32);
       }
     }
 
     if (warpIdx == 0) {
       int32_t expertIdx =
-          laneIdx < topk_i32 ? topExperts[laneIdx] : MaxNumExperts - 1;
+          laneIdx < topk_i32 ? laneTopExpert : MaxNumExperts - 1;
       float scoreNorm = laneIdx < topk_i32 ? smemScoreSigmoid[expertIdx] : 0.0f;
       float finalScore = static_cast<float>(scoreNorm * routed_scaling_factor);
       if (renormalize) {
@@ -1584,19 +1581,17 @@ class single_group_topk_block_impl {
         local_indices[index] = expert;
       }
 
-      float top_scores[MaxNumTopExperts];
-      int32_t top_experts[MaxNumTopExperts];
-      reduce_topk::reduceTopK(
+      float lane_score;
+      int32_t lane_expert;
+      reduce_topk::reduceTopKForLane<MaxNumTopExperts>(
           sg,
-          top_scores,
-          top_experts,
+          lane_score,
+          lane_expert,
           local_scores,
           local_indices,
           InvalidScore,
+          lane,
           topk_i32);
-      float const lane_score =
-          lane < topk_i32 ? top_scores[lane] : InvalidScore;
-      int32_t const lane_expert = lane < topk_i32 ? top_experts[lane] : -1;
       float const lane_unbiased =
           lane < topk_i32 && lane_expert >= 0 && lane_expert < num_experts_i32
               ? unbiased_scores[lane_expert]
@@ -1660,8 +1655,6 @@ class single_group_topk_warp_impl {
       [[sycl::reqd_sub_group_size(WARP_SIZE)]] (sycl::nd_item<1> item) const {
     constexpr int NumChunks = (MaxNumExperts + WARP_SIZE - 1) / WARP_SIZE;
     constexpr int WarpBlockDim = WarpTopKLaunchConfig<MaxNumExperts>::BlockDim;
-    using LaneOwnedRange = reduce_topk::
-        HighExpertLaneOwnedTopKRange<MaxNumExperts, MaxNumTopExperts>;
 
     int32_t const local_id = static_cast<int32_t>(item.get_local_id(0));
     int32_t const lane = local_id % WARP_SIZE;
@@ -1681,8 +1674,9 @@ class single_group_topk_warp_impl {
          token += global_warp_stride) {
       T const* token_scores =
           scores + static_cast<int64_t>(token) * num_experts;
+      // Candidate `index` of this lane is expert `index * WARP_SIZE + lane`,
+      // so only the scores are kept in registers.
       float local_scores[NumChunks];
-      int32_t local_indices[NumChunks];
 #pragma unroll
       for (int index = 0; index < NumChunks; ++index) {
         int32_t const expert = index * WARP_SIZE + lane;
@@ -1695,34 +1689,18 @@ class single_group_topk_warp_impl {
           selection = InvalidScore;
         }
         local_scores[index] = selection;
-        local_indices[index] = expert;
       }
 
       float lane_score;
       int32_t lane_expert;
-      if constexpr (LaneOwnedRange::kEnabled) {
-        reduce_topk::reduceTopKForLane<MaxNumTopExperts>(
-            sg,
-            lane_score,
-            lane_expert,
-            local_scores,
-            local_indices,
-            InvalidScore,
-            lane);
-      } else {
-        float top_scores[MaxNumTopExperts];
-        int32_t top_experts[MaxNumTopExperts];
-        reduce_topk::reduceTopK(
-            sg,
-            top_scores,
-            top_experts,
-            local_scores,
-            local_indices,
-            InvalidScore,
-            topk_i32);
-        lane_score = lane < topk_i32 ? top_scores[lane] : InvalidScore;
-        lane_expert = lane < topk_i32 ? top_experts[lane] : -1;
-      }
+      reduce_topk::reduceTopKForLaneImplicit<MaxNumTopExperts>(
+          sg,
+          lane_score,
+          lane_expert,
+          local_scores,
+          InvalidScore,
+          lane,
+          topk_i32);
 
       float lane_unbiased = 0.0f;
       if (lane < topk_i32 && lane_expert >= 0 &&
