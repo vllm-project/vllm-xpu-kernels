@@ -233,20 +233,28 @@ void xpuAsyncMemcpyBatch(
     total_bytes += sizes[i];
   }
 
+  // Host-side pointers of a direct copy that may lie in xpu_host_register'd
+  // ranges; a merged copy must not cross from one registration into another.
+  const uint64_t* registered_host_ptrs = nullptr;
+
   // Without a snapshot, pinned sources (USM host, or registered with
   // xpu_host_register) are copied directly.
   if (needs_staging && !snapshot_src) {
     auto ctx = vllm::xpu::vllmGetQueue(0).get_context();
     bool all_pinned = true;
+    bool any_registered = false;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
       const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
       const auto type = sycl::get_pointer_type(src, ctx);
-      all_pinned = type == sycl::usm::alloc::host ||
-                   (type == sycl::usm::alloc::unknown &&
-                    isHostRegistered(src, static_cast<size_t>(sizes[i])));
+      const bool registered =
+          type == sycl::usm::alloc::unknown &&
+          isHostRegistered(src, static_cast<size_t>(sizes[i]));
+      any_registered |= registered;
+      all_pinned = type == sycl::usm::alloc::host || registered;
     }
     needs_staging = !all_pinned;
+    if (all_pinned && any_registered) registered_host_ptrs = src_ptrs;
   }
 
   // D2H into ranges registered with xpu_host_register is DMA-capable like
@@ -261,6 +269,7 @@ void xpuAsyncMemcpyBatch(
           static_cast<size_t>(sizes[i]));
     }
     dst_is_pageable = !all_registered;
+    if (all_registered) registered_host_ptrs = dst_ptrs;
   }
 
   if (needs_staging) {
@@ -311,16 +320,32 @@ void xpuAsyncMemcpyBatch(
     // class).
     // Pageable D2H is unsafe with async DMA; fall back to sync copy.
     // Entries contiguous in both src and dst (e.g. consecutive KV pages)
-    // are merged into one copy: each submission has a fixed cost.
+    // are merged into one copy: each submission has a fixed cost. A merged
+    // host span must stay inside the registration its first entry lies in.
     for (int64_t i = 0; i < n;) {
       const uint64_t src_addr = src_ptrs[i];
       const uint64_t dst_addr = dst_ptrs[i];
+      const void* host = registered_host_ptrs
+          ? reinterpret_cast<const void*>(registered_host_ptrs[i])
+          : nullptr;
       uint64_t sz = sizes[i++];
+      if (sz == 0) continue;
+      const bool in_registration =
+          host != nullptr && isHostRegistered(host, static_cast<size_t>(sz));
+      auto host_span_ok = [&](int64_t j) {
+        if (registered_host_ptrs == nullptr) return true;
+        if (in_registration) {
+          return isHostRegistered(host, static_cast<size_t>(sz + sizes[j]));
+        }
+        // A USM host run must not extend into a registered range either.
+        return !isHostRegistered(
+            reinterpret_cast<const void*>(registered_host_ptrs[j]),
+            static_cast<size_t>(sizes[j]));
+      };
       while (i < n && src_ptrs[i] == src_addr + sz &&
-             dst_ptrs[i] == dst_addr + sz) {
+             dst_ptrs[i] == dst_addr + sz && host_span_ok(i)) {
         sz += sizes[i++];
       }
-      if (sz == 0) continue;
 
       const void* src = reinterpret_cast<const void*>(src_addr);
       void* dst = reinterpret_cast<void*>(dst_addr);

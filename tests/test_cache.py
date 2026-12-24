@@ -1964,6 +1964,74 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
             "was not read in stream order")
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_adjacent_registrations(device: str) -> None:
+    """Two adjacent, separately registered host ranges, with blocks
+    contiguous on both the host and the device side across the boundary.
+    Each block lies inside one registration, so the batch is copied
+    directly, but entries must not be merged into one copy that crosses
+    from one registration into the other.
+
+    Covers registered D2H (the host must receive the device data) and
+    direct H2D (the copy must see that D2H copy, queued just before it
+    behind other work, in stream order)."""
+    torch.xpu.set_device(device)
+
+    block = 1 << 16
+    n_blocks = 16
+    reg = n_blocks * block  # R: page-aligned
+    mm = 4096
+    trials = 8
+    old, new = 3, 7
+
+    a = torch.randn(mm, mm, device=device, dtype=torch.float32)
+    b = torch.randn(mm, mm, device=device, dtype=torch.float32)
+    prod = torch.full((2 * reg, ), new, device=device, dtype=torch.uint8)
+    dst = torch.empty(2 * reg, device=device, dtype=torch.uint8)
+    mapping = [(i, i) for i in range(2 * n_blocks)]
+
+    # Host layout: [0, R) pageable, [R, 2R) and [2R, 3R) registered
+    # separately, [3R, 4R) pageable.
+    with mmap.mmap(-1, 4 * reg) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = host.data_ptr()
+        assert ops.xpu_host_register(base + reg, reg)
+        try:
+            assert ops.xpu_host_register(base + 2 * reg, reg)
+            try:
+                span = host[reg:3 * reg].view(2 * n_blocks, block)
+                d2h = _build_batch_args(prod.view(2 * n_blocks, block), span,
+                                        mapping, block)
+                h2d = _build_batch_args(span, dst.view(2 * n_blocks, block),
+                                        mapping, block)
+                del span  # a live view would keep the mmap from closing
+                for t in range(trials):
+                    host.fill_(old)
+                    dst.fill_(0)
+                    torch.xpu.synchronize(device)
+                    c = a
+                    for _ in range(12):
+                        c = torch.mm(c, b)
+                    ops.swap_blocks_batch(*d2h)
+                    ops.swap_blocks_batch(*h2d, snapshot_src=False)
+                    torch.xpu.synchronize(device)
+                    assert torch.all(host[reg:3 * reg] == new), (
+                        f"trial {t}: registered D2H across adjacent "
+                        "registrations did not deliver the device data")
+                    assert torch.all(host[:reg] == old) and torch.all(
+                        host[3 * reg:] == old), (
+                            f"trial {t}: D2H wrote outside its spans")
+                    assert torch.all(dst == new), (
+                        f"trial {t}: direct H2D across adjacent "
+                        "registrations missed the preceding D2H copy")
+            finally:
+                assert ops.xpu_host_unregister(base + 2 * reg)
+        finally:
+            assert ops.xpu_host_unregister(base + reg)
+            del host
+
+
 @pytest.mark.skipif(torch.xpu.device_count() < 2,
                     reason="device-inference bug only manifests on a "
                     "non-zero XPU device (needs >= 2 devices)")
