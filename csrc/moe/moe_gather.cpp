@@ -31,7 +31,12 @@ class MoeGather {
         hidden_size(hidden_size),
         lanes_per_token(lanes_per_token) {}
 
-  static constexpr int MaxGroupWorkItem = 1024;
+  // Register-heavy instances (TOPK >= 10 with ElemsPerItem >= 4) can compile
+  // with 256-GRF on PVC, capping hardware work-group size at 512. Cap
+  // MaxGroupWorkItem statically here as well, since the runtime kernel query
+  // below can still report 1024 on PVC for bfloat16 instances.
+  static constexpr int MaxGroupWorkItem =
+      (TOPK >= 10 && ElemsPerItem >= 4) ? 512 : 1024;
   static constexpr int WARP_SIZE = 16;
 
   // The compiler may give register-heavy instances (e.g. TOPK=16 with 16-bit
