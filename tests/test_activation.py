@@ -291,6 +291,8 @@ _MASKED_ACTS = {
     (_no_mul_ref(lambda x: torch.nn.functional.gelu(x, approximate="tanh")), 1,
      (), False),
     "relu2_no_mul": (_C.relu2_no_mul, 1, (), True),
+    "clamped_relu2_no_mul":
+    (lambda o, x: _C.clamped_relu2_no_mul(o, x, 1.5), 1, (1.5, ), True),
 }
 
 

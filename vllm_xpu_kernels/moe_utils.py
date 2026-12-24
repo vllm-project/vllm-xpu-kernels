@@ -480,8 +480,12 @@ def dequant_wei(wei, wei_scale, recipe):
         return wei
 
 
-def ref_fused_moe_activation(act_output, gemm1_output, activation):
-    moe_activation_op(activation)(act_output, gemm1_output)
+def ref_fused_moe_activation(act_output,
+                            gemm1_output,
+                            activation,
+                            clamped_relu2_limit: Optional[float] = None):
+    moe_activation_op(activation, clamped_relu2_limit=clamped_relu2_limit)(
+        act_output, gemm1_output)
 
 
 class UnfinalizedMoeOutput(NamedTuple):
@@ -527,6 +531,7 @@ def ref_fused_moe(recipe,
                   a2_scale=None,
                   gemm1_clamp_limit: Optional[float] = None,
                   finalize: bool = True,
+                  clamped_relu2_limit: Optional[float] = None,
 ):
     """
     Reference fused MoE implementation with quantization simulation.
@@ -661,13 +666,14 @@ def ref_fused_moe(recipe,
                                             max=gemm1_clamp_limit)
 
     # ---- activation (unchanged from _apply_kernel) ----
-    inter_size_scale = 2 if canonical_activation(
-        activation) == "relu2_no_mul" else 1
+    inter_size_scale = 2 if canonical_activation(activation) in (
+        "relu2_no_mul", "clamped_relu2_no_mul") else 1
     act_output = torch.empty(
         (num_moe_inputs, inter_size * inter_size_scale),
         dtype=compute_dtype,
         device=hidden_states.device)
-    ref_fused_moe_activation(act_output, gemm1_output, activation)
+    ref_fused_moe_activation(act_output, gemm1_output, activation,
+                            clamped_relu2_limit=clamped_relu2_limit)
 
     # ---- GEMM2: cutlass grouped GEMM replaced by torch matmul ----
     gemm2_output = torch.zeros((num_moe_inputs, hidden_size),

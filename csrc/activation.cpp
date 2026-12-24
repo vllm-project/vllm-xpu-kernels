@@ -690,6 +690,20 @@ struct masked_swiglustep_op {
   }
 };
 
+template <typename T>
+struct masked_clamped_relu2_op {
+  static constexpr bool kGated = false;
+  static constexpr bool kInterleaved = false;
+  float limit;
+  T operator()(const T& x) const {
+    return clamped_relu2_no_mul_kernel(x, limit);
+  }
+  template <typename F>
+  void visit(F&& f) const {
+    f(*this);
+  }
+};
+
 // Activation over only the valid token prefix of each expert: rows
 // [0, valid_token_counts[e]) of expert e's [max_num_tokens, D] slice. A 2-D
 // [T, D] input is a single expert. Later rows are left untouched. Work-group
@@ -1358,6 +1372,12 @@ void masked_moe_activation(
       gated ? "2 * d" : "d",
       " for activation ",
       activation);
+  const float limit = static_cast<float>(clamp_limit);
+  if (activation == "clamped_relu2_no_mul") {
+    TORCH_CHECK(
+        std::isfinite(limit) && limit > 0.0f,
+        "clamped_relu2_no_mul requires a finite positive FP32 limit");
+  }
   const int64_t max_num_tokens = input.size(-2);
   if (num_experts == 0 || max_num_tokens == 0 || d == 0) {
     return;
@@ -1381,8 +1401,6 @@ void masked_moe_activation(
       queue.get_device().get_info<sycl::info::device::max_compute_units>();
   const int64_t wgs_per_expert = std::clamp<int64_t>(
       eu_count * 4096 / wg_size / num_experts, 1, max_num_tokens);
-  const float limit = static_cast<float>(clamp_limit);
-
   VLLM_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "masked_moe_activation", [&] {
         using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
@@ -1457,6 +1475,9 @@ void masked_moe_activation(
           no_mul(AGT{});
         } else if (activation == "relu2_no_mul") {
           no_mul(AR2{});
+        } else if (activation == "clamped_relu2_no_mul") {
+          LAUNCH_MASKED_ACT(
+              sycl_t, (vllm::masked_clamped_relu2_op<sycl_t>{limit}));
         } else {
           TORCH_CHECK(false, "Unsupported masked MoE activation: ", activation);
         }
