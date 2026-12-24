@@ -142,35 +142,40 @@ struct compact_sampling_mask_kernel {
         }
       }
 
-      // Process element-by-element on the local copy.
-      bool keep[VEC_SIZE];
-      int local_keep = 0;
-      int local_token_ids[VEC_SIZE];
+      // Process element-by-element on the local copy into a 4-bit keep mask.
+      static_assert(
+          VEC_SIZE == 4,
+          "packed_mask packing assumes 4 keep bits (a nibble) per "
+          "work-item, two of which combine into one byte");
+      uint32_t nibble = 0u;
 #pragma unroll
       for (int j = 0; j < VEC_SIZE; ++j) {
-        keep[j] = is_finite_logit(local_logits[j]);
-        if (keep[j]) {
-          local_token_ids[local_keep++] = base + j;
-        }
+        nibble |= static_cast<uint32_t>(is_finite_logit(local_logits[j])) << j;
       }
+      const int local_keep = static_cast<int>(sycl::popcount(nibble));
 
       const int exclusive_prefix = sycl::exclusive_scan_over_group(
           item.get_group(), local_keep, sycl::plus<int>());
-      const int wave_total = sycl::reduce_over_group(
-          item.get_group(), local_keep, sycl::plus<int>());
+      const int wave_total = sycl::group_broadcast(
+          item.get_group(),
+          exclusive_prefix + local_keep,
+          sycl::id<1>(static_cast<size_t>(local_range - 1)));
 
-      // Store: results are buffered in `local_token_ids` above; flush
-      // with a single vec store when this chunk is fully kept and fits,
-      // otherwise fall back to per-element stores.
+      // Store: flush with a single vec store when all 4 elements are kept and
+      // fit, otherwise scatter only the kept elements directly from the mask.
       const int write_pos = running_count + exclusive_prefix;
-      if (local_keep == VEC_SIZE && write_pos + VEC_SIZE <= max_num_kept) {
+      if (nibble == 0xFu && write_pos + VEC_SIZE <= max_num_kept) {
         *reinterpret_cast<TokenIdVecT*>(token_ids_ptr + write_pos) =
-            *reinterpret_cast<TokenIdVecT*>(local_token_ids);
-      } else {
+            TokenIdVecT(base, base + 1, base + 2, base + 3);
+      } else if (nibble != 0u) {
+        int pos = write_pos;
 #pragma unroll
         for (int j = 0; j < VEC_SIZE; ++j) {
-          if (j < local_keep && write_pos + j < max_num_kept) {
-            token_ids_ptr[write_pos + j] = local_token_ids[j];
+          if (nibble & (1u << j)) {
+            if (pos < max_num_kept) {
+              token_ids_ptr[pos] = base + j;
+            }
+            ++pos;
           }
         }
       }
@@ -181,17 +186,6 @@ struct compact_sampling_mask_kernel {
       // nibble is combined with the adjacent chunk-index's nibble
       // (even/odd pair, i.e. neighboring lanes) via a sub-group
       // shuffle to form the full byte before the (single) store.
-      static_assert(
-          VEC_SIZE == 4,
-          "packed_mask packing assumes 4 keep bits (a nibble) per "
-          "work-item, two of which combine into one byte");
-      uint8_t nibble = 0;
-#pragma unroll
-      for (int j = 0; j < VEC_SIZE; ++j) {
-        if (keep[j]) {
-          nibble |= static_cast<uint8_t>(1u << j);
-        }
-      }
       const int chunk_index = w * local_range + local_id;
       const int byte_index = chunk_index / 2;
       const int nibble_shift = (chunk_index % 2) * VEC_SIZE;
