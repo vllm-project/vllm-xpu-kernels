@@ -1158,6 +1158,18 @@ void clamped_relu2_no_mul(
   TORCH_CHECK(
       std::isfinite(clamp_limit) && clamp_limit > 0.0f,
       "clamped_relu2_no_mul requires a finite positive FP32 limit");
+  TORCH_CHECK(
+      input.is_xpu() && out.device() == input.device(),
+      "clamped_relu2_no_mul requires input and output on the same XPU device");
+  TORCH_CHECK(
+      input.scalar_type() == out.scalar_type(),
+      "clamped_relu2_no_mul requires matching input and output dtypes");
+  TORCH_CHECK(
+      input.is_contiguous() && out.is_contiguous(),
+      "clamped_relu2_no_mul requires contiguous input and output");
+  TORCH_CHECK(
+      input.sizes() == out.sizes(),
+      "clamped_relu2_no_mul requires matching input and output shapes");
   if (input.numel() == 0) {
     return;
   }
