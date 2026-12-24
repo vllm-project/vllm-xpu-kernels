@@ -222,6 +222,17 @@ def test_persistent_topk_strided_rows(width, n, k):
     _assert_selected_values_match(logits, lengths, output, k, width)
 
 
+@torch.inference_mode()
+def test_persistent_topk_wide_row_few_rows():
+    """A row too wide for the cooperative path's co-resident WGs takes the
+    single-WG path instead of an oversized cooperative launch."""
+    torch.manual_seed(53)
+    width, k = 1048576, 2048
+    logits = torch.randn(1, width, device=DEVICE)
+    lengths = torch.full((1, ), width, dtype=torch.int32, device=DEVICE)
+    _run(logits, lengths, k)
+
+
 @pytest.mark.parametrize("bad_k", [256, 768, 1536, 4096])
 @torch.inference_mode()
 def test_persistent_topk_rejects_invalid_k(bad_k):

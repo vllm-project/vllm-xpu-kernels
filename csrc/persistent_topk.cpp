@@ -1346,12 +1346,26 @@ void persistent_topk(
         d.get_info<sycl::ext::intel::info::device::gpu_subslices_per_slice>();
     if (xeCoresProbe <= 0) xeCoresProbe = 1;
   }
+  constexpr int kCoopThreads = 256;
+  using Coop = vllm::PersistentTopKCoopKernel<kCoopThreads>;
+  // Cap chunks so each WG's ordered chunk plus its histograms fits in SLM:
+  // 32768 ints = 128 KB, less on devices with 128 KB of SLM (e.g. BMG).
+  int maxChunk = 1;
+  int minCtas = 0;
+  if (xeCoresProbe > 0) {
+    const size_t devSlmInts =
+        (queue.get_device().get_info<sycl::info::device::local_mem_size>() -
+         kSlmReserve) /
+        sizeof(int);
+    maxChunk = static_cast<int>(
+        std::min<size_t>(size_t{1} << 15, devSlmInts - 2 * Coop::kRadix - 8));
+    minCtas = static_cast<int>((numColumns + maxChunk - 1) / maxChunk);
+  }
+  // The cooperative path needs all minCtas WGs of a row co-resident; rows too
+  // wide for that take the single-WG path.
   if (numColumns >
           vllm::PersistentTopKKernel<kNumThreadsPerBlock>::kFiltered4096Max &&
-      static_cast<int>(numRows) < xeCoresProbe) {
-    constexpr int kCoopThreads = 256;
-    using Coop = vllm::PersistentTopKCoopKernel<kCoopThreads>;
-
+      static_cast<int>(numRows) < xeCoresProbe && minCtas <= xeCoresProbe) {
     const int xeCores = xeCoresProbe;
 
     // Fill the device first with groups (one row's worth of parallelism each),
@@ -1366,25 +1380,13 @@ void persistent_topk(
 
     int ctasPerGroup = xeCores / numGroups;
     if (ctasPerGroup < 1) ctasPerGroup = 1;
-    // Cap chunks so each WG's ordered chunk plus its histograms fits in SLM:
-    // 32768 ints = 128 KB, less on devices with 128 KB of SLM (e.g. BMG).
-    const size_t devSlmInts =
-        (queue.get_device().get_info<sycl::info::device::local_mem_size>() -
-         kSlmReserve) /
-        sizeof(int);
-    const int kMaxChunk = static_cast<int>(
-        std::min<size_t>(size_t{1} << 15, devSlmInts - 2 * Coop::kRadix - 8));
-    const int minCtas =
-        static_cast<int>((numColumns + kMaxChunk - 1) / kMaxChunk);
     if (ctasPerGroup < minCtas) ctasPerGroup = minCtas;
 
     // Residency invariant for the spinning gbarrier(): every launched
     // work-group must be co-resident, i.e. totalWgs = numGroups*ctasPerGroup
-    // <= xeCores. Raising ctasPerGroup to minCtas (wide rows) can break this.
-    // First clamp ctasPerGroup to xeCores (a single group must at least fit),
-    // then shrink numGroups so the product stays within the bound. Rows beyond
-    // numGroups are handled by the kernel's round-robin iterations.
-    if (ctasPerGroup > xeCores) ctasPerGroup = xeCores;
+    // <= xeCores. minCtas <= xeCores, so one group always fits; shrink
+    // numGroups so the product stays within the bound. Rows beyond numGroups
+    // are handled by the kernel's round-robin iterations.
     if (numGroups * ctasPerGroup > xeCores) {
       numGroups = xeCores / ctasPerGroup;
       if (numGroups < 1) numGroups = 1;

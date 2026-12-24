@@ -245,3 +245,22 @@ def test_fused_topk_sigmoid(n_token: int, n_hidden: int, n_expert: int,
                                test_topk_ids,
                                atol=0,
                                rtol=0)
+
+
+@pytest.mark.parametrize("bump", [0.0, 2.0**-23])
+def test_fused_topk_sigmoid_lossy_bucket_boundary(bump):
+    # Selection scores 1 at experts 0-8, 1 + bump at expert 9 and -1
+    # elsewhere: one lossy bucket straddles the top-8 boundary.
+    n_expert, topk = 256, 8
+    logits = torch.zeros(1, n_expert)
+    bias = torch.full((n_expert, ), -1.5)
+    bias[:10] = 0.5
+    bias[9] = 0.5 + bump
+    ref_weights, ref_ids = topk_sigmoid(torch.empty(1, 1), logits, topk,
+                                        False, bias=bias)
+    assert ref_ids[0, 0].item() == (9 if bump else 0)
+    weights, ids = fused_topk_sigmoid(torch.empty(1, 1, device="xpu"),
+                                      logits.to("xpu"), topk, False,
+                                      bias=bias.to("xpu"))
+    torch.testing.assert_close(ids.cpu(), ref_ids, rtol=0, atol=0)
+    torch.testing.assert_close(weights.cpu(), ref_weights, rtol=0, atol=0)

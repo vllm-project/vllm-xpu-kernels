@@ -224,7 +224,8 @@ struct TopkNetKernel {
 #pragma unroll
       for (int i = 0; i < kEpl; ++i) {
         s[i] *= inv;
-        // Softmax is monotone: select on the logits.
+        // Softmax is monotone: select on the logits. Distinct logits whose
+        // fp32 weights round equal keep the logit order.
         sel[i] = HAS_BIAS ? s[i] + b[i] : x[i];
       }
     } else {
@@ -345,6 +346,9 @@ struct TopkNetKernel {
     }
     collide &= lossy;
     bool exact = true;
+    // Equal values straddle the top-k boundary: the rest of that bucket is
+    // checked off the hot path.
+    bool verify = false;
     if (sycl::any_of_group(sg, collide)) {
       float prev = from_owner(sg, sel, wid[0]);
 #pragma unroll
@@ -353,19 +357,40 @@ struct TopkNetKernel {
             j + 1 < 8 ? top[j + 1 < 8 ? j + 1 : 7] : rejected;
         const float next =
             from_owner(sg, sel, static_cast<int>(kEMask - (next_key & kEMask)));
-        exact &= !collide || ((top[j] >> kEB) != (next_key >> kEB)) ||
-                 (prev == next);
+        const bool same = (top[j] >> kEB) == (next_key >> kEB);
+        exact &= !collide || !same || (prev == next);
+        if (j + 1 == TOPK) verify = collide && same;
         prev = next;
       }
+      verify &= exact;
     }
     write_row(sg, row, lane, active, s, wid);
 
     // Rare; after the store.
-    if (!sycl::all_of_group(sg, exact)) {
+    if (!sycl::all_of_group(sg, exact && !verify)) {
       float s2[kEpl], sel2[kEpl];
       load_scores(sg, row_in, lane, s2, sel2);
-      exact_select(sg, lane, sel2, wid);
-      write_row(sg, row, lane, active && !exact, s2, wid);
+      if (sycl::any_of_group(sg, verify)) {
+        // A lossy bucket can hide a larger unselected value.
+        const float bnd_val = from_owner(sg, sel2, wid[TOPK - 1]);
+        const int bo = ord_key(bnd_val);
+        const unsigned bnd = (static_cast<unsigned>(bo - base) >> shift) + 1u;
+        int above = 0;
+#pragma unroll
+        for (int i = 0; i < kEpl; ++i) {
+          const int o = ord_key(sel2[i]);
+          const unsigned rel =
+              o >= base ? (static_cast<unsigned>(o - base) >> shift) + 1u : 0u;
+          above |= rel == bnd && sel2[i] > bnd_val;
+        }
+        above =
+            lane_reduce<LANES>(sg, above, [](int p, int q) { return p | q; });
+        exact &= !verify || !above;
+      }
+      if (!sycl::all_of_group(sg, exact)) {
+        exact_select(sg, lane, sel2, wid);
+        write_row(sg, row, lane, active && !exact, s2, wid);
+      }
     }
   }
 
