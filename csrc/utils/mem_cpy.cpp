@@ -300,7 +300,8 @@ void xpuAsyncMemcpyBatch(
     for (int64_t i = 0; i < n;) {
       const uint64_t dst = dst_ptrs[i];
       uint64_t sz = sizes[i++];
-      while (i < n && dst_ptrs[i] == dst + sz) sz += sizes[i++];
+      while (i < n && dst_ptrs[i] == dst + sz)
+        sz += sizes[i++];
       if (sz == 0) continue;
       queue.memcpy(
           reinterpret_cast<void*>(dst), staging_ptr + staging_offset, sz);
@@ -325,9 +326,10 @@ void xpuAsyncMemcpyBatch(
     for (int64_t i = 0; i < n;) {
       const uint64_t src_addr = src_ptrs[i];
       const uint64_t dst_addr = dst_ptrs[i];
-      const void* host = registered_host_ptrs
-          ? reinterpret_cast<const void*>(registered_host_ptrs[i])
-          : nullptr;
+      const void* host =
+          registered_host_ptrs
+              ? reinterpret_cast<const void*>(registered_host_ptrs[i])
+              : nullptr;
       uint64_t sz = sizes[i++];
       if (sz == 0) continue;
       const bool in_registration =
