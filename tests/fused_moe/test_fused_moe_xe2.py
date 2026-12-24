@@ -631,6 +631,38 @@ def test_fused_moe_mxfp4(m, n, k, e, topk, dtype, has_bias, activation):
     torch.testing.assert_close(output, ref_out, rtol=rtol, atol=atol)
 
 
+def test_fused_moe_mxfp4_clamped_relu2_no_mul():
+    seed_everything(7)
+    hidden, intermediate = 768, 1024
+    dtype = torch.bfloat16
+    group_size = 32
+    limit = 16.0
+    x = torch.randn(4, hidden, dtype=dtype, device=DEVICE)
+    w13 = torch.randint(0, 256, (1, intermediate, hidden // 2),
+                        dtype=torch.uint8, device=DEVICE)
+    w2 = torch.randint(0, 256, (1, hidden, intermediate // 2),
+                       dtype=torch.uint8, device=DEVICE)
+    s13 = torch.full((1, intermediate, hidden // group_size), 124,
+                     dtype=torch.uint8, device=DEVICE)
+    s2 = torch.full((1, hidden, intermediate // group_size), 119,
+                    dtype=torch.uint8, device=DEVICE)
+    ref_w13 = dequantize_mxfp4(w13[0], s13[0], group_size, dtype)
+    ref_w2 = dequantize_mxfp4(w2[0], s2[0], group_size, dtype)
+    gemm1 = (x.float() @ ref_w13.float().T).to(dtype)
+    clamped = (limit * torch.tanh(gemm1.float() / limit)).to(dtype)
+    expected = (clamped.relu().square().float() @ ref_w2.float().T).to(dtype)
+
+    layer = XpuFusedMoe(w13.view(torch.float4_e2m1fn_x2), s13, None,
+                        w2.view(torch.float4_e2m1fn_x2), s2, None,
+                        1, "clamped_relu2_no_mul", 1,
+                        clamped_relu2_limit=limit)
+    layer.prepack_weights()
+    output = torch.empty_like(x)
+    layer.apply(output, x, torch.ones((x.size(0), 1), device=DEVICE),
+                torch.zeros((x.size(0), 1), dtype=torch.int64, device=DEVICE))
+    torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
+
+
 @pytest.mark.parametrize("m,n,k", [(1, 256, 128), (4, 256, 128)])
 @pytest.mark.parametrize("e", [4])
 @pytest.mark.parametrize("topk", [2])
