@@ -7,8 +7,7 @@ import torch
 import vllm_xpu_kernels._xpu_C  # noqa: F401
 from tests.ops.fp8_quant_op import scaled_fp8_quant
 from tests.utils import format_tc, run_with_xpu_graph, seed_everything
-from vllm_xpu_kernels.fused_moe_interface import (REF_FUSED_MOE_ENV,
-                                                 XpuFusedMoe)
+from vllm_xpu_kernels.fused_moe_interface import REF_FUSED_MOE_ENV, XpuFusedMoe
 from vllm_xpu_kernels.moe_utils import qdq_act
 
 pytestmark = pytest.mark.skipif(
