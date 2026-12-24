@@ -577,7 +577,8 @@ inline void launch_filter_mode(
               float* row = logits + batch_id * vocab_size;
               const int k = has_k ? top_k[batch_id] : vocab_size;
               const float p = has_p ? top_p[batch_id] : 1.0f;
-              const FilterScratch scratch{&candidates[0], &indices[0], &count[0]};
+              const FilterScratch scratch{
+                  &candidates[0], &indices[0], &count[0]};
               if constexpr (has_p) {
                 if (p >= kHighTopP && p < 1.0f) {
                   [[clang::noinline]] filter_row<has_k, has_p, double>(
