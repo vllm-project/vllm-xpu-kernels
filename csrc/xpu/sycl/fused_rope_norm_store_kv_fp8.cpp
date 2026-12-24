@@ -9,8 +9,11 @@
  *
  * Design: 1 sub-group = 1 (token, KV-group).
  * Each sub-group loops over Q_PER_KV Q heads + 1 K head + 1 V head.
- * cos/sin cache and norm weights are staged in SLM to avoid redundant
- * global memory reads across the Q_PER_KV+1 head iterations.
+ * Each lane owns interleaved NeoX pairs (2*lane..2*lane+1 and
+ * HEAD_DIM/2 + 2*lane..2*lane+1), so cos/sin and norm weights stay in
+ * registers without SLM staging, work-group barriers, or cross-half NeoX
+ * sub-group shuffles. FP8 pairs are coalesced into 32-bit stores via
+ * adjacent-lane shift_group_left(..., 1).
  *
  * KV cache layout:
  *   key_cache / value_cache: [num_blocks, block_size, num_kv_heads, head_dim]
@@ -41,9 +44,14 @@ class fused_rope_norm_store_kv_fp8_kernel {
  public:
   static constexpr int SG_SIZE = 32;
   static constexpr int ELEMS = HEAD_DIM / SG_SIZE;  // 4 for HEAD_DIM=128
+  static constexpr int HALF_DIM = HEAD_DIM / 2;     // 64
+  static constexpr int HALF_ELEMS = ELEMS / 2;      // 2
 
   static_assert(
       HEAD_DIM % (SG_SIZE * 2) == 0, "HEAD_DIM must be divisible by 64");
+  static_assert(
+      HALF_ELEMS == 2,
+      "Interleaved NeoX 32-bit FP8 store packing assumes HEAD_DIM == 128");
 
   fused_rope_norm_store_kv_fp8_kernel(
       const scalar_t* __restrict__ qkv,
@@ -65,8 +73,7 @@ class fused_rope_norm_store_kv_fp8_kernel {
       const int block_size,
       const int64_t kv_page_stride,
       const int64_t kv_seq_stride,
-      const int64_t kv_head_stride,
-      sycl::local_accessor<float, 1> slm)
+      const int64_t kv_head_stride)
       : qkv_(qkv),
         out_q_(out_q),
         q_scale_out_(q_scale_out),
@@ -86,60 +93,51 @@ class fused_rope_norm_store_kv_fp8_kernel {
         block_size_(block_size),
         kv_page_stride_(kv_page_stride),
         kv_seq_stride_(kv_seq_stride),
-        kv_head_stride_(kv_head_stride),
-        slm_(slm) {}
+        kv_head_stride_(kv_head_stride) {}
 
   void operator() [[sycl::reqd_sub_group_size(SG_SIZE)]] (
       const sycl::nd_item<1>& item) const {
     auto sg = item.get_sub_group();
     const int lane = sg.get_local_linear_id();
-    const int sg_in_wg = sg.get_group_linear_id();
-    const int sgs_per_wg = sg.get_group_linear_range();
-    const int global_sg = item.get_group(0) * sgs_per_wg + sg_in_wg;
+    const int global_sg = item.get_group(0) * sg.get_group_linear_range() +
+                          sg.get_group_linear_id();
 
     const int token_idx = global_sg / num_kv_heads_;
+    if (token_idx >= num_tokens_) return;
     const int kv_head = global_sg % num_kv_heads_;
 
-    const bool valid = (token_idx < num_tokens_);
+    const int half_off = lane * HALF_ELEMS;
 
-    float* slm_base =
-        slm_.template get_multi_ptr<sycl::access::decorated::no>().get();
-    float* my_cos_sin = slm_base + sg_in_wg * HEAD_DIM;
-    float* slm_q_norm = slm_base + sgs_per_wg * HEAD_DIM;
-    float* slm_k_norm = slm_q_norm + HEAD_DIM;
+    using fvec_t = vllm::xpu::aligned_vec<float, HALF_ELEMS>;
+    const int64_t pos_id = positions_[token_idx];
+    const float* cs_global = cos_sin_cache_ + pos_id * HEAD_DIM;
+    const fvec_t cos_v = *reinterpret_cast<const fvec_t*>(cs_global + half_off);
+    const fvec_t sin_v =
+        *reinterpret_cast<const fvec_t*>(cs_global + HALF_DIM + half_off);
+    float cos_r[HALF_ELEMS] = {cos_v[0], cos_v[1]};
+    float sin_r[HALF_ELEMS] = {sin_v[0], sin_v[1]};
 
-    const int lane_offset = lane * ELEMS;
-    if (valid) {
-      const int64_t pos_id = positions_[token_idx];
-      const float* cs_global = cos_sin_cache_ + pos_id * HEAD_DIM;
-#pragma unroll
-      for (int i = 0; i < ELEMS; i++) {
-        my_cos_sin[lane_offset + i] = cs_global[lane_offset + i];
-      }
+    const bool norm_before =
+        qk_norm_policy_ == static_cast<int>(QkNormPolicy::NORM_THEN_ROPE);
+    const bool norm_after =
+        qk_norm_policy_ == static_cast<int>(QkNormPolicy::ROPE_THEN_NORM);
+    const bool apply_q_norm =
+        (q_norm_weight_ != nullptr) && (norm_before || norm_after);
+    const bool apply_k_norm =
+        (k_norm_weight_ != nullptr) && (norm_before || norm_after);
+
+    float q_nw_f[HALF_ELEMS], q_nw_p[HALF_ELEMS];
+    if (apply_q_norm) {
+      const fvec_t qf =
+          *reinterpret_cast<const fvec_t*>(q_norm_weight_ + half_off);
+      const fvec_t qp = *reinterpret_cast<const fvec_t*>(
+          q_norm_weight_ + HALF_DIM + half_off);
+      q_nw_f[0] = qf[0];
+      q_nw_f[1] = qf[1];
+      q_nw_p[0] = qp[0];
+      q_nw_p[1] = qp[1];
     }
 
-    if (sg_in_wg == 0 &&
-        qk_norm_policy_ != static_cast<int>(QkNormPolicy::NONE)) {
-      if (q_norm_weight_ != nullptr) {
-#pragma unroll
-        for (int i = 0; i < ELEMS; i++) {
-          slm_q_norm[lane_offset + i] = q_norm_weight_[lane_offset + i];
-        }
-      }
-      if (k_norm_weight_ != nullptr) {
-#pragma unroll
-        for (int i = 0; i < ELEMS; i++) {
-          slm_k_norm[lane_offset + i] = k_norm_weight_[lane_offset + i];
-        }
-      }
-    }
-
-    sycl::group_barrier(item.get_group());
-
-    // Early exit for invalid sub-groups (AFTER barrier).
-    if (!valid) return;
-
-    // ---- Pre-compute KV cache destination (BSHD byte offset) ----
     const int64_t slot_idx = slot_mapping_[token_idx];
     const bool valid_slot = slot_idx >= 0;
     int64_t cache_offset = 0;
@@ -151,205 +149,206 @@ class fused_rope_norm_store_kv_fp8_kernel {
                      static_cast<int64_t>(kv_head) * kv_head_stride_;
     }
 
-    // Pre-compute QKV offsets.
     const int q_size = num_q_heads_ * HEAD_DIM;
     const int kv_size = num_kv_heads_ * HEAD_DIM;
     const int qkv_stride = q_size + 2 * kv_size;
     const int64_t qkv_token_base = static_cast<int64_t>(token_idx) * qkv_stride;
     const int q_head_start = kv_head * Q_PER_KV;
 
-    const int half_dim = HEAD_DIM / 2;
-    const float* cos_ptr = my_cos_sin;
-    const float* sin_ptr = my_cos_sin + half_dim;
-    // An absent norm weight skips that normalization.
-    const bool apply_q_norm = q_norm_weight_ != nullptr;
-    const bool apply_k_norm = k_norm_weight_ != nullptr;
-
-    // ==========================================================
-    // Process Q_PER_KV Q heads: Norm → RoPE → FP8 quant → store
-    // ==========================================================
-#pragma unroll
+    using load_vec_t = vllm::xpu::aligned_vec<scalar_t, HALF_ELEMS>;
+#pragma clang loop unroll(disable)
     for (int qh = 0; qh < Q_PER_KV; qh++) {
       const int head = q_head_start + qh;
-
-      // Load Q head from global memory.
-      float elems[ELEMS];
-      const int64_t q_offset = qkv_token_base + head * HEAD_DIM + lane_offset;
-#pragma unroll
-      for (int i = 0; i < ELEMS; i++) {
-        elems[i] = static_cast<float>(qkv_[q_offset + i]);
-      }
-
-      // Norm before RoPE.
-      if (apply_q_norm &&
-          qk_norm_policy_ == static_cast<int>(QkNormPolicy::NORM_THEN_ROPE)) {
-        apply_rms_norm(sg, lane, elems, slm_q_norm);
-      }
-
-      // RoPE.
-      apply_rope_neox(sg, lane, elems, cos_ptr, sin_ptr);
-
-      // Norm after RoPE.
-      if (apply_q_norm &&
-          qk_norm_policy_ == static_cast<int>(QkNormPolicy::ROPE_THEN_NORM)) {
-        apply_rms_norm(sg, lane, elems, slm_q_norm);
-      }
-
-      // FP8 quantize Q and store.
-      store_q(sg, lane, elems, token_idx, head);
+      const int64_t q_base = qkv_token_base + head * HEAD_DIM + half_off;
+      const load_vec_t vf = *reinterpret_cast<const load_vec_t*>(qkv_ + q_base);
+      const load_vec_t vp =
+          *reinterpret_cast<const load_vec_t*>(qkv_ + q_base + HALF_DIM);
+      float ef[HALF_ELEMS] = {
+          static_cast<float>(vf[0]), static_cast<float>(vf[1])};
+      float ep[HALF_ELEMS] = {
+          static_cast<float>(vp[0]), static_cast<float>(vp[1])};
+      if (apply_q_norm && norm_before)
+        apply_rms_norm(sg, ef, ep, q_nw_f, q_nw_p);
+      apply_rope_neox(ef, ep, cos_r, sin_r);
+      if (apply_q_norm && norm_after)
+        apply_rms_norm(sg, ef, ep, q_nw_f, q_nw_p);
+      store_q(sg, lane, half_off, ef, ep, token_idx, head);
     }
 
-    // ==========================================================
-    // Process K head: Norm → RoPE → FP8 quant → store to KV cache
-    // ==========================================================
-    {
-      float elems[ELEMS];
-      const int64_t k_offset =
-          qkv_token_base + q_size + kv_head * HEAD_DIM + lane_offset;
-#pragma unroll
-      for (int i = 0; i < ELEMS; i++) {
-        elems[i] = static_cast<float>(qkv_[k_offset + i]);
-      }
+    if (valid_slot) {
+      const int64_t k_base =
+          qkv_token_base + q_size + kv_head * HEAD_DIM + half_off;
+      const load_vec_t kf_v =
+          *reinterpret_cast<const load_vec_t*>(qkv_ + k_base);
+      const load_vec_t kp_v =
+          *reinterpret_cast<const load_vec_t*>(qkv_ + k_base + HALF_DIM);
+      using v_load_t = vllm::xpu::aligned_vec<scalar_t, ELEMS>;
+      const int lane_offset = lane * ELEMS;
+      const v_load_t vv = *reinterpret_cast<const v_load_t*>(
+          qkv_ + qkv_token_base + q_size + kv_size + kv_head * HEAD_DIM +
+          lane_offset);
 
-      if (apply_k_norm &&
-          qk_norm_policy_ == static_cast<int>(QkNormPolicy::NORM_THEN_ROPE)) {
-        apply_rms_norm(sg, lane, elems, slm_k_norm);
-      }
+      float ef[HALF_ELEMS] = {
+          static_cast<float>(kf_v[0]), static_cast<float>(kf_v[1])};
+      float ep[HALF_ELEMS] = {
+          static_cast<float>(kp_v[0]), static_cast<float>(kp_v[1])};
 
-      apply_rope_neox(sg, lane, elems, cos_ptr, sin_ptr);
-
-      if (apply_k_norm &&
-          qk_norm_policy_ == static_cast<int>(QkNormPolicy::ROPE_THEN_NORM)) {
-        apply_rms_norm(sg, lane, elems, slm_k_norm);
+      float k_nw_f[HALF_ELEMS], k_nw_p[HALF_ELEMS];
+      if (apply_k_norm) {
+        const fvec_t kf =
+            *reinterpret_cast<const fvec_t*>(k_norm_weight_ + half_off);
+        const fvec_t kp = *reinterpret_cast<const fvec_t*>(
+            k_norm_weight_ + HALF_DIM + half_off);
+        k_nw_f[0] = kf[0];
+        k_nw_f[1] = kf[1];
+        k_nw_p[0] = kp[0];
+        k_nw_p[1] = kp[1];
       }
+      if (apply_k_norm && norm_before)
+        apply_rms_norm(sg, ef, ep, k_nw_f, k_nw_p);
+      apply_rope_neox(ef, ep, cos_r, sin_r);
+      if (apply_k_norm && norm_after)
+        apply_rms_norm(sg, ef, ep, k_nw_f, k_nw_p);
+      store_k_to_cache(
+          sg, lane, half_off, ef, ep, k_cache_, cache_offset, *k_scale_);
 
-      // Write K to cache.
-      if (valid_slot) {
-        store_kv_to_cache(lane, elems, k_cache_, cache_offset, *k_scale_);
-      }
-    }
-
-    // ==========================================================
-    // Process V head: FP8 quant → store to KV cache (no norm/RoPE)
-    // ==========================================================
-    {
-      float elems[ELEMS];
-      const int64_t v_offset =
-          qkv_token_base + q_size + kv_size + kv_head * HEAD_DIM + lane_offset;
-#pragma unroll
-      for (int i = 0; i < ELEMS; i++) {
-        elems[i] = static_cast<float>(qkv_[v_offset + i]);
-      }
-
-      if (valid_slot) {
-        store_kv_to_cache(lane, elems, v_cache_, cache_offset, *v_scale_);
-      }
+      float elems[ELEMS] = {
+          static_cast<float>(vv[0]),
+          static_cast<float>(vv[1]),
+          static_cast<float>(vv[2]),
+          static_cast<float>(vv[3])};
+      store_v_to_cache(lane_offset, elems, v_cache_, cache_offset, *v_scale_);
     }
   }
 
  private:
-  void apply_rms_norm(
+  static inline void apply_rms_norm(
       const sycl::sub_group& sg,
-      int lane,
-      float* elems,
-      const float* norm_weight) const {
-    float sum_sq = 0.0f;
-#pragma unroll
-    for (int i = 0; i < ELEMS; i++) {
-      sum_sq += elems[i] * elems[i];
-    }
+      float (&ef)[HALF_ELEMS],
+      float (&ep)[HALF_ELEMS],
+      const float (&nw_f)[HALF_ELEMS],
+      const float (&nw_p)[HALF_ELEMS]) {
+    float sum_sq =
+        ef[0] * ef[0] + ep[0] * ep[0] + ef[1] * ef[1] + ep[1] * ep[1];
     sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
-    float rms_rcp = sycl::rsqrt(sum_sq / static_cast<float>(HEAD_DIM) + 1e-6f);
+    const float rms_rcp =
+        sycl::rsqrt(sum_sq / static_cast<float>(HEAD_DIM) + 1e-6f);
+    ef[0] *= rms_rcp * nw_f[0];
+    ef[1] *= rms_rcp * nw_f[1];
+    ep[0] *= rms_rcp * nw_p[0];
+    ep[1] *= rms_rcp * nw_p[1];
+  }
 
+  static inline void apply_rope_neox(
+      float (&ef)[HALF_ELEMS],
+      float (&ep)[HALF_ELEMS],
+      const float (&cos_r)[HALF_ELEMS],
+      const float (&sin_r)[HALF_ELEMS]) {
 #pragma unroll
-    for (int i = 0; i < ELEMS; i++) {
-      elems[i] *= rms_rcp * norm_weight[lane * ELEMS + i];
+    for (int i = 0; i < HALF_ELEMS; i++) {
+      const float x1 = ef[i], x2 = ep[i];
+      ef[i] = x1 * cos_r[i] - x2 * sin_r[i];
+      ep[i] = x2 * cos_r[i] + x1 * sin_r[i];
     }
   }
 
-  void apply_rope_neox(
-      const sycl::sub_group& sg,
-      int lane,
-      float* elems,
-      const float* cos_ptr,
-      const float* sin_ptr) const {
-    constexpr int pair_offset = (HEAD_DIM / 2) / ELEMS;
-
-    sycl::group_barrier(sg);
+  static inline uint16_t
+  pack_fp8_pair(const float (&vals)[HALF_ELEMS], float inv_scale) {
+    uint16_t packed = 0;
 #pragma unroll
-    for (int i = 0; i < ELEMS; i++) {
-      float partner = sycl::permute_group_by_xor(sg, elems[i], pair_offset);
-      if (lane < pair_offset) {
-        partner = -partner;
-      }
-      int dim_idx = lane * ELEMS + i;
-      dim_idx = (dim_idx * 2) % HEAD_DIM;
-      int half_idx = dim_idx / 2;
-      elems[i] = elems[i] * cos_ptr[half_idx] + partner * sin_ptr[half_idx];
+    for (int i = 0; i < HALF_ELEMS; i++) {
+      float v = sycl::fmin(
+          sycl::fmax(vals[i] * inv_scale, -kFp8E4m3Max), kFp8E4m3Max);
+      uint8_t byte = sycl::bit_cast<uint8_t>(static_cast<at::Float8_e4m3fn>(v));
+      packed |= static_cast<uint16_t>(byte) << (i * 8);
     }
-    sycl::group_barrier(sg);
+    return packed;
   }
 
-  /// Store Q: FP8 per-token-per-head dynamic quant, or bf16.
-  void store_q(
+  static inline void store_fp8_halves(
       const sycl::sub_group& sg,
       int lane,
-      float* elems,
+      int half_off,
+      const float (&ef)[HALF_ELEMS],
+      const float (&ep)[HALF_ELEMS],
+      uint8_t* dst_head,
+      float inv_scale) {
+    const uint16_t pf = pack_fp8_pair(ef, inv_scale);
+    const uint16_t pp = pack_fp8_pair(ep, inv_scale);
+    const uint16_t pf_next = sycl::shift_group_left(sg, pf, 1);
+    const uint16_t pp_next = sycl::shift_group_left(sg, pp, 1);
+    if ((lane & 1) == 0) {
+      uint8_t* dst = dst_head + half_off;
+      *reinterpret_cast<uint32_t*>(dst) =
+          static_cast<uint32_t>(pf) | (static_cast<uint32_t>(pf_next) << 16);
+      *reinterpret_cast<uint32_t*>(dst + HALF_DIM) =
+          static_cast<uint32_t>(pp) | (static_cast<uint32_t>(pp_next) << 16);
+    }
+  }
+
+  inline void store_q(
+      const sycl::sub_group& sg,
+      int lane,
+      int half_off,
+      const float (&ef)[HALF_ELEMS],
+      const float (&ep)[HALF_ELEMS],
       int token_idx,
       int head_idx) const {
+    const int64_t head_base =
+        (static_cast<int64_t>(token_idx) * num_q_heads_ + head_idx) * HEAD_DIM;
     if constexpr (USE_FP8) {
-      float local_max = 0.0f;
-#pragma unroll
-      for (int i = 0; i < ELEMS; i++) {
-        local_max = sycl::fmax(local_max, sycl::fabs(elems[i]));
-      }
-      float absmax =
+      float local_max = sycl::fmax(
+          sycl::fmax(sycl::fabs(ef[0]), sycl::fabs(ep[0])),
+          sycl::fmax(sycl::fabs(ef[1]), sycl::fabs(ep[1])));
+      const float absmax =
           sycl::reduce_over_group(sg, local_max, sycl::maximum<float>());
-      float scale = sycl::fmax(absmax / kFp8E4m3Max, 1e-12f);
-      float inv_scale = 1.0f / scale;
-
-      if (lane == 0) {
-        q_scale_out_[token_idx * num_q_heads_ + head_idx] = scale;
-      }
-
-      const int64_t out_off =
-          (static_cast<int64_t>(token_idx) * num_q_heads_ + head_idx) *
-              HEAD_DIM +
-          lane * ELEMS;
-      uint32_t packed = 0;
-#pragma unroll
-      for (int i = 0; i < ELEMS; i++) {
-        float v = sycl::fmin(
-            sycl::fmax(elems[i] * inv_scale, -kFp8E4m3Max), kFp8E4m3Max);
-        uint8_t byte =
-            sycl::bit_cast<uint8_t>(static_cast<at::Float8_e4m3fn>(v));
-        packed |= (static_cast<uint32_t>(byte) << (i * 8));
-      }
-      *reinterpret_cast<uint32_t*>(out_q_ + out_off) = packed;
+      const float scale = sycl::fmax(absmax / kFp8E4m3Max, 1e-12f);
+      const float inv_scale = 1.0f / scale;
+      if (lane == 0) q_scale_out_[token_idx * num_q_heads_ + head_idx] = scale;
+      store_fp8_halves(
+          sg, lane, half_off, ef, ep, out_q_ + head_base, inv_scale);
     } else {
-      const int64_t out_off =
-          (static_cast<int64_t>(token_idx) * num_q_heads_ + head_idx) *
-              HEAD_DIM +
-          lane * ELEMS;
-      auto* dst = reinterpret_cast<scalar_t*>(out_q_) + out_off;
-#pragma unroll
-      for (int i = 0; i < ELEMS; i++) {
-        dst[i] = static_cast<scalar_t>(elems[i]);
-      }
+      using store_vec_t = vllm::xpu::aligned_vec<scalar_t, HALF_ELEMS>;
+      store_vec_t sf{
+          static_cast<scalar_t>(ef[0]), static_cast<scalar_t>(ef[1])};
+      store_vec_t sp{
+          static_cast<scalar_t>(ep[0]), static_cast<scalar_t>(ep[1])};
+      auto* dst = reinterpret_cast<scalar_t*>(out_q_) + head_base + half_off;
+      *reinterpret_cast<store_vec_t*>(dst) = sf;
+      *reinterpret_cast<store_vec_t*>(dst + HALF_DIM) = sp;
     }
   }
 
-  void store_kv_to_cache(
+  inline void store_k_to_cache(
+      const sycl::sub_group& sg,
       int lane,
-      float* elems,
+      int half_off,
+      const float (&ef)[HALF_ELEMS],
+      const float (&ep)[HALF_ELEMS],
       uint8_t* cache_ptr,
       int64_t base_offset,
       float scale) const {
-    constexpr int KV_ELEM_SZ = USE_FP8 ? 1 : static_cast<int>(sizeof(scalar_t));
-    uint8_t* dst = cache_ptr + base_offset + lane * ELEMS * KV_ELEM_SZ;
-
     if constexpr (USE_FP8) {
-      float inv_scale = 1.0f / scale;
+      store_fp8_halves(
+          sg, lane, half_off, ef, ep, cache_ptr + base_offset, 1.0f / scale);
+    } else {
+      auto* bf_dst =
+          reinterpret_cast<scalar_t*>(cache_ptr + base_offset) + half_off;
+      bf_dst[0] = static_cast<scalar_t>(ef[0]);
+      bf_dst[1] = static_cast<scalar_t>(ef[1]);
+      bf_dst[HALF_DIM + 0] = static_cast<scalar_t>(ep[0]);
+      bf_dst[HALF_DIM + 1] = static_cast<scalar_t>(ep[1]);
+    }
+  }
+
+  inline void store_v_to_cache(
+      int lane_offset,
+      const float (&elems)[ELEMS],
+      uint8_t* cache_ptr,
+      int64_t base_offset,
+      float scale) const {
+    if constexpr (USE_FP8) {
+      const float inv_scale = 1.0f / scale;
       uint32_t packed = 0;
 #pragma unroll
       for (int i = 0; i < ELEMS; i++) {
@@ -359,13 +358,14 @@ class fused_rope_norm_store_kv_fp8_kernel {
             sycl::bit_cast<uint8_t>(static_cast<at::Float8_e4m3fn>(v));
         packed |= (static_cast<uint32_t>(byte) << (i * 8));
       }
-      *reinterpret_cast<uint32_t*>(dst) = packed;
+      *reinterpret_cast<uint32_t*>(cache_ptr + base_offset + lane_offset) =
+          packed;
     } else {
-      auto* bf_dst = reinterpret_cast<scalar_t*>(dst);
+      auto* bf_dst =
+          reinterpret_cast<scalar_t*>(cache_ptr + base_offset) + lane_offset;
 #pragma unroll
-      for (int i = 0; i < ELEMS; i++) {
+      for (int i = 0; i < ELEMS; i++)
         bf_dst[i] = static_cast<scalar_t>(elems[i]);
-      }
     }
   }
 
@@ -389,7 +389,6 @@ class fused_rope_norm_store_kv_fp8_kernel {
   const int64_t kv_page_stride_;
   const int64_t kv_seq_stride_;
   const int64_t kv_head_stride_;
-  sycl::local_accessor<float, 1> slm_;
 };
 
 template <typename scalar_t>
@@ -438,40 +437,36 @@ void launch_fused_rope_norm_store_kv_fp8(
   constexpr int SGS_PER_WG = WG_SIZE / 32;
   const int total_sgs = num_tokens * num_kv_heads;
   const int grid_sz = (total_sgs + SGS_PER_WG - 1) / SGS_PER_WG;
-  const bool use_norm = qk_norm_policy != 0;
-  const int slm_size = SGS_PER_WG * head_dim + (use_norm ? 2 * head_dim : 0);
 
-#define LAUNCH(USE_FP8_V, Q_PER_KV_V)                                  \
-  queue.submit([&](sycl::handler& cgh) {                               \
-    sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_size), cgh); \
-    cgh.parallel_for(                                                  \
-        sycl::nd_range<1>(grid_sz * WG_SIZE, WG_SIZE),                 \
-        fused_rope_norm_store_kv_fp8_kernel<                           \
-            sycl_t,                                                    \
-            128,                                                       \
-            USE_FP8_V,                                                 \
-            Q_PER_KV_V>(                                               \
-            qkv_ptr,                                                   \
-            out_q_ptr,                                                 \
-            q_scale_ptr,                                               \
-            cos_sin_ptr,                                               \
-            positions_ptr,                                             \
-            k_cache_ptr,                                               \
-            v_cache_ptr,                                               \
-            slot_mapping_ptr,                                          \
-            num_q_heads,                                               \
-            num_kv_heads,                                              \
-            num_tokens,                                                \
-            q_norm_weight_ptr,                                         \
-            k_norm_weight_ptr,                                         \
-            qk_norm_policy,                                            \
-            k_scale,                                                   \
-            v_scale,                                                   \
-            block_size,                                                \
-            kv_page_stride,                                            \
-            kv_seq_stride,                                             \
-            kv_head_stride,                                            \
-            slm));                                                     \
+#define LAUNCH(USE_FP8_V, Q_PER_KV_V)                  \
+  queue.submit([&](sycl::handler& cgh) {               \
+    cgh.parallel_for(                                  \
+        sycl::nd_range<1>(grid_sz * WG_SIZE, WG_SIZE), \
+        fused_rope_norm_store_kv_fp8_kernel<           \
+            sycl_t,                                    \
+            128,                                       \
+            USE_FP8_V,                                 \
+            Q_PER_KV_V>(                               \
+            qkv_ptr,                                   \
+            out_q_ptr,                                 \
+            q_scale_ptr,                               \
+            cos_sin_ptr,                               \
+            positions_ptr,                             \
+            k_cache_ptr,                               \
+            v_cache_ptr,                               \
+            slot_mapping_ptr,                          \
+            num_q_heads,                               \
+            num_kv_heads,                              \
+            num_tokens,                                \
+            q_norm_weight_ptr,                         \
+            k_norm_weight_ptr,                         \
+            qk_norm_policy,                            \
+            k_scale,                                   \
+            v_scale,                                   \
+            block_size,                                \
+            kv_page_stride,                            \
+            kv_seq_stride,                             \
+            kv_head_stride));                          \
   })
 
   if (use_fp8) {
