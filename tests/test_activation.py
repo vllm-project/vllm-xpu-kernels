@@ -5,9 +5,10 @@ import pytest
 import torch
 
 from tests.allclose_default import get_default_atol, get_default_rtol
-from tests.ops.activation_op import (FastGELU, FatreluAndMul, GeluAndMul,
-                                     MulAndSilu, NewGELU, QuickGELU,
-                                     Relu2NoMul, SiluAndMul, ClampedRelu2NoMul)
+from tests.ops.activation_op import (ClampedRelu2NoMul, FastGELU,
+                                     FatreluAndMul, GeluAndMul, MulAndSilu,
+                                     NewGELU, QuickGELU, Relu2NoMul,
+                                     SiluAndMul)
 from tests.utils import KERNEL_DEVICE, opcheck, seed_everything
 
 DTYPES = [torch.half, torch.bfloat16, torch.float]
