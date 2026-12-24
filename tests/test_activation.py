@@ -214,6 +214,65 @@ def test_activation(
     opcheck(fn, (out, x, *getattr(layer, "opcheck_args", ())))
 
 
+@pytest.mark.parametrize("limit",
+                         [0.0, -1.0, float("nan"), float("inf"), 1e40, 1e-50])
+def test_clamped_relu2_no_mul_rejects_invalid_limit(limit: float) -> None:
+    x = torch.zeros(2, 8, device=KERNEL_DEVICE)
+    out = torch.empty_like(x)
+
+    with pytest.raises(RuntimeError, match="finite positive FP32 limit"):
+        torch.ops._C.clamped_relu2_no_mul(out, x, limit)
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("wrong_output_shape", "matching input and output shapes"),
+        ("wrong_output_dtype", "matching input and output dtypes"),
+        ("noncontiguous_input", "contiguous input and output"),
+        ("noncontiguous_output", "contiguous input and output"),
+        ("wrong_output_device", "on the same XPU device"),
+    ],
+)
+def test_clamped_relu2_no_mul_rejects_invalid_tensor_contract(
+    case: str,
+    error: str,
+) -> None:
+    x = torch.zeros(2, 8, dtype=torch.float32, device=KERNEL_DEVICE)
+    out = torch.empty_like(x)
+    if case == "wrong_output_shape":
+        out = out.view(4, 4)
+    elif case == "wrong_output_dtype":
+        out = torch.empty_like(x, dtype=torch.bfloat16)
+    elif case == "noncontiguous_input":
+        x = torch.zeros(8, 2, dtype=x.dtype, device=x.device).T
+    elif case == "noncontiguous_output":
+        out = torch.empty(8, 2, dtype=x.dtype, device=x.device).T
+    elif case == "wrong_output_device":
+        x = x[:0]
+        out = torch.empty_like(x, device="cpu")
+
+    with pytest.raises(RuntimeError, match=error):
+        torch.ops._C.clamped_relu2_no_mul(out, x, 16.0)
+
+
+def test_clamped_relu2_no_mul_accepts_empty_input() -> None:
+    x = torch.empty(0, 8, device=KERNEL_DEVICE)
+    out = torch.empty_like(x)
+    torch.ops._C.clamped_relu2_no_mul(out, x, 16.0)
+
+
+def test_clamped_relu2_no_mul_preserves_nan() -> None:
+    x = torch.tensor([[-128.0, float("nan"), 128.0]],
+                     dtype=torch.bfloat16,
+                     device=KERNEL_DEVICE)
+    out = torch.empty_like(x)
+    torch.ops._C.clamped_relu2_no_mul(out, x, 2.0)
+
+    expected = x.new_tensor([[0.0, float("nan"), 4.0]])
+    torch.testing.assert_close(out, expected, equal_nan=True)
+
+
 @pytest.mark.parametrize("limit", [7.0, 1.0])
 @pytest.mark.parametrize("alpha_beta", [(1.0, 0.0), (1.702, 1.0)])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
