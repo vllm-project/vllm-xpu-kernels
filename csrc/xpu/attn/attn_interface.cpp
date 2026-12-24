@@ -38,8 +38,7 @@ void cutlass_chunk_prefill_interface(
     std::optional<const at::Tensor>& dynamic_causal,
     std::optional<const at::Tensor>& bidir_range,
     bool bidir_clamp) {
-  const bool force_xe3p = vllm::xpu::force_xe3p_kernel();
-  if (!force_xe3p && (vllm::xpu::is_xe2_arch() || vllm::xpu::is_xe3_arch())) {
+  if (vllm::xpu::is_xe2_arch() || vllm::xpu::is_xe3_arch()) {
 #ifdef VLLM_XPU_ENABLE_XE2
     // Use XE2 cutlass kernel (also used as WA for XE3/XE3P)
     vllm::xpu::xe2::cutlass_chunk_prefill_xe2(
@@ -74,7 +73,7 @@ void cutlass_chunk_prefill_interface(
 #endif
   }
 #ifdef VLLM_XPU_ENABLE_XE3P
-  else if (force_xe3p || vllm::xpu::is_xe3p_arch()) {
+  else if (vllm::xpu::is_xe3p_arch()) {
     TORCH_CHECK(
         !dynamic_causal.has_value(),
         "dynamic_causal is not supported by the XE3P attention kernel");
@@ -148,8 +147,7 @@ void cutlass_paged_decode_interface(
     int num_sink_tokens,
     bool split_seq_major,
     const at::Tensor* q_prepacked) {
-  const bool force_xe3p = vllm::xpu::force_xe3p_kernel();
-  if (!force_xe3p && (vllm::xpu::is_xe2_arch() || vllm::xpu::is_xe3_arch())) {
+  if (vllm::xpu::is_xe2_arch() || vllm::xpu::is_xe3_arch()) {
     TORCH_CHECK(
         spec_q_len == 1,
         "Packed speculative decode is only supported by the XE3 kernel.");
@@ -199,7 +197,7 @@ void cutlass_paged_decode_interface(
 #endif
   }
 #ifdef VLLM_XPU_ENABLE_XE3P
-  else if (force_xe3p || vllm::xpu::is_xe3p_arch()) {
+  else if (vllm::xpu::is_xe3p_arch()) {
     // Use XE3 cutlass kernel for XE3P (CRI simulator)
     vllm::xpu::xe3::cutlass_paged_decode_xe3(
         queue,
@@ -251,8 +249,7 @@ bool paged_decode_uses_q32_q64_tile(
     int spec_q_len,
     int batch_size) {
 #ifdef VLLM_XPU_ENABLE_XE3P
-  if (vllm::xpu::force_xe3p_kernel() ||
-      vllm::xpu::is_xe3p_arch(query.device().index())) {
+  if (vllm::xpu::is_xe3p_arch(query.device().index())) {
     return vllm::xpu::xe3::paged_decode_uses_q32_q64_tile(
         query,
         key_cache,
@@ -276,8 +273,7 @@ int paged_decode_tile_rows(
     int spec_q_len,
     int batch_size) {
 #ifdef VLLM_XPU_ENABLE_XE3P
-  if (vllm::xpu::force_xe3p_kernel() ||
-      vllm::xpu::is_xe3p_arch(query.device().index())) {
+  if (vllm::xpu::is_xe3p_arch(query.device().index())) {
     return vllm::xpu::xe3::paged_decode_tile_rows(
         query,
         key_cache,

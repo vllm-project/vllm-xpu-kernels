@@ -1979,3 +1979,86 @@ def test_swap_blocks_batch_d2h_stream_ordering() -> None:
         assert torch.all(dst == value), (
             f"trial {t}: D2H copy read stale data -> copy ran on the wrong "
             f"device's queue (device inference resolved the wrong XPU)")
+
+
+# ---------------------------------------------------------------------------
+#  memcpy_batch_async tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("direction", COPYING_DIRECTION)
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_memcpy_batch_async(
+    direction: tuple[str, str],
+    device: str,
+) -> None:
+    """memcpy_batch_async is a thin wrapper around the same kernel used by
+    swap_blocks_batch; exercise H2D, D2H and D2D directions and check it
+    reports success."""
+    num_mappings = 64
+    num_heads = 8
+    head_size = 64
+    block_size = 8
+    num_blocks = 256
+    dtype = torch.bfloat16
+    seed = 0
+
+    seed_everything(seed)
+
+    src_device = device if direction[0] == "xpu" else "cpu"
+    dst_device = device if direction[1] == "xpu" else "cpu"
+    if "xpu" in direction:
+        torch.xpu.set_device(device)
+
+    src_blocks = random.sample(range(num_blocks), num_mappings)
+    if src_device == dst_device:
+        remaining = list(set(range(num_blocks)) - set(src_blocks))
+        dst_blocks = random.sample(remaining, num_mappings)
+    else:
+        dst_blocks = random.sample(range(num_blocks), num_mappings)
+    block_mapping = list(zip(src_blocks, dst_blocks))
+
+    src_key, src_val = create_kv_caches_with_random(num_blocks, block_size, 1,
+                                                    num_heads, head_size,
+                                                    "auto", dtype, seed,
+                                                    src_device)
+    dst_key, dst_val = create_kv_caches_with_random(num_blocks, block_size, 1,
+                                                    num_heads, head_size,
+                                                    "auto", dtype, seed,
+                                                    dst_device)
+
+    src_key_clone = src_key[0].clone()
+    src_val_clone = src_val[0].clone()
+
+    block_size_in_bytes = src_key[0].element_size() * src_key[0].stride(0)
+
+    for src_cache, dst_cache in [(src_key[0], dst_key[0]),
+                                 (src_val[0], dst_val[0])]:
+        sp, dp, sz = _build_batch_args(src_cache, dst_cache, block_mapping,
+                                       block_size_in_bytes)
+        assert ops.memcpy_batch_async(dp, sp, sz) == (0, 0)
+
+    torch.xpu.synchronize()
+
+    for sb, db in block_mapping:
+        torch.testing.assert_close(src_key_clone[sb].cpu(),
+                                   dst_key[0][db].cpu())
+        torch.testing.assert_close(src_val_clone[sb].cpu(),
+                                   dst_val[0][db].cpu())
+
+
+@torch.inference_mode()
+def test_memcpy_batch_async_empty() -> None:
+    """n=0 is a no-op and reports success."""
+    empty = torch.empty(0, dtype=torch.uint64)
+    assert ops.memcpy_batch_async(empty, empty, empty) == (0, 0)
+
+
+@torch.inference_mode()
+def test_memcpy_batch_async_rejects_mismatched_lengths() -> None:
+    dst_ptrs = torch.zeros(2, dtype=torch.uint64)
+    src_ptrs = torch.zeros(3, dtype=torch.uint64)
+    sizes = torch.zeros(2, dtype=torch.uint64)
+    with pytest.raises(RuntimeError, match="src_ptrs length"):
+        ops.memcpy_batch_async(dst_ptrs, src_ptrs, sizes)
