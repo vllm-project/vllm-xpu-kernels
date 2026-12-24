@@ -700,7 +700,8 @@ function(add_xe2_kernel_library LIBRARY_NAME)
   target_compile_options(
     ${LIBRARY_NAME} PRIVATE ${SYCL_TLA_KERNELS_COMPILE_FLAGS}
                             ${XE2_AOT_COMPILE_FLAGS} -fPIC)
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE -DVLLM_XPU_ENABLE_XE2)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE -DSYCL_INTEL_TARGET
+                                                     -DVLLM_XPU_ENABLE_XE2)
   target_include_directories(${LIBRARY_NAME} PRIVATE ${SYCL_TLA_INCLUDE_DIRS})
 
   # Link torch libraries
