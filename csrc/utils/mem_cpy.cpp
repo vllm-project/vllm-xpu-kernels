@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 
 #include "ops.h"
 #include "utils.h"
@@ -389,4 +390,44 @@ void xpu_memcpy_sync(
       TORCH_CHECK(
           false, "Unsupported memcpy kind: ", kind, " (0=H2D, 1=D2H, 2=D2D)");
   }
+}
+
+// CUmemcpySrcAccessOrder: a source is read in stream order (STREAM) or must
+// be snapshotted because no ordering is guaranteed (ANY). vLLM's XPU batch
+// memcpy caller always passes STREAM.
+constexpr int64_t kSrcAccessOrderStream = 1;
+
+/**
+ * @brief cuMemcpyBatchAsync counterpart: copies N independent (src, dst,
+ *        size) triples in a single call, amortising per-copy overhead.
+ *
+ * Thin wrapper around vllm::xpu::xpuAsyncMemcpyBatch. All entries must share
+ * the same copy direction (auto-detected from the first non-zero entry), and
+ * errors surface as C++ exceptions rather than the returned error code, so
+ * this always returns (0, 0) on success.
+ */
+std::tuple<int64_t, int64_t> memcpy_batch_async(
+    const torch::Tensor& dst_ptrs,
+    const torch::Tensor& src_ptrs,
+    const torch::Tensor& sizes,
+    int64_t src_access_order) {
+  TORCH_CHECK(src_ptrs.device().is_cpu(), "src_ptrs must be on CPU");
+  TORCH_CHECK(dst_ptrs.device().is_cpu(), "dst_ptrs must be on CPU");
+  TORCH_CHECK(sizes.device().is_cpu(), "sizes must be on CPU");
+  TORCH_CHECK(src_ptrs.dtype() == torch::kUInt64, "src_ptrs must be uint64");
+  TORCH_CHECK(dst_ptrs.dtype() == torch::kUInt64, "dst_ptrs must be uint64");
+  TORCH_CHECK(sizes.dtype() == torch::kUInt64, "sizes must be uint64");
+
+  const int64_t n = sizes.numel();
+  TORCH_CHECK(src_ptrs.numel() == n, "src_ptrs length must match sizes");
+  TORCH_CHECK(dst_ptrs.numel() == n, "dst_ptrs length must match sizes");
+
+  const bool snapshot_src = src_access_order != kSrcAccessOrderStream;
+  vllm::xpu::xpuAsyncMemcpyBatch(
+      src_ptrs.data_ptr<uint64_t>(),
+      dst_ptrs.data_ptr<uint64_t>(),
+      sizes.data_ptr<uint64_t>(),
+      n,
+      snapshot_src);
+  return {0, 0};
 }

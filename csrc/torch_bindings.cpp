@@ -355,6 +355,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("xpu_host_unregister(int ptr) -> bool");
   ops.impl("xpu_host_unregister", &xpu_host_unregister);
 
+  // Allocate exactly n_bytes of USM host memory as a uint8 CPU tensor.
+  ops.def("xpu_host_alloc(int n_bytes) -> Tensor");
+  ops.impl("xpu_host_alloc", &xpu_host_alloc);
+
   // Merge attn states
   // Implements section 2.2 of https://www.arxiv.org/pdf/2501.01005
   // can be used to combine partial attention results (in the split-KV case)
@@ -378,6 +382,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor(f!) row_indices, Tensor(g!) column_starts, "
       "Tensor(h!) n_gram_ids) -> ()");
   ops.impl("ngram_compute_n_gram_ids", torch::kXPU, &ngram_compute_n_gram_ids);
+
+  // cuMemcpyBatchAsync counterpart for vLLM's CPU KV offload paths. The
+  // target XPU device is auto-inferred from the batch's device pointer.
+  ops.def(
+      "memcpy_batch_async(Tensor dst_ptrs, Tensor src_ptrs,"
+      "                   Tensor sizes, int src_access_order=1)"
+      " -> (int, int)");
+  ops.impl("memcpy_batch_async", torch::kCPU, &memcpy_batch_async);
 }
 
 TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {

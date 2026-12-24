@@ -323,7 +323,9 @@ void cutlass_chunk_prefill_impl(
 
   // Block_size == 16 needs the *_b16 policies (TileShapeQK[1] = 16).
   // All other supported sizes (32, 64*n) divide cleanly by the default
-  // TileShapeQK[1] = 32 used in the standard chunk_policy_head* set.
+  // TileShapeQK[1] = 32 used in the standard chunk_policy_head* set. Full fp8
+  // uses its own KV tiles (64 for head 128), so fp8_policy_dispatch_impl
+  // additionally rejects block sizes that are not a multiple of that tile.
   const bool use_b16_policy = is_paged && (block_size == 16);
 
   if (use_b16_policy) {

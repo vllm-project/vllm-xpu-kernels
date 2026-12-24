@@ -706,6 +706,7 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/tensor_utils.cpp"
       "csrc/utils/mem_cpy.cpp"
       "csrc/utils/host_register.cpp"
+      "csrc/utils/host_alloc.cpp"
       "csrc/utils/mem_info.cpp"
       "csrc/topk_per_row.cpp"
       "csrc/ngram_embedding_kernels.cpp")

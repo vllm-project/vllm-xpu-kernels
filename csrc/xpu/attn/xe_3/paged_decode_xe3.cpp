@@ -25,9 +25,10 @@ bool use_q32_q64_tiles() {
 // tokens -> 24-32 rows, or 80 Q / 8 KV heads verifying 4 tokens -> 40 rows):
 // decode_policy_q32_h128_p64 (32 KB SLM) and decode_policy_q64_h128_p64 (0 KB
 // SLM) stream K/V once per work-group instead of ceil(rows / 16) 16-row
-// work-groups re-reading DRAM (16-bit Q only: full fp8 keeps the 16-row tile
-// and fp16 Q with an fp8 KV cache the 8-row tile). Set VLLM_XPU_DECODE_Q32=0
-// (or false) to keep the 16-row tile.
+// work-groups re-reading DRAM (16-bit Q and full fp8 alike; fp16 Q with an fp8
+// KV cache keeps the 8-row tile, and tiny full-fp8 grids with batch * Hkv <= 2
+// at >= 32K tokens keep 16-row tiles so the 32-split cap does not starve Xe
+// cores). Set VLLM_XPU_DECODE_Q32=0 (or false) to keep the 16-row tile.
 bool q32_q64_tile_eligible(
     int batch_size,
     int num_heads_kv,
@@ -50,10 +51,13 @@ bool q32_q64_tile_eligible(
       false,
       false,
       false>::value;
+  const bool fp8_split_cap_starved = is_fp8_q &&
+                                     int64_t{batch_size} * num_heads_kv <= 2 &&
+                                     max_seqlen_k >= 32768;
   return use_q32_q64_tiles() && head_size > HEAD_SIZE_LIMIT_2 &&
          head_size <= HEAD_SIZE_LIMIT_3 && num_q_group_size > 16 &&
-         num_q_group_size <= 64 && block_size % 64 == 0 && !is_fp8_q &&
-         !fp16_q_fp8_kv && !is_causal && !is_local && !is_sink &&
+         num_q_group_size <= 64 && block_size % 64 == 0 && !fp16_q_fp8_kv &&
+         !fp8_split_cap_starved && !is_causal && !is_local && !is_sink &&
          (num_q_group_size <= 32 ? q32_h128_tile_built : q64_h128_tile_built);
 }
 
@@ -66,10 +70,16 @@ bool is_fp8_dtype(at::ScalarType t) {
 // paged_decode_tile_rows (tests, split heuristic).
 //
 // 17..32 / 33..64 rows per KV head (packed speculative decode, e.g. Qwen3.8
-// 24/4 q_len 3..4 or Qwen3.5/3.6 16/2 q_len 3..8) with a 16-bit query use
-// decode_policy_q32_h256_p64 / decode_policy_q64_h256_p64: one work-group
-// reads K/V once for all rows instead of ceil(rows / 16) 16-row work-groups
-// each streaming it. Full fp8 keeps the 16-row tile.
+// 24/4 q_len 3..4 or Qwen3.5/3.6 16/2 q_len 3..8) use
+// decode_policy_q32_h256_p64 / decode_policy_q64_h256_p64 (16-bit Q and full
+// fp8): one work-group reads K/V once for all rows instead of ceil(rows / 16)
+// 16-row work-groups each streaming it. With per-a_tile multi-pass SLM
+// reduction, full fp8 on q32_h256_p64 runs 8-SG (4x2) at <= 17 KiB SLM (2
+// WGs/Xe-core). Full fp8 on q64_h256_p64 (8 x 1 subgroups, ReduceK = 1, no SLM
+// reduction) avoids reading K/V 3-4 times for q_len 5-8: Qwen3.6 at 32 x
+// 8K-62K tokens is 1.5-4.6x faster than on the 16-row tile on CRI. Like
+// head_dim 128, tiny full-fp8 grids (batch * Hkv <= 2 at >= 32K tokens) keep
+// the 16-row tile for 33..64 rows, so the split cap does not starve Xe cores.
 // Only the plain (non-causal, no sliding window, no sink) tuples are
 // reachable, so anything else, or a build whose config lacks the 32,256,64 /
 // 64,256,64 tuples, falls through to the 16-row tile. VLLM_XPU_DECODE_Q32=0
@@ -99,11 +109,17 @@ int h256_decode_tile_rows(
       false,
       false,
       false>::value;
+  const bool fp8_q64_split_cap_starved =
+      is_fp8_q && int64_t{batch_size} * num_heads_kv <= 2 &&
+      max_seqlen_k >= 32768;
   if (use_q32_q64_tiles() && num_q_group_size > 16 && num_q_group_size <= 64 &&
-      block_size % 64 == 0 && !is_fp8_q && !fp16_q_fp8_kv && !is_causal &&
-      !is_local && !is_sink) {
+      block_size % 64 == 0 && !fp16_q_fp8_kv && !is_causal && !is_local &&
+      !is_sink) {
     if (num_q_group_size <= 32 && q32_h256_tile_built) return 32;
-    if (num_q_group_size > 32 && q64_h256_tile_built) return 64;
+    if (num_q_group_size > 32 && q64_h256_tile_built &&
+        !fp8_q64_split_cap_starved) {
+      return 64;
+    }
   }
   if (num_q_group_size > 8 && block_size % 64 == 0 && !(is_fp8_q && is_sink) &&
       !fp16_q_fp8_kv) {

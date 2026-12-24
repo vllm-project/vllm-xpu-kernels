@@ -113,11 +113,16 @@ class FMHAFwdEpilogue {
       make_layout(select<1, 0>(SGTileShapeO{}), Stride<E<1>, E<0>>{})));
   using ReduceFragARow = decltype(reduce<1>(ReduceFragA{}, sycl::plus<void>{}));
 
+  // Write-through L1 output stores on paged kernels avoid polluting L1.
+  static constexpr XeStoreCachePolicy kStoreCachePolicy =
+      CollectiveMainloop::PagedKV ? XeStoreCachePolicy::kWT_WB_WB
+                                  : XeStoreCachePolicy::kDefault;
+
   static auto default_tiled_copy_O_base_helper() {
     if constexpr (ReduceK{} == _1{})
-      return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
+      return make_block_2d_copy_D<kStoreCachePolicy>(TiledMMAPV{}, TensorO2D{});
     else
-      return make_block_2d_copy_D_subtiled(
+      return make_block_2d_copy_D_subtiled<kStoreCachePolicy>(
           TiledMMAPV{},
           ReduceFragA{}.tv_layout(),
           ReduceSGLayout{},
@@ -137,7 +142,8 @@ class FMHAFwdEpilogue {
       using D32StoreOp = XE_STORE_2D<
           32,
           DefaultStoreOp::AtomHeight,
-          DefaultStoreOp::AtomWidth>;
+          DefaultStoreOp::AtomWidth,
+          kStoreCachePolicy>;
       if constexpr (ReduceK{} == _1{}) {
         return make_block_2d_copy_CD(D32StoreOp{}, TiledMMAPV{}, TensorO2D{});
       } else {

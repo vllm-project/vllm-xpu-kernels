@@ -19,6 +19,8 @@ This inventory tracks Python-visible custom operators added to this repository.
 | `_C` | `hisparse_gather_compact` | Copy the compact decode swap list from host KV rows into the hot buffer. |
 | `_C` | `hisparse_gather_plan` | Copy the rows marked in a prefill miss mask from host KV rows into the hot buffer. |
 | `_C` | `hisparse_invalidate_written_slots` | Drop hot-buffer entries whose device slots were just overwritten. |
+| `_C` | `xpu_host_alloc` | Allocate a USM host buffer of exactly the requested size that kernels can read directly. |
+| `_C` | `memcpy_batch_async` | `cuMemcpyBatchAsync` counterpart: copy N independent (src, dst, size) triples on the current XPU stream for vLLM's CPU KV offload paths. |
 | `_xpu_C` | `deepseek_fused_indexer_qk_rope_fp8_cache` | Fuse the sparse-attention indexer Q RoPE/FP8 quant with K LayerNorm, RoPE, FP8 quant and paged-cache insert; `rope_first` selects the GLM-5 / DeepSeek-V3.2 layout. |
 | `_C_cache_ops` | `mla_norm_rope_cache` | Fuse HY V4 MLA latent RMSNorm, Q/K RoPE and KV-cache insert. |
 | `_vllm_fa2_C` | `spec_decode_expand_meta` | Build expanded speculative-decode metadata (per-token cu_seqlens, causal seqused_k, block-table rows) from device `cu_seqlens_q` in one kernel; ragged and graph-padded batches need no host sync. |

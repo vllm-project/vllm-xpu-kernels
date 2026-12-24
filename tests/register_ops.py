@@ -800,6 +800,21 @@ def swap_blocks_batch(
                                              snapshot_src)
 
 
+def memcpy_batch_async(
+    dst_ptrs: torch.Tensor,
+    src_ptrs: torch.Tensor,
+    sizes: torch.Tensor,
+    src_access_order: int = 1,
+) -> tuple[int, int]:
+    """cuMemcpyBatchAsync counterpart: copies N independent (src, dst, size)
+    triples in a single call on the current XPU stream. All entries must
+    share the same copy direction (auto-detected from the first non-zero
+    entry). Errors raise instead of being reported via the return value, so
+    this always returns (0, 0) on success."""
+    return torch.ops._C.memcpy_batch_async(dst_ptrs, src_ptrs, sizes,
+                                           src_access_order)
+
+
 def xpu_host_register(ptr: int, n_bytes: int) -> bool:
     """Page-lock a host range and import it into the device context so
     transfers use direct DMA. Intended for host memory that cannot come from
@@ -821,6 +836,14 @@ def xpu_host_unregister(ptr: int) -> bool:
     ptr is a single-element uint64 tensor holding the raw address; see
     xpu_host_register for why."""
     return torch.ops._C.xpu_host_unregister(ptr)
+
+
+def xpu_host_alloc(n_bytes: int) -> torch.Tensor:
+    """Allocate exactly n_bytes of USM host memory as a uint8 CPU tensor.
+
+    Kernels can read it directly. It is freed, after waiting for the device,
+    when the last tensor referencing it goes away."""
+    return torch.ops._C.xpu_host_alloc(n_bytes)
 
 
 def topk_sigmoid(topk_weights: torch.Tensor, topk_ids: torch.Tensor,
