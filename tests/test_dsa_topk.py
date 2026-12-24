@@ -401,6 +401,16 @@ def test_sparse_unaligned_fallback():
         _check_row_values(vals[b], int(lens[b]), col[b], k)
 
 
+@torch.inference_mode()
+def test_sparse_rejects_strided_columns():
+    B, width, k = 2, 4096, 512
+    storage = torch.randn(B, width * 2).to(torch.bfloat16).to(KERNEL_DEVICE)
+    logits = storage[:, ::2]
+    lens = torch.full((B, ), width, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="unit column stride"):
+        _sparse_columns(logits, lens, k)
+
+
 # ---------------------------------------------------------------------------
 # ragged medium / long rows (4096 < width <= 65536): sampled-capture paths
 # plus the exact fallback for rows they give up on. Mixed row lengths (short /

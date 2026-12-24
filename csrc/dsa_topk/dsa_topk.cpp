@@ -1009,6 +1009,7 @@ void dsa_topk_sparse(
   TORCH_CHECK(
       logits.size(1) <= (int64_t)Register4::kMaxSeqLen,
       "sparse rows must be <= 16384 (bf16 register path)");
+  TORCH_CHECK(logits.stride(1) == 1, "logits must have unit column stride");
 
   const at::DeviceGuard device_guard(logits.device());
   auto& queue = vllm::xpu::vllmGetQueue();
