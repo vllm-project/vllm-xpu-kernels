@@ -512,6 +512,7 @@ class XpuFusedMoe:
         activation_situ_beta: Optional[float] = None,
         activation_situ_linear_beta: Optional[float] = None,
         act_dtype: Optional[torch.dtype] = None,
+        clamped_relu2_limit: Optional[float] = None,
     ):
         self.recipe = _infer_recipe(w13, w13_scales, act_dtype=act_dtype)
         self._use_ref = _should_use_ref_fused_moe(self.recipe)
@@ -542,6 +543,9 @@ class XpuFusedMoe:
         # Resolve aliases once so the activation-specific branches agree with
         # the op moe_activation_op() picks.
         act_name = canonical_activation(self.activation)
+        if act_name == "clamped_relu2_no_mul" and self._use_ref:
+            raise NotImplementedError(
+                "clamped_relu2_no_mul is not supported by reference MoE")
         if act_name == "situ":
             import math
 
@@ -551,7 +555,8 @@ class XpuFusedMoe:
                 raise ValueError("SITU activation_situ_beta must be finite")
             if self.activation_situ_beta <= 0:
                 raise ValueError("SITU activation_situ_beta must be positive")
-        self.inter_size_scale = 2 if act_name == "relu2_no_mul" else 1
+        self.inter_size_scale = 2 if act_name in (
+            "relu2_no_mul", "clamped_relu2_no_mul") else 1
         self.num_experts = num_experts
         self.ep_rank = ep_rank
         self.ep_size = ep_size
@@ -560,7 +565,8 @@ class XpuFusedMoe:
             self.activation,
             situ_beta=self.activation_situ_beta,
             situ_linear_beta=(-1.0 if self.activation_situ_linear_beta is None
-                              else self.activation_situ_linear_beta))
+                              else self.activation_situ_linear_beta),
+            clamped_relu2_limit=clamped_relu2_limit)
 
         # Fused gate/up (gemm1 + activation in one Xe3 kernel). Phase 1:
         # unquantized BF16/FP16 only, on Xe3, for activations the kernel

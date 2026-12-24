@@ -54,6 +54,13 @@ inline T relu2_no_mul_kernel(const T& x) {
 }
 
 template <typename T>
+inline T clamped_relu2_no_mul_kernel(const T& x, float limit) {
+  const float clamped = limit * sycl::tanh(static_cast<float>(x) / limit);
+  const T rounded = static_cast<T>(clamped);
+  return sycl::isnan(clamped) ? rounded : relu2_no_mul_kernel(rounded);
+}
+
+template <typename T>
 inline T gelu_kernel(const T& x) {
   // Equivalent to PyTorch GELU with 'none' approximation.
   // Refer to:
@@ -1126,6 +1133,33 @@ void relu2_no_mul(
 {
   VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "relu2_no_mul", [&] {
     LAUNCH_ACTIVATION_KERNEL(vllm::relu2_no_mul_kernel);
+  });
+}
+
+void clamped_relu2_no_mul(
+    torch::Tensor& out,          // contiguous [..., d]
+    const torch::Tensor& input,  // contiguous [..., d]
+    double limit) {
+  const float clamp_limit = static_cast<float>(limit);
+  TORCH_CHECK(
+      std::isfinite(clamp_limit) && clamp_limit > 0.0f,
+      "clamped_relu2_no_mul requires a finite positive FP32 limit");
+  if (input.numel() == 0) {
+    return;
+  }
+  at::DeviceGuard device_guard(input.device());
+  auto& queue = vllm::xpu::vllmGetQueue();
+  VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "clamped_relu2_no_mul", [&] {
+    using sycl_t = vllm::xpu::SyclTypeTrait<scalar_t>::Type;
+    const auto* src =
+        reinterpret_cast<const sycl_t*>(input.const_data_ptr<scalar_t>());
+    auto* dst = reinterpret_cast<sycl_t*>(out.data_ptr<scalar_t>());
+    vllm::xpu::sycl_kernel_submit(
+        queue,
+        sycl::range<1>(input.numel()),
+        [=](sycl::id<1> i) {
+          dst[i[0]] = vllm::clamped_relu2_no_mul_kernel(src[i[0]], clamp_limit);
+        });
   });
 }
 

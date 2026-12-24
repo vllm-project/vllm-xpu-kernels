@@ -360,6 +360,8 @@ void swigluoai_and_mul(
     double limit = 7.0);
 
 void relu2_no_mul(torch::Tensor& out, torch::Tensor& input);
+void clamped_relu2_no_mul(
+    torch::Tensor& out, const torch::Tensor& input, double limit);
 
 void swiglustep_and_mul(
     torch::Tensor& out, torch::Tensor& input, double limit = 7.0);

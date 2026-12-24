@@ -7,7 +7,7 @@ import torch
 from tests.allclose_default import get_default_atol, get_default_rtol
 from tests.ops.activation_op import (FastGELU, FatreluAndMul, GeluAndMul,
                                      MulAndSilu, NewGELU, QuickGELU,
-                                     Relu2NoMul, SiluAndMul)
+                                     Relu2NoMul, SiluAndMul, ClampedRelu2NoMul)
 from tests.utils import KERNEL_DEVICE, opcheck, seed_everything
 
 DTYPES = [torch.half, torch.bfloat16, torch.float]
@@ -180,7 +180,9 @@ def test_situ_and_mul_rejects_invalid_linear_beta(
                          [(FastGELU, torch.ops._C.gelu_fast),
                           (NewGELU, torch.ops._C.gelu_new),
                           (QuickGELU, torch.ops._C.gelu_quick),
-                          (Relu2NoMul, torch.ops._C.relu2_no_mul)])
+                          (Relu2NoMul, torch.ops._C.relu2_no_mul),
+                          (ClampedRelu2NoMul,
+                           torch.ops._C.clamped_relu2_no_mul)])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("d", D)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -188,7 +190,7 @@ def test_situ_and_mul_rejects_invalid_linear_beta(
 @pytest.mark.parametrize("device", XPU_DEVICES)
 @torch.inference_mode()
 def test_activation(
-    activation: type[torch.nn.Module],
+    activation: tuple[type[torch.nn.Module], torch._ops.OpOverloadPacket],
     num_tokens: int,
     d: int,
     dtype: torch.dtype,
@@ -208,7 +210,7 @@ def test_activation(
                                rtol=get_default_rtol(out))
 
     out = torch.empty_like(x)
-    opcheck(fn, (out, x))
+    opcheck(fn, (out, x, *getattr(layer, "opcheck_args", ())))
 
 
 @pytest.mark.parametrize("limit", [7.0, 1.0])

@@ -631,7 +631,6 @@ def test_fused_moe_mxfp4(m, n, k, e, topk, dtype, has_bias, activation):
     torch.testing.assert_close(output, ref_out, rtol=rtol, atol=atol)
 
 
-
 @pytest.mark.parametrize("m,n,k", [(1, 256, 128), (4, 256, 128)])
 @pytest.mark.parametrize("e", [4])
 @pytest.mark.parametrize("topk", [2])
