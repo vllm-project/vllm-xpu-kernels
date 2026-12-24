@@ -178,8 +178,9 @@ def create_benchmark_configs(
     vocab_sizes: list[int],
     device: str = "xpu",
     k_dtype: torch.dtype = torch.int64,
+    include_high_p: bool = False,
 ) -> list[BenchmarkConfig]:
-    """Create all benchmark configurations."""
+    """Create benchmark configurations, with optional high-p filter cases."""
     configs = []
 
     for vocab_size in vocab_sizes:
@@ -316,6 +317,36 @@ def create_benchmark_configs(
                     ops_pct=calculate_ops_pct(k_mixed, p_mixed, vocab_size,
                                               batch_size),
                 ))
+
+            if include_high_p:
+                for mixed in (False, True):
+                    if mixed and batch_size == 1:
+                        continue
+                    p_high = torch.full(
+                        (batch_size,),
+                        0.999995,
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                    if mixed:
+                        p_high[1::2] = 0.9
+                        name = "topp_high_mixed"
+                        levels = "alternating p=0.999995 and p=0.9"
+                    else:
+                        name = "topp_high_whole"
+                        levels = "p=0.999995"
+                    configs.append(
+                        BenchmarkConfig(
+                            name=f"{name}_b{batch_size}_v{vocab_size // 1000}k",
+                            batch_size=batch_size,
+                            vocab_size=vocab_size,
+                            k_values=None,
+                            p_values=p_high,
+                            description=f"Top-p only ({levels}), "
+                            f"batch={batch_size}, vocab={vocab_size}",
+                            ops_pct=100.0,
+                        )
+                    )
 
     return configs
 
@@ -538,7 +569,10 @@ def run_filter_benchmark(args: argparse.Namespace) -> None:
         for batch_size in args.batch_sizes:
             source = create_logits(batch_size, vocab_size, generator=generator)
             configs = create_benchmark_configs(
-                [batch_size], [vocab_size], k_dtype=torch.int32
+                [batch_size],
+                [vocab_size],
+                k_dtype=torch.int32,
+                include_high_p=True,
             )
             for config in configs:
                 name = config.name.partition("_b")[0]
