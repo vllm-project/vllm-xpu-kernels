@@ -37,6 +37,7 @@ def _import_fused_moe_interface():
                 "gelu_tanh_and_mul",
                 "swigluoai_and_mul",
                 "relu2_no_mul",
+                "clamped_relu2_no_mul",
                 "swiglustep_and_mul",
                 "situ_and_mul",
         ):

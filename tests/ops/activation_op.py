@@ -193,3 +193,24 @@ class Relu2NoMul(CustomOp):
         out = torch.empty_like(x)
         self.op(out, x)
         return out
+
+
+class ClampedRelu2NoMul(Relu2NoMul):
+
+    def __init__(self):
+        super().__init__()
+        self.limit = 16.0
+        self.op = torch.ops._C.clamped_relu2_no_mul
+
+    @property
+    def opcheck_args(self) -> tuple[float]:
+        return (self.limit,)
+
+    def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+        clamped = (self.limit * torch.tanh(x.float() / self.limit)).to(x.dtype)
+        return super().forward_native(clamped)
+
+    def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        self.op(out, x, self.limit)
+        return out

@@ -509,6 +509,7 @@ class XpuFusedMoe:
         activation_situ_beta: Optional[float] = None,
         activation_situ_linear_beta: Optional[float] = None,
         act_dtype: Optional[torch.dtype] = None,
+        clamped_relu2_limit: Optional[float] = None,
     ):
         self.recipe = _infer_recipe(w13, w13_scales, act_dtype=act_dtype)
         self._use_ref = _should_use_ref_fused_moe(self.recipe)
@@ -548,16 +549,19 @@ class XpuFusedMoe:
                 raise ValueError("SITU activation_situ_beta must be finite")
             if self.activation_situ_beta <= 0:
                 raise ValueError("SITU activation_situ_beta must be positive")
-        self.inter_size_scale = 2 if act_name == "relu2_no_mul" else 1
+        self.inter_size_scale = 2 if act_name in (
+            "relu2_no_mul", "clamped_relu2_no_mul") else 1
         self.num_experts = num_experts
         self.ep_rank = ep_rank
         self.ep_size = ep_size
         self.gemm1_clamp_limit = gemm1_clamp_limit
+        self.clamped_relu2_limit = clamped_relu2_limit
         self.act_func = moe_activation_op(
             self.activation,
             situ_beta=self.activation_situ_beta,
             situ_linear_beta=(-1.0 if self.activation_situ_linear_beta is None
-                              else self.activation_situ_linear_beta))
+                              else self.activation_situ_linear_beta),
+            clamped_relu2_limit=self.clamped_relu2_limit)
 
         # Fused gate/up (gemm1 + activation in one Xe3 kernel). Phase 1:
         # unquantized BF16/FP16 only, on Xe3, for activations the kernel
@@ -789,7 +793,8 @@ class XpuFusedMoe:
                             a1q_scale=a1q_scale,
                             a2_scale=a2_scale,
                             gemm1_clamp_limit=self.gemm1_clamp_limit,
-                            finalize=finalize)
+                            finalize=finalize,
+                            clamped_relu2_limit=self.clamped_relu2_limit)
 
     def _apply_swiglu_limit(self, gemm1_output, limit):
         gemm1_output[:, :self.inter_size].clamp_(max=limit)
@@ -903,10 +908,10 @@ class XpuFusedMoe:
                 self.act_func(act_output, gemm1_output)
             else:
                 name = canonical_activation(self.activation)
-                # Same clamp_limit / alpha as the self.act_func defaults.
                 clamp, alpha = {
                     "swigluoai": (7.0, 1.702),
                     "swiglustep": (7.0, 1.0),
+                    "clamped_relu2_no_mul": (self.clamped_relu2_limit, 1.0),
                 }.get(name, (0.0, 1.0))
                 situ_kwargs = {}
                 if name == "situ":

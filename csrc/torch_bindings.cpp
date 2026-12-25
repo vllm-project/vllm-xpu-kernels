@@ -297,6 +297,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   // relu2_no_mul
   ops.def("relu2_no_mul(Tensor! out, Tensor! input) -> ()");
   ops.impl("relu2_no_mul", torch::kXPU, &relu2_no_mul);
+  ops.def("clamped_relu2_no_mul(Tensor! out, Tensor input, float limit) -> ()");
+  ops.impl("clamped_relu2_no_mul", torch::kXPU, &clamped_relu2_no_mul);
 
   // swiglustep_and_mul
   ops.def(

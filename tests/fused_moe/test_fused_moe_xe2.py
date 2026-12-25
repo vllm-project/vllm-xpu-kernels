@@ -7,7 +7,8 @@ import torch
 import vllm_xpu_kernels._xpu_C  # noqa: F401
 from tests.ops.fp8_quant_op import scaled_fp8_quant
 from tests.utils import format_tc, run_with_xpu_graph, seed_everything
-from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
+from vllm_xpu_kernels.fused_moe_interface import REF_FUSED_MOE_ENV, XpuFusedMoe
+from vllm_xpu_kernels.moe_utils import qdq_act
 
 pytestmark = pytest.mark.skipif(
     not torch.xpu.is_available() or
@@ -630,6 +631,47 @@ def test_fused_moe_mxfp4(m, n, k, e, topk, dtype, has_bias, activation):
         atol = 2e-2
     torch.testing.assert_close(output, ref_out, rtol=rtol, atol=atol)
 
+
+@pytest.mark.parametrize("masked,use_ref",
+                         [(False, False), (True, False), (False, True)])
+def test_fused_moe_mxfp4_clamped_relu2_no_mul(masked, use_ref, monkeypatch):
+    monkeypatch.setenv(REF_FUSED_MOE_ENV, "1" if use_ref else "0")
+    seed_everything(7)
+    hidden, intermediate = 768, 1024
+    dtype = torch.bfloat16
+    group_size = 32
+    limit = 16.0
+    x = torch.randn(4, hidden, dtype=dtype, device=DEVICE)
+    w13 = torch.randint(0, 256, (1, intermediate, hidden // 2),
+                        dtype=torch.uint8, device=DEVICE)
+    w2 = torch.randint(0, 256, (1, hidden, intermediate // 2),
+                       dtype=torch.uint8, device=DEVICE)
+    s13 = torch.full((1, intermediate, hidden // group_size), 124,
+                     dtype=torch.uint8, device=DEVICE)
+    s2 = torch.full((1, hidden, intermediate // group_size), 119,
+                    dtype=torch.uint8, device=DEVICE)
+    ref_w13 = dequantize_mxfp4(w13[0], s13[0], group_size, dtype)
+    ref_w2 = dequantize_mxfp4(w2[0], s2[0], group_size, dtype)
+    ref_x = qdq_act(x, "mxfp4").to(dtype) if use_ref else x
+    gemm1 = (ref_x.float() @ ref_w13.float().T).to(dtype)
+    clamped = (limit * torch.tanh(gemm1.float() / limit)).to(dtype)
+    ref_act = clamped.relu().square()
+    if use_ref:
+        ref_act = qdq_act(ref_act, "mxfp4").to(dtype)
+    expected = (ref_act.float() @ ref_w2.float().T).to(dtype)
+
+    layer = XpuFusedMoe(w13.view(torch.float4_e2m1fn_x2), s13, None,
+                        w2.view(torch.float4_e2m1fn_x2), s2, None,
+                        1, "clamped_relu2_no_mul", 1,
+                        clamped_relu2_limit=limit)
+    layer.prepack_weights()
+    output = torch.empty_like(x)
+    expert_map = (torch.tensor([0], dtype=torch.int32, device=DEVICE)
+                  if masked else None)
+    layer.apply(output, x, torch.ones((x.size(0), 1), device=DEVICE),
+                torch.zeros((x.size(0), 1), dtype=torch.int64, device=DEVICE),
+                expert_map=expert_map)
+    torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.parametrize("m,n,k", [(1, 256, 128), (4, 256, 128)])
