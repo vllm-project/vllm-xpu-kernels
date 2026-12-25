@@ -695,6 +695,7 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/fused_qknorm_rope.cpp"
       "csrc/torch_bindings.cpp"
       "csrc/quantization/fp8/fp8_quant.cpp"
+      "csrc/quantization/int8/int8_quant.cpp"
       "csrc/quantization/fp4/mxfp4_quant.cpp"
       "csrc/quant_dispatch.cpp"
       "csrc/quantization/fused_kernels/fused_gelu_mxfp8_quant.cpp"
@@ -715,6 +716,12 @@ if(BASIC_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_SRC "csrc/hy4_mla_norm_rope_cache.cpp")
   endif()
   include_directories("/usr/include")
+  # The int8 act quant must match the torch reference bit for bit: IEEE fp32
+  # division and no fast-math for this TU ('#pragma float_control' is ignored
+  # for spir64).
+  set_source_files_properties(
+    "csrc/quantization/int8/int8_quant.cpp"
+    PROPERTIES COMPILE_OPTIONS "-ffp-model=precise;-foffload-fp32-prec-div")
 
   define_gpu_extension_target(
     _C
