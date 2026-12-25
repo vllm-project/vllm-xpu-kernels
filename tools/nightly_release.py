@@ -4,7 +4,7 @@
 import argparse
 import json
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email.parser import BytesParser
 from pathlib import Path
 from zipfile import ZipFile
@@ -20,7 +20,7 @@ def build_metadata(version_tag, commit, run_id, run_attempt, now,
     if not version.is_prerelease:
         release[-1] += 1
     base_version = ".".join(str(part) for part in release)
-    timestamp = now.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S")
+    timestamp = now.astimezone(UTC).strftime("%Y%m%d%H%M%S")
     date = timestamp[:8]
     short_sha = commit[:7]
     return {
@@ -105,7 +105,7 @@ def main():
     prune.add_argument("--repository", required=True)
     prune.add_argument("--retention-days", type=int, default=30)
     args = parser.parse_args()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if args.command == "metadata":
         for key, value in build_metadata(
                 args.version_tag, args.commit, args.run_id, args.run_attempt,

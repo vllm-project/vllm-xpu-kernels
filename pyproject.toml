@@ -81,6 +81,8 @@ ignore = [
     "E731",
     # Loop control variable not used within loop body
     "B007",
+    # zip without `strict=`
+    "B905",
     # f-string format
     "UP032",
     # Can remove once 3.10+ is the minimum Python version
