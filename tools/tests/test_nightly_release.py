@@ -4,7 +4,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -14,7 +14,7 @@ from packaging.version import Version
 from tools.nightly_release import (build_metadata, expired_nightlies,
                                    prune_nightlies, validate_wheels)
 
-NOW = datetime(2026, 10, 29, 3, 0, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 10, 29, 3, 0, 0, tzinfo=UTC)
 COMMIT = "abcdef1234567890" * 2 + "12345678"
 
 
