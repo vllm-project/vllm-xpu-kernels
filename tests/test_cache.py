@@ -193,6 +193,9 @@ MINI_PYTEST_PARAMS = {
     "test_swap_blocks_batch_contiguous_runs": {
         "device": ["xpu:0"],
     },
+    "test_swap_blocks_batch_d2h_mixed_registrations": {
+        "device": ["xpu:0"],
+    },
     "test_swap_blocks_batch_h2d_mutation_race": {
         "device": ["xpu:0"],
     },
@@ -2025,6 +2028,47 @@ def test_swap_blocks_batch_adjacent_registrations(device: str) -> None:
                     assert torch.all(dst == new), (
                         f"trial {t}: direct H2D across adjacent "
                         "registrations missed the preceding D2H copy")
+            finally:
+                assert ops.xpu_host_unregister(base + 2 * reg)
+        finally:
+            assert ops.xpu_host_unregister(base + reg)
+            del host
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_d2h_mixed_registrations(device: str) -> None:
+    """A D2H batch whose destinations span a pageable range and two adjacent,
+    separately registered ranges, contiguous on both sides. Not every
+    destination is registered, so the batch is copied synchronously, and the
+    merged copies must still not cross a registration boundary."""
+    torch.xpu.set_device(device)
+
+    block = 1 << 16
+    n_blocks = 16
+    reg = n_blocks * block  # R: page-aligned
+    old, new = 3, 7
+    src = torch.full((3 * reg, ), new, device=device, dtype=torch.uint8)
+    mapping = [(i, i) for i in range(3 * n_blocks)]
+
+    # Host layout: [0, R) pageable, [R, 2R) and [2R, 3R) registered
+    # separately, [3R, 4R) pageable and outside the batch.
+    with mmap.mmap(-1, 4 * reg) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = host.data_ptr()
+        assert ops.xpu_host_register(base + reg, reg)
+        try:
+            assert ops.xpu_host_register(base + 2 * reg, reg)
+            try:
+                span = host[:3 * reg].view(3 * n_blocks, block)
+                d2h = _build_batch_args(src.view(3 * n_blocks, block), span,
+                                        mapping, block)
+                del span  # a live view would keep the mmap from closing
+                host.fill_(old)
+                ops.swap_blocks_batch(*d2h)
+                # Synchronous: the data is in place when the call returns.
+                assert torch.all(host[:3 * reg] == new)
+                assert torch.all(host[3 * reg:] == old)
             finally:
                 assert ops.xpu_host_unregister(base + 2 * reg)
         finally:

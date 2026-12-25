@@ -262,14 +262,19 @@ void xpuAsyncMemcpyBatch(
   // destination lies wholly inside one registered range.
   if (dst_is_pageable) {
     bool all_registered = true;
-    for (int64_t i = 0; i < n && all_registered; i++) {
+    bool any_registered = false;
+    // Keep scanning a mixed batch: the sync fallback must not merge across
+    // registrations either.
+    for (int64_t i = 0; i < n && (all_registered || !any_registered); i++) {
       if (sizes[i] == 0) continue;
-      all_registered = isHostRegistered(
+      const bool registered = isHostRegistered(
           reinterpret_cast<const void*>(dst_ptrs[i]),
           static_cast<size_t>(sizes[i]));
+      all_registered &= registered;
+      any_registered |= registered;
     }
     dst_is_pageable = !all_registered;
-    if (all_registered) registered_host_ptrs = dst_ptrs;
+    if (any_registered) registered_host_ptrs = dst_ptrs;
   }
 
   if (needs_staging) {
@@ -339,7 +344,7 @@ void xpuAsyncMemcpyBatch(
         if (in_registration) {
           return isHostRegistered(host, static_cast<size_t>(sz + sizes[j]));
         }
-        // A USM host run must not extend into a registered range either.
+        // An unregistered run must not extend into a registered range either.
         return !isHostRegistered(
             reinterpret_cast<const void*>(registered_host_ptrs[j]),
             static_cast<size_t>(sizes[j]));
