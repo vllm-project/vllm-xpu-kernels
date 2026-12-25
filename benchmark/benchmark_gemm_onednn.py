@@ -396,6 +396,7 @@ def check_fp8_gemm_w8a16(config):
         input,
         weight_fp8.transpose(0, 1),
         scale_wei,
+        torch.Tensor(),
     )
 
     try:
@@ -457,7 +458,7 @@ def check_mxfp8_gemm(config):
         weights_lp.transpose(0, 1),
         out_dtype,
         inputs_scale,
-        weights_scale,
+        weights_scale.t().contiguous(),
     )
     output_ref = torch.matmul(
         inputs_hp.to(out_dtype), weights_hp.to(out_dtype).t()
@@ -795,6 +796,7 @@ def get_mxfp8_gemm_benchmark(configs, iterations):
 
         _, inputs_lp, inputs_scale = _convert_to_mxfp8(inputs)
         _, weights_lp, weights_scale = _convert_to_mxfp8(weights)
+        weights_scale = weights_scale.t().contiguous()
 
         start_event = torch.xpu.Event(enable_timing=True)
         end_event = torch.xpu.Event(enable_timing=True)
