@@ -189,6 +189,67 @@ XPU_SYCL_COMPILER=dpclang pip install --no-build-isolation -e . -v
 
 `XPU_SYCL_COMPILER` defaults to `icx`.
 
+**Xe2 validation image (`Dockerfile.dpclang`)**:
+
+Use the paired compiler and Python 3.12 wheels from
+[Intel's dpclang CI run](https://github.com/intel/torch-xpu-ops/actions/runs/41099398586).
+This run built Torch `2.16.0a0+git9a2d3fd` with dpclang 7.2.0, not the
+standard `2.16.0+xpu` release. From the repository root, use an authenticated
+GitHub CLI to prepare a separate Docker build context:
+
+```bash
+artifacts=$(mktemp -d)
+gh run download 41099398586 -R intel/torch-xpu-ops \
+    -n dpclang -n Torch-XPU-Wheel-5950-41099398586-1-dpclang -D "$artifacts"
+docker build -f Dockerfile.dpclang -t xpu-kernels:dpclang "$artifacts"
+```
+
+Keep both artifact directories together for rebuilds. GitHub lists their
+expiration as January 28, 2027. Only the download step requires GitHub
+authentication; do not pass a token to Docker.
+
+The image includes the compiler, runtime, Xe2 GPU compiler stack, SYCL-TLA,
+and a separate Python environment. Do not install `requirements.txt` over
+the CI wheels. The standard oneAPI `Dockerfile.xpu` is unchanged.
+
+Run the committed checkout on card 1 without reusing host build artifacts.
+`git archive` omits Git metadata, so supply a local package version. The
+image uses 32 jobs and the same `chunk_prefill_default.conf` and
+`paged_decode_default.conf` presets as [unit-test CI](.github/workflows/ut.yaml)
+to reduce Xe2 compile time. FlashAttention is enabled; Xe3p and oneDNN are
+disabled. `mini` limits test parameters, not the build.
+
+```bash
+git archive HEAD | docker run --rm -i --device=/dev/dri \
+    -v /dev/dri/by-path:/dev/dri/by-path:ro --ipc=host \
+    -e ZE_AFFINITY_MASK=1 -e VLLM_VERSION_OVERRIDE=0.0.0.dev0 \
+    -e XPU_KERNEL_TEST_SCOPE=mini xpu-kernels:dpclang bash -ec '
+        tar -x
+        python setup.py install
+        cp -r tests /tmp/
+        cd /tmp
+        python -c "import torch, vllm_xpu_kernels._vllm_fa2_C; print(torch.__version__, torch.xpu.get_device_name())"
+        fa=tests/flash_attn/test_flash_attn_varlen_func.py
+        python -m pytest -q "$fa::test_varlen_with_paged_kv" \
+            "$fa::test_decode_with_paged_kv" tests/flash_attn/test_mla_decode.py \
+            tests/flash_attn/test_decode_split_heuristic.py tests/test_activation.py \
+            tests/test_layernorm.py tests/test_topk.py tests/test_moe_sum.py \
+            tests/test_topk_topp_sampler.py
+    '
+```
+
+The smoke test targets attention shapes available in the CI presets.
+Some cases in `tests/flash_attn` require additional kernel variants even
+at `mini` scope. To run the whole directory, replace the pytest command
+with `python -m pytest -q tests/flash_attn` and add both options below to
+`docker run` before the image name. This recompiles the kernels without
+rebuilding the image:
+
+```bash
+-e VLLM_CHUNK_PREFILL_CONFIG=chunk_prefill_full.conf \
+-e VLLM_PAGED_DECODE_CONFIG=paged_decode_full.conf
+```
+
 Per-commit wheel CI uses ccache with a persistent, runner-local Docker volume
 (`wheel-ccache`) and a 50 GB cache limit. Scheduled nightly wheels and manual
 builds with `publish_nightly=true` disable compiler caching. This does not
