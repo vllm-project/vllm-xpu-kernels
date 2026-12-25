@@ -4,6 +4,9 @@ This inventory tracks Python-visible custom operators added to this repository.
 
 | Extension | Operator | Purpose |
 | --- | --- | --- |
+| `_C` | `topk_transform_ragged` | DSA prefill fused top-k: select per-row top-k of contiguous-KV scores, emit selected column + out_offset (port of sglang `topk_transform_ragged_v2`). |
+| `_C` | `topk_transform_paged` | DSA decode fused top-k + page-table transform, with raw/page/dual output modes (port of sglang `topk_transform_paged_v2`). |
+| `_C` | `topk_transform_sparse` | DSA V4.1 sparse indexer fused top-k over bf16 logits, emit block-table transform (port of sglang `topk_transform_sparse`). |
 | `_xpu_C` | `qwen4_exp_ple_ngram_ids` | Compute request-aware PLE n-gram embedding IDs. |
 | `_xpu_C` | `qwen4_exp_ple_conv` | Run decode, prefill, or speculative dilated short convolution and update persistent state. |
 | `_xpu_C` | `qwen4_exp_qsa_visible_blocks` | Derive visible compressed-block counts. |
@@ -26,3 +29,7 @@ This inventory tracks Python-visible custom operators added to this repository.
 | `_vllm_fa2_C` | `spec_decode_expand_meta` | Build expanded speculative-decode metadata (per-token cu_seqlens, causal seqused_k, block-table rows) from device `cu_seqlens_q` in one kernel; ragged and graph-padded batches need no host sync. |
 | `_vllm_fa2_C` | `get_paged_decode_num_splits` | Report the KV split count `varlen_fwd` picks for a single-token paged decode, for tests of the split heuristic. |
 | `_vllm_fa2_C` | `get_paged_decode_tile_rows` | Report the rows per work-group of the XE3P head_dim 129..256 paged decode tile `varlen_fwd` launches (0 where it does not apply). |
+| `_C` | `persistent_topk` | Select the per-row top-k of the DSA indexer logits for rows of varying length, with a cooperative multi-work-group path for long rows. |
+| `_C` | `dsa_topk_ragged` | DSA prefill top-k over contiguous-KV scores; emits the selected column plus a per-row offset. |
+| `_C` | `dsa_topk_paged` | DSA decode top-k with an optional page-table transform; can also emit the raw column indices. |
+| `_C` | `dsa_topk_sparse` | DSA sparse-indexer top-k over fp32 or bf16 candidate logits, mapped through each row's block list. |
