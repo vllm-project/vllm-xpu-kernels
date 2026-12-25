@@ -192,7 +192,7 @@ void xpuAsyncMemcpyBatch(
   // Also capture the device-side pointer so we can infer which XPU to use.
   const void* device_probe = nullptr;
   bool needs_staging = false;
-  bool dst_is_pageable = false;  // D2H to pageable host -> sync copy
+  bool dst_is_pageable = false;  // D2H to non-pinned host -> sync copy
   for (int64_t i = 0; i < n; i++) {
     if (sizes[i] == 0) continue;
     const void* first_src = reinterpret_cast<const void*>(src_ptrs[i]);
@@ -211,8 +211,8 @@ void xpuAsyncMemcpyBatch(
          src_type == sycl::usm::alloc::unknown);
     bool dst_is_device = (dst_type == sycl::usm::alloc::device);
     needs_staging = src_is_host && dst_is_device;
-    // D2H to pageable host requires synchronous copy to avoid corruption.
-    dst_is_pageable = !dst_is_device && (dst_type == sycl::usm::alloc::unknown);
+    // D2H to non-pinned host requires synchronous copy to avoid corruption.
+    dst_is_pageable = !dst_is_device;
     // Device-side pointer: dst for H2D, src for D2H or D2D.
     device_probe = needs_staging ? first_dst : first_src;
     break;
@@ -233,34 +233,31 @@ void xpuAsyncMemcpyBatch(
     total_bytes += sizes[i];
   }
 
-  // Without a snapshot, pinned sources (USM host, or registered with
-  // xpu_host_register) are copied directly.
+  // Without a snapshot, pinned sources are copied directly.
   if (needs_staging && !snapshot_src) {
-    auto ctx = vllm::xpu::vllmGetQueue(0).get_context();
     bool all_pinned = true;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
-      const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
-      const auto type = sycl::get_pointer_type(src, ctx);
-      all_pinned = type == sycl::usm::alloc::host ||
-                   (type == sycl::usm::alloc::unknown &&
-                    isHostRegistered(src, static_cast<size_t>(sizes[i])));
+      all_pinned = isUsmHostMemory(
+          reinterpret_cast<const void*>(src_ptrs[i]),
+          static_cast<size_t>(sizes[i]),
+          queue);
     }
     needs_staging = !all_pinned;
   }
 
-  // D2H into ranges registered with xpu_host_register is DMA-capable like
-  // pinned memory: copy asynchronously, in stream order, when every
-  // destination lies wholly inside one registered range.
+  // D2H into pinned host memory is asynchronous, in stream order, when every
+  // destination is pinned.
   if (dst_is_pageable) {
-    bool all_registered = true;
-    for (int64_t i = 0; i < n && all_registered; i++) {
+    bool all_pinned = true;
+    for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
-      all_registered = isHostRegistered(
+      all_pinned = isUsmHostMemory(
           reinterpret_cast<const void*>(dst_ptrs[i]),
-          static_cast<size_t>(sizes[i]));
+          static_cast<size_t>(sizes[i]),
+          queue);
     }
-    dst_is_pageable = !all_registered;
+    dst_is_pageable = !all_pinned;
   }
 
   if (needs_staging) {
@@ -305,9 +302,7 @@ void xpuAsyncMemcpyBatch(
           at::xpu::getCurrentXPUStream());
     }
   } else {
-    // Unstaged H2D, D2H or D2D: dst_is_pageable was probed once from the
-    // first non-zero entry (all entries share the same direction and memory
-    // class).
+    // Unstaged H2D, D2H or D2D.
     // Pageable D2H is unsafe with async DMA; fall back to sync copy.
     for (int64_t i = 0; i < n; i++) {
       size_t sz = static_cast<size_t>(sizes[i]);
