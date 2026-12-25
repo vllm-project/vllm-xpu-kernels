@@ -190,6 +190,12 @@ MINI_PYTEST_PARAMS = {
     "test_swap_blocks_batch_empty": {
         "device": ["xpu:0"],
     },
+    "test_swap_blocks_batch_contiguous_runs": {
+        "device": ["xpu:0"],
+    },
+    "test_swap_blocks_batch_d2h_mixed_registrations": {
+        "device": ["xpu:0"],
+    },
     "test_swap_blocks_batch_h2d_mutation_race": {
         "device": ["xpu:0"],
     },
@@ -1630,6 +1636,55 @@ def test_swap_blocks_batch(
                                    dst_val[0][db].cpu())
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("direction", COPYING_DIRECTION)
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_contiguous_runs(
+    direction: tuple[str, str],
+    device: str,
+    pinned: bool,
+) -> None:
+    """Entries contiguous in src and dst are merged into one copy; the result
+    must match per-block copies, and no unmapped dst block may be written.
+    Pinned host memory covers the unstaged H2D (snapshot_src=False) and
+    async D2H paths; pageable covers the staged H2D and sync D2H paths."""
+    if pinned and "cpu" not in direction:
+        pytest.skip("no host side to pin")
+    num_blocks = 64
+    block_elems = 8 * 8 * 64
+    src_device = device if direction[0] == "xpu" else "cpu"
+    dst_device = device if direction[1] == "xpu" else "cpu"
+    if "xpu" in direction:
+        torch.xpu.set_device(device)
+
+    # Runs contiguous in both, only in dst, only in src, and single blocks,
+    # with gaps between them.
+    block_mapping = (
+        [(0, 10), (1, 11), (2, 12), (3, 13)]  # both contiguous: one copy
+        + [(20, 30), (22, 31), (24, 32)]  # dst contiguous only
+        + [(40, 50), (41, 48), (42, 46)]  # src contiguous only
+        + [(5, 0), (7, 2), (63, 63)]  # singletons
+    )
+
+    def make(dev):
+        t = torch.randn(num_blocks, block_elems, dtype=torch.bfloat16)
+        return t.pin_memory() if pinned and dev == "cpu" else t.to(dev)
+
+    src, dst = make(src_device), make(dst_device)
+    expected = dst.clone().cpu()
+    for sb, db in block_mapping:
+        expected[db] = src[sb].cpu()
+
+    block_bytes = src.element_size() * src.stride(0)
+    ops.swap_blocks_batch(
+        *_build_batch_args(src, dst, block_mapping, block_bytes),
+        snapshot_src=not pinned)
+    torch.xpu.synchronize()
+
+    torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
@@ -1910,6 +1965,115 @@ def test_swap_blocks_batch_h2d_registered_partial(device: str,
             f"{case}: {trials - seen_new} of {trials} trials missed the "
             "preceding D2H copy; a source wholly inside the registered range "
             "was not read in stream order")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_adjacent_registrations(device: str) -> None:
+    """Two adjacent, separately registered host ranges, with blocks
+    contiguous on both the host and the device side across the boundary.
+    Each block lies inside one registration, so the batch is copied
+    directly, but entries must not be merged into one copy that crosses
+    from one registration into the other.
+
+    Covers registered D2H (the host must receive the device data) and
+    direct H2D (the copy must see that D2H copy, queued just before it
+    behind other work, in stream order)."""
+    torch.xpu.set_device(device)
+
+    block = 1 << 16
+    n_blocks = 16
+    reg = n_blocks * block  # R: page-aligned
+    mm = 4096
+    trials = 8
+    old, new = 3, 7
+
+    a = torch.randn(mm, mm, device=device, dtype=torch.float32)
+    b = torch.randn(mm, mm, device=device, dtype=torch.float32)
+    prod = torch.full((2 * reg, ), new, device=device, dtype=torch.uint8)
+    dst = torch.empty(2 * reg, device=device, dtype=torch.uint8)
+    mapping = [(i, i) for i in range(2 * n_blocks)]
+
+    # Host layout: [0, R) pageable, [R, 2R) and [2R, 3R) registered
+    # separately, [3R, 4R) pageable.
+    with mmap.mmap(-1, 4 * reg) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = host.data_ptr()
+        assert ops.xpu_host_register(base + reg, reg)
+        try:
+            assert ops.xpu_host_register(base + 2 * reg, reg)
+            try:
+                span = host[reg:3 * reg].view(2 * n_blocks, block)
+                d2h = _build_batch_args(prod.view(2 * n_blocks, block), span,
+                                        mapping, block)
+                h2d = _build_batch_args(span, dst.view(2 * n_blocks, block),
+                                        mapping, block)
+                del span  # a live view would keep the mmap from closing
+                for t in range(trials):
+                    host.fill_(old)
+                    dst.fill_(0)
+                    torch.xpu.synchronize(device)
+                    c = a
+                    for _ in range(12):
+                        c = torch.mm(c, b)
+                    ops.swap_blocks_batch(*d2h)
+                    ops.swap_blocks_batch(*h2d, snapshot_src=False)
+                    torch.xpu.synchronize(device)
+                    assert torch.all(host[reg:3 * reg] == new), (
+                        f"trial {t}: registered D2H across adjacent "
+                        "registrations did not deliver the device data")
+                    assert torch.all(host[:reg] == old) and torch.all(
+                        host[3 * reg:] == old), (
+                            f"trial {t}: D2H wrote outside its spans")
+                    assert torch.all(dst == new), (
+                        f"trial {t}: direct H2D across adjacent "
+                        "registrations missed the preceding D2H copy")
+            finally:
+                assert ops.xpu_host_unregister(base + 2 * reg)
+        finally:
+            assert ops.xpu_host_unregister(base + reg)
+            del host
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_swap_blocks_batch_d2h_mixed_registrations(device: str) -> None:
+    """A D2H batch whose destinations span a pageable range and two adjacent,
+    separately registered ranges, contiguous on both sides. Not every
+    destination is registered, so the batch is copied synchronously, and the
+    merged copies must still not cross a registration boundary."""
+    torch.xpu.set_device(device)
+
+    block = 1 << 16
+    n_blocks = 16
+    reg = n_blocks * block  # R: page-aligned
+    old, new = 3, 7
+    src = torch.full((3 * reg, ), new, device=device, dtype=torch.uint8)
+    mapping = [(i, i) for i in range(3 * n_blocks)]
+
+    # Host layout: [0, R) pageable, [R, 2R) and [2R, 3R) registered
+    # separately, [3R, 4R) pageable and outside the batch.
+    with mmap.mmap(-1, 4 * reg) as region:
+        host = torch.frombuffer(memoryview(region), dtype=torch.uint8)
+        base = host.data_ptr()
+        assert ops.xpu_host_register(base + reg, reg)
+        try:
+            assert ops.xpu_host_register(base + 2 * reg, reg)
+            try:
+                span = host[:3 * reg].view(3 * n_blocks, block)
+                d2h = _build_batch_args(src.view(3 * n_blocks, block), span,
+                                        mapping, block)
+                del span  # a live view would keep the mmap from closing
+                host.fill_(old)
+                ops.swap_blocks_batch(*d2h)
+                # Synchronous: the data is in place when the call returns.
+                assert torch.all(host[:3 * reg] == new)
+                assert torch.all(host[3 * reg:] == old)
+            finally:
+                assert ops.xpu_host_unregister(base + 2 * reg)
+        finally:
+            assert ops.xpu_host_unregister(base + reg)
+            del host
 
 
 @pytest.mark.skipif(torch.xpu.device_count() < 2,

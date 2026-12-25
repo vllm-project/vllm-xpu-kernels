@@ -187,7 +187,7 @@ def run_suite(args: argparse.Namespace) -> int:
 def _try_float(value: Any) -> float | None:
     if value is None:
         return None
-    if isinstance(value, (int, float)):
+    if isinstance(value, int | float):
         return float(value)
     text = str(value).strip()
     if not text or text.lower() in {"nan", "none"}:
