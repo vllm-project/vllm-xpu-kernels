@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 
 #include "ops.h"
 #include "utils.h"
@@ -232,20 +233,28 @@ void xpuAsyncMemcpyBatch(
     total_bytes += sizes[i];
   }
 
+  // Host-side pointers of a direct copy that may lie in xpu_host_register'd
+  // ranges; a merged copy must not cross from one registration into another.
+  const uint64_t* registered_host_ptrs = nullptr;
+
   // Without a snapshot, pinned sources (USM host, or registered with
   // xpu_host_register) are copied directly.
   if (needs_staging && !snapshot_src) {
     auto ctx = vllm::xpu::vllmGetQueue(0).get_context();
     bool all_pinned = true;
+    bool any_registered = false;
     for (int64_t i = 0; i < n && all_pinned; i++) {
       if (sizes[i] == 0) continue;
       const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
       const auto type = sycl::get_pointer_type(src, ctx);
-      all_pinned = type == sycl::usm::alloc::host ||
-                   (type == sycl::usm::alloc::unknown &&
-                    isHostRegistered(src, static_cast<size_t>(sizes[i])));
+      const bool registered =
+          type == sycl::usm::alloc::unknown &&
+          isHostRegistered(src, static_cast<size_t>(sizes[i]));
+      any_registered |= registered;
+      all_pinned = type == sycl::usm::alloc::host || registered;
     }
     needs_staging = !all_pinned;
+    if (all_pinned && any_registered) registered_host_ptrs = src_ptrs;
   }
 
   // D2H into ranges registered with xpu_host_register is DMA-capable like
@@ -253,13 +262,19 @@ void xpuAsyncMemcpyBatch(
   // destination lies wholly inside one registered range.
   if (dst_is_pageable) {
     bool all_registered = true;
-    for (int64_t i = 0; i < n && all_registered; i++) {
+    bool any_registered = false;
+    // Keep scanning a mixed batch: the sync fallback must not merge across
+    // registrations either.
+    for (int64_t i = 0; i < n && (all_registered || !any_registered); i++) {
       if (sizes[i] == 0) continue;
-      all_registered = isHostRegistered(
+      const bool registered = isHostRegistered(
           reinterpret_cast<const void*>(dst_ptrs[i]),
           static_cast<size_t>(sizes[i]));
+      all_registered &= registered;
+      any_registered |= registered;
     }
     dst_is_pageable = !all_registered;
+    if (any_registered) registered_host_ptrs = dst_ptrs;
   }
 
   if (needs_staging) {
@@ -285,14 +300,16 @@ void xpuAsyncMemcpyBatch(
 
     // Phase 2: submit async DMA from staging to device in a tight loop,
     // maximising PCIe/copy-engine throughput without interleaved CPU work.
+    // Staging is contiguous, so entries with contiguous dst are one copy.
     staging_offset = 0;
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
+    for (int64_t i = 0; i < n;) {
+      const uint64_t dst = dst_ptrs[i];
+      uint64_t sz = sizes[i++];
+      while (i < n && dst_ptrs[i] == dst + sz)
+        sz += sizes[i++];
       if (sz == 0) continue;
       queue.memcpy(
-          reinterpret_cast<void*>(dst_ptrs[i]),
-          staging_ptr + staging_offset,
-          sz);
+          reinterpret_cast<void*>(dst), staging_ptr + staging_offset, sz);
       staging_offset += sz;
     }
 
@@ -308,12 +325,37 @@ void xpuAsyncMemcpyBatch(
     // first non-zero entry (all entries share the same direction and memory
     // class).
     // Pageable D2H is unsafe with async DMA; fall back to sync copy.
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
+    // Entries contiguous in both src and dst (e.g. consecutive KV pages)
+    // are merged into one copy: each submission has a fixed cost. A merged
+    // host span must stay inside the registration its first entry lies in.
+    for (int64_t i = 0; i < n;) {
+      const uint64_t src_addr = src_ptrs[i];
+      const uint64_t dst_addr = dst_ptrs[i];
+      const void* host =
+          registered_host_ptrs
+              ? reinterpret_cast<const void*>(registered_host_ptrs[i])
+              : nullptr;
+      uint64_t sz = sizes[i++];
       if (sz == 0) continue;
+      const bool in_registration =
+          host != nullptr && isHostRegistered(host, static_cast<size_t>(sz));
+      auto host_span_ok = [&](int64_t j) {
+        if (registered_host_ptrs == nullptr) return true;
+        if (in_registration) {
+          return isHostRegistered(host, static_cast<size_t>(sz + sizes[j]));
+        }
+        // An unregistered run must not extend into a registered range either.
+        return !isHostRegistered(
+            reinterpret_cast<const void*>(registered_host_ptrs[j]),
+            static_cast<size_t>(sizes[j]));
+      };
+      while (i < n && src_ptrs[i] == src_addr + sz &&
+             dst_ptrs[i] == dst_addr + sz && host_span_ok(i)) {
+        sz += sizes[i++];
+      }
 
-      const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
-      void* dst = reinterpret_cast<void*>(dst_ptrs[i]);
+      const void* src = reinterpret_cast<const void*>(src_addr);
+      void* dst = reinterpret_cast<void*>(dst_addr);
 
       if (dst_is_pageable) {
         queue.memcpy(dst, src, sz).wait();
@@ -380,4 +422,44 @@ void xpu_memcpy_sync(
       TORCH_CHECK(
           false, "Unsupported memcpy kind: ", kind, " (0=H2D, 1=D2H, 2=D2D)");
   }
+}
+
+// CUmemcpySrcAccessOrder: a source is read in stream order (STREAM) or must
+// be snapshotted because no ordering is guaranteed (ANY). vLLM's XPU batch
+// memcpy caller always passes STREAM.
+constexpr int64_t kSrcAccessOrderStream = 1;
+
+/**
+ * @brief cuMemcpyBatchAsync counterpart: copies N independent (src, dst,
+ *        size) triples in a single call, amortising per-copy overhead.
+ *
+ * Thin wrapper around vllm::xpu::xpuAsyncMemcpyBatch. All entries must share
+ * the same copy direction (auto-detected from the first non-zero entry), and
+ * errors surface as C++ exceptions rather than the returned error code, so
+ * this always returns (0, 0) on success.
+ */
+std::tuple<int64_t, int64_t> memcpy_batch_async(
+    const torch::Tensor& dst_ptrs,
+    const torch::Tensor& src_ptrs,
+    const torch::Tensor& sizes,
+    int64_t src_access_order) {
+  TORCH_CHECK(src_ptrs.device().is_cpu(), "src_ptrs must be on CPU");
+  TORCH_CHECK(dst_ptrs.device().is_cpu(), "dst_ptrs must be on CPU");
+  TORCH_CHECK(sizes.device().is_cpu(), "sizes must be on CPU");
+  TORCH_CHECK(src_ptrs.dtype() == torch::kUInt64, "src_ptrs must be uint64");
+  TORCH_CHECK(dst_ptrs.dtype() == torch::kUInt64, "dst_ptrs must be uint64");
+  TORCH_CHECK(sizes.dtype() == torch::kUInt64, "sizes must be uint64");
+
+  const int64_t n = sizes.numel();
+  TORCH_CHECK(src_ptrs.numel() == n, "src_ptrs length must match sizes");
+  TORCH_CHECK(dst_ptrs.numel() == n, "dst_ptrs length must match sizes");
+
+  const bool snapshot_src = src_access_order != kSrcAccessOrderStream;
+  vllm::xpu::xpuAsyncMemcpyBatch(
+      src_ptrs.data_ptr<uint64_t>(),
+      dst_ptrs.data_ptr<uint64_t>(),
+      sizes.data_ptr<uint64_t>(),
+      n,
+      snapshot_src);
+  return {0, 0};
 }

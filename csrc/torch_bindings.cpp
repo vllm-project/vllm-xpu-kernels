@@ -388,6 +388,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor(f!) row_indices, Tensor(g!) column_starts, "
       "Tensor(h!) n_gram_ids) -> ()");
   ops.impl("ngram_compute_n_gram_ids", torch::kXPU, &ngram_compute_n_gram_ids);
+
+  // cuMemcpyBatchAsync counterpart for vLLM's CPU KV offload paths. The
+  // target XPU device is auto-inferred from the batch's device pointer.
+  ops.def(
+      "memcpy_batch_async(Tensor dst_ptrs, Tensor src_ptrs,"
+      "                   Tensor sizes, int src_access_order=1)"
+      " -> (int, int)");
+  ops.impl("memcpy_batch_async", torch::kCPU, &memcpy_batch_async);
 }
 
 TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {

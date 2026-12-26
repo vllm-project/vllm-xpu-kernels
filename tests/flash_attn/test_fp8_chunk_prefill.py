@@ -4,7 +4,6 @@
 
 import contextlib
 import math
-import os
 from typing import Optional
 
 import pytest
@@ -19,12 +18,6 @@ from vllm_xpu_kernels.flash_attn_interface import flash_attn_varlen_func
 def _is_xe3p_available() -> bool:
     if not torch.xpu.is_available():
         return False
-    if os.environ.get("FORCE_XE3P_KERNEL", "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-    ):
-        return True
     try:
         return bool(
             torch.ops._xpu_C.is_cri(0) or torch.ops._xpu_C.is_nvl_p(0))
@@ -34,8 +27,7 @@ def _is_xe3p_available() -> bool:
 
 pytestmark = pytest.mark.skipif(
     not _is_xe3p_available(),
-    reason="Full-FP8 chunk_prefill requires XE3P (CRI/NVL_P) or "
-    "FORCE_XE3P_KERNEL=1.",
+    reason="Full-FP8 chunk_prefill requires XE3P (CRI/NVL_P).",
 )
 
 

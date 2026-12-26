@@ -4,7 +4,8 @@
 
 import itertools
 from argparse import ArgumentParser
-from typing import Callable, Optional
+from collections.abc import Callable
+from typing import Optional
 
 import torch
 from utils import bootstrap_benchmark_env

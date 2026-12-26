@@ -23,6 +23,7 @@ This inventory tracks Python-visible custom operators added to this repository.
 | `_xpu_C` | `kda_recurrent` | Kimi Delta Attention decode and speculative decode in place on the state pool; matches vLLM's Triton `fused_recurrent_kda` (and `fused_recurrent_kda_packed_decode` via strided q/k/v views), wrapped by the functions of the same names in `vllm_xpu_kernels.kda_interface`. |
 | `_C` | `fused_rms_norm_gated` | Gated RMSNorm `rms_norm(x) * weight * act(g)` with `sigmoid` or `swish` gate; reads row-strided input and gate in place. |
 | `_C` | `xpu_host_alloc` | Allocate a USM host buffer of exactly the requested size that kernels can read directly. |
+| `_C` | `memcpy_batch_async` | `cuMemcpyBatchAsync` counterpart: copy N independent (src, dst, size) triples on the current XPU stream for vLLM's CPU KV offload paths. |
 | `_xpu_C` | `deepseek_fused_indexer_qk_rope_fp8_cache` | Fuse the sparse-attention indexer Q RoPE/FP8 quant with K LayerNorm, RoPE, FP8 quant and paged-cache insert; `rope_first` selects the GLM-5 / DeepSeek-V3.2 layout. |
 | `_C_cache_ops` | `mla_norm_rope_cache` | Fuse HY V4 MLA latent RMSNorm, Q/K RoPE and KV-cache insert. |
 | `_vllm_fa2_C` | `spec_decode_expand_meta` | Build expanded speculative-decode metadata (per-token cu_seqlens, causal seqused_k, block-table rows) from device `cu_seqlens_q` in one kernel; ragged and graph-padded batches need no host sync. |
