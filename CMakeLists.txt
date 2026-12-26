@@ -99,6 +99,7 @@ option(FA2_KERNELS_ENABLED
 option(MOE_KERNELS_ENABLED
        "Build MoE kernels (_moe_C extension + grouped_gemm TLA)" ON)
 option(GDN_KERNELS_ENABLED "Build GDN attention kernels (gdn_attn TLA)" ON)
+option(KDA_KERNELS_ENABLED "Build Kimi Delta Attention kernels (kda TLA)" ON)
 option(MQA_LOGITS_KERNELS_ENABLED "Build MQA logits kernels" ON)
 option(MHC_KERNELS_ENABLED
        "Build MHC (Manifold-Constrained Hyper-Connections) kernels" ON)
@@ -172,6 +173,7 @@ message(STATUS "  BASIC_KERNELS_ENABLED        = ${BASIC_KERNELS_ENABLED}")
 message(STATUS "  FA2_KERNELS_ENABLED          = ${FA2_KERNELS_ENABLED}")
 message(STATUS "  MOE_KERNELS_ENABLED          = ${MOE_KERNELS_ENABLED}")
 message(STATUS "  GDN_KERNELS_ENABLED          = ${GDN_KERNELS_ENABLED}")
+message(STATUS "  KDA_KERNELS_ENABLED          = ${KDA_KERNELS_ENABLED}")
 message(STATUS "  MQA_LOGITS_KERNELS_ENABLED   = ${MQA_LOGITS_KERNELS_ENABLED}")
 message(STATUS "  MHC_KERNELS_ENABLED          = ${MHC_KERNELS_ENABLED}")
 message(
@@ -469,6 +471,7 @@ endif()
 set(ATTN_KERNEL_LIB_NAME "")
 set(GROUPED_GEMM_LIB_NAME "")
 set(GDN_ATTN_LIB_NAME "")
+set(KDA_LIB_NAME "")
 set(MQA_LOGITS_LIB_NAME "")
 set(MHC_LIB_NAME "")
 
@@ -499,6 +502,10 @@ if(BUILD_SYCL_TLA_KERNELS)
     if(GDN_KERNELS_ENABLED)
       add_subdirectory(csrc/xpu/gdn_attn/xe_2)
       list(APPEND GDN_ATTN_LIB_NAME "gdn_attn_kernels_xe_2")
+    endif()
+    if(KDA_KERNELS_ENABLED AND XPU_SPECIFIC_KERNELS_ENABLED)
+      add_subdirectory(csrc/xpu/kda/xe_2)
+      list(APPEND KDA_LIB_NAME "kda_kernels_xe_2")
     endif()
     if(MQA_LOGITS_KERNELS_ENABLED)
       add_subdirectory(csrc/xpu/mqa_logits/xe_2)
@@ -537,6 +544,9 @@ if(MOE_KERNELS_ENABLED)
 endif()
 if(GDN_KERNELS_ENABLED)
   list(APPEND VLLM_GPU_COMPILE_FLAGS -DVLLM_GDN_ENABLED)
+endif()
+if(KDA_KERNELS_ENABLED)
+  list(APPEND VLLM_GPU_COMPILE_FLAGS -DVLLM_KDA_ENABLED)
 endif()
 if(MQA_LOGITS_KERNELS_ENABLED)
   list(APPEND VLLM_GPU_COMPILE_FLAGS -DVLLM_MQA_LOGITS_ENABLED)
@@ -689,6 +699,7 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/cache.cpp"
       "csrc/hisparse.cpp"
       "csrc/layernorm.cpp"
+      "csrc/layernorm_gated.cpp"
       "csrc/layernorm_quant.cpp"
       "csrc/activation.cpp"
       "csrc/pos_encoding_kernels.cpp"
@@ -821,6 +832,11 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
   if(GDN_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/gdn_attn/gdn_attn_interface.cpp")
   endif()
+  if(KDA_KERNELS_ENABLED)
+    # The chunked Xe2 prefill lives in kda_kernels_xe_2; without SYCL-TLA the
+    # ops fall back to the token-serial kernel.
+    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/kda/kda_interface.cpp")
+  endif()
   if(MQA_LOGITS_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/mqa_logits/mqa_logits_interface.cpp")
   endif()
@@ -864,7 +880,7 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
     INCLUDE_DIRECTORIES
     ${VLLM_XPU_INCLUDE_DIR}
     LIBRARIES
-    ${GROUPED_GEMM_LIB_NAME};${GDN_ATTN_LIB_NAME};${MQA_LOGITS_LIB_NAME};${MHC_LIB_NAME}
+    ${GROUPED_GEMM_LIB_NAME};${GDN_ATTN_LIB_NAME};${KDA_LIB_NAME};${MQA_LOGITS_LIB_NAME};${MHC_LIB_NAME}
     USE_SABI
     3
     WITH_SOABI)

@@ -403,6 +403,26 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "topk_topp_filter_(Tensor(a!) logits, Tensor? k, Tensor? p) -> ()");
   xpu_ops.impl("topk_topp_filter_", torch::kXPU, &topk_topp_filter);
 
+#ifdef VLLM_KDA_ENABLED
+  // Kimi Delta Attention. Same semantics as vLLM's Triton
+  // `chunk_kda_with_fused_gate` and `fused_recurrent_kda`; both apply the gate
+  // activation and sigmoid(raw_beta) in-kernel.
+  xpu_ops.def(
+      "kda_prefill(Tensor! out, Tensor q, Tensor k, Tensor v, Tensor raw_g, "
+      "Tensor raw_beta, Tensor A_log, Tensor? dt_bias, float scale, float? "
+      "lower_bound, bool use_qk_l2norm, Tensor cu_seqlens, Tensor? "
+      "initial_state, Tensor(a!)? final_state, Tensor(b!)? "
+      "checkpoint_state=None, Tensor? checkpoint_offsets=None) -> ()");
+  xpu_ops.impl("kda_prefill", torch::kXPU, &kda_prefill);
+
+  xpu_ops.def(
+      "kda_recurrent(Tensor! out, Tensor q, Tensor k, Tensor v, Tensor raw_g, "
+      "Tensor raw_beta, Tensor A_log, Tensor? dt_bias, float scale, float? "
+      "lower_bound, bool use_qk_l2norm, Tensor! state, Tensor cu_seqlens, "
+      "Tensor ssm_state_indices, Tensor? num_accepted_tokens=None) -> ()");
+  xpu_ops.impl("kda_recurrent", torch::kXPU, &kda_recurrent);
+#endif
+
 #ifdef VLLM_MQA_LOGITS_ENABLED
   xpu_ops.def(
       "fp8_mqa_logits(Tensor q, Tensor kv, Tensor kv_scales, Tensor weights, "

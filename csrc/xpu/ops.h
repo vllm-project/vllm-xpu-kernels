@@ -523,3 +523,41 @@ torch::Tensor
 vmm_tensor_from_ptr(int64_t ptr, int64_t num_bytes, int64_t device_index);
 torch::Tensor vmm_owning_tensor(
     int64_t ptr, int64_t size, int64_t device_index, int64_t handle);
+
+#ifdef VLLM_KDA_ENABLED
+// Kimi Delta Attention, see csrc/xpu/kda/kda_interface.cpp.
+void kda_prefill(
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& raw_g,
+    const torch::Tensor& raw_beta,
+    const torch::Tensor& A_log,
+    const std::optional<torch::Tensor>& dt_bias,
+    double scale,
+    const std::optional<double>& lower_bound,
+    bool use_qk_l2norm,
+    const torch::Tensor& cu_seqlens,
+    const std::optional<torch::Tensor>& initial_state,
+    const std::optional<torch::Tensor>& final_state,
+    const std::optional<torch::Tensor>& checkpoint_state,
+    const std::optional<torch::Tensor>& checkpoint_offsets);
+
+void kda_recurrent(
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& raw_g,
+    const torch::Tensor& raw_beta,
+    const torch::Tensor& A_log,
+    const std::optional<torch::Tensor>& dt_bias,
+    double scale,
+    const std::optional<double>& lower_bound,
+    bool use_qk_l2norm,
+    torch::Tensor& state,
+    const torch::Tensor& cu_seqlens,
+    const torch::Tensor& ssm_state_indices,
+    const std::optional<torch::Tensor>& num_accepted_tokens);
+#endif
