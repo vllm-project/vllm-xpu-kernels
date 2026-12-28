@@ -1,7 +1,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #include <cstdint>
 
@@ -135,6 +135,21 @@ struct recurrent_kda_kernel {
         state_stride(state_stride),
         state_vectorized(state_vectorized) {}
 
+  // At head_dim 256 a lane holds 8 key channels of 4 fp32 state rows plus
+  // their operands, which spills in the default register file, so that
+  // instantiation takes the large one through kernel properties, which then
+  // also carry its sub-group size (an attribute next to properties draws a
+  // warning). The other head_dims keep the attribute and the compiler's
+  // register file choice.
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const
+    requires(KBucket == 8)
+  {
+    namespace syclex = sycl::ext::oneapi::experimental;
+    return syclex::properties{
+        syclex::sub_group_size<sub_group_size>,
+        sycl::ext::intel::experimental::maximum_registers<256>};
+  }
+
   static sycl::nd_range<3> get_nd_range(int num_seqs, int num_heads) {
     return sycl::nd_range<3>(
         sycl::range<3>(num_seqs, num_heads, value_buckets * work_group_size),
@@ -142,7 +157,19 @@ struct recurrent_kda_kernel {
   }
 
   [[sycl::reqd_sub_group_size(sub_group_size)]] void
-  operator()(sycl::nd_item<3> item) const {
+  operator()(sycl::nd_item<3> item) const
+    requires(KBucket != 8)
+  {
+    run(item);
+  }
+
+  void operator()(sycl::nd_item<3> item) const
+    requires(KBucket == 8)
+  {
+    run(item);
+  }
+
+  void run(sycl::nd_item<3> item) const {
     const int seq = item.get_group(0);
     const int head = item.get_group(1);
     const int value_bucket = item.get_group(2);
@@ -398,17 +425,8 @@ void launch_recurrent_kda(
   using Kernel = recurrent_kda_kernel<T, StateT, KBucket, Mode>;
   const auto range = Kernel::get_nd_range(args.num_seqs, args.num_heads);
   queue.submit([&](sycl::handler& cgh) {
-    if constexpr (KBucket == 8) {
-      // At head_dim 256 a lane holds 8 key channels of 4 fp32 state rows
-      // plus their operands, which spills in the default register file.
-      namespace intelex = sycl::ext::intel::experimental;
-      sycl::ext::oneapi::experimental::properties props{intelex::grf_size<256>};
-      cgh.parallel_for(
-          range, props, Kernel(args, state, state_stride, state_vectorized));
-    } else {
-      cgh.parallel_for(
-          range, Kernel(args, state, state_stride, state_vectorized));
-    }
+    cgh.parallel_for(
+        range, Kernel(args, state, state_stride, state_vectorized));
   });
 }
 
