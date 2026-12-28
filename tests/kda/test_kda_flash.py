@@ -534,6 +534,59 @@ def test_unbounded_gate_without_l2norm_runs_serially(_require_flash_build,
         _assert_rel("final", t["final"], ref_final)
 
 
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@torch.inference_mode()
+def test_flash_softplus_with_huge_a_log(_require_flash_build):
+    """exp(A_log) close to the fp32 maximum and a very negative gate logit:
+    the true decay is ~4.5 nats per token, but exp(A_log) * log2(e) alone
+    overflows, so the gate has to be formed in nats. With zero keys the
+    output only reads the decaying initial state, which flooring the
+    overflowed gate would erase."""
+    T, H, D = 16, 2, 128
+    t = _edge_inputs(T, H, D, k=0.0, raw_g=-87.0, a_log=88.5)
+    t["q"] = torch.randn(1, T, H, D, device=DEVICE).to(torch.bfloat16)
+    t["initial"] = torch.randn(1, H, D, D, device=DEVICE)
+    names = _kernels(lambda: _call(t))
+    assert any(FLASH_KERNEL in n for n in names)
+    ref_out, ref_final = _ref(t)
+    assert ref_out.abs().max() > 0 and ref_final.abs().max() > 0
+    _assert_rel("out", t["out"][0], ref_out)
+    _assert_rel("final", t["final"], ref_final)
+
+
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@torch.inference_mode()
+def test_flash_softplus_propagates_nan_gates(_require_flash_build):
+    """A NaN gate poisons its head from its tile on, as in the token-serial
+    kernel, instead of being floored to a finite decay."""
+    from tests.kda.test_kda import ref_prefill
+    t = _build(dict(lens=(100, 64), lb=None, offsets=None), 3)
+    t["raw_g"][0, 40, 1] = float("nan")
+    names = _kernels(lambda: _call(t))
+    assert any(FLASH_KERNEL in n for n in names)
+    ref_out, ref_final, _ = ref_prefill(t["q"], t["k"], t["v"], t["raw_g"],
+                                        t["raw_beta"], t["A_log"],
+                                        t["dt_bias"], t["scale"], None, True,
+                                        t["cu"], t["initial"], None)
+    out = t["out"][0].float()
+    ref_nan = torch.isnan(ref_out)
+    assert ref_nan.any()
+    assert torch.isnan(out[ref_nan]).all()
+    assert torch.isnan(t["final"][0, 1]).all()
+    # Tiles before the NaN one, the other heads and the other sequence are
+    # unaffected.
+    clean = torch.ones_like(ref_nan)
+    clean[32:100, 1] = False
+    torch.testing.assert_close(out[clean], ref_out[clean], atol=2e-2,
+                               rtol=2e-2)
+    torch.testing.assert_close(t["final"][1], ref_final[1], atol=2e-2,
+                               rtol=2e-2)
+    torch.testing.assert_close(t["final"][0, 0], ref_final[0, 0], atol=2e-2,
+                               rtol=2e-2)
+
+
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
 def test_unknown_backend_is_rejected(tmp_path):
     env = dict(os.environ)

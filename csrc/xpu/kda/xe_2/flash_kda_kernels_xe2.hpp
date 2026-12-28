@@ -81,8 +81,10 @@ constexpr float factorized_range_log2 = chunk * 5.0f * log2e;
 // Per-token log2-decay floor of the unbounded gates: 2^-1024 is zero in fp32
 // many times over, so the floor changes no representable weight, but it keeps
 // a tile's cumsum below 2^14 in magnitude, where fp32 still resolves the
-// differences G_i - G_j of the tokens after a huge decay to about 1e-3.
+// differences G_i - G_j of the tokens after a huge decay to about 1e-3. The
+// gate is floored in nats, before the conversion to log2 could overflow.
 constexpr float unbounded_step_floor = -1024.0f;
+constexpr float unbounded_step_floor_nats = unbounded_step_floor / log2e;
 
 #ifdef __SYCL_DEVICE_ONLY__
 template <typename E, int N>
@@ -120,6 +122,7 @@ struct Params {
   const float* a_log;      // [heads]
   const float* dt_bias;    // [heads * dim] or null
   float lower_bound_log2;  // unused by the softplus gate
+  float lower_bound;       // nats; only the checked gates use it
   float scale;
   bool l2norm;
   const int* cu_seqlens;  // sanitized
@@ -562,19 +565,27 @@ inline float fast_softplus(float x) {
   return sycl::fmax(x, 0.0f) + log_term;
 }
 
-// Log2-domain gate step of channel 16 e + lane. Bounded:
+// Log2-domain gate step of channel 16 e + lane. Bounds in [-5, 0):
 // lb2 * sigmoid(a * (x + b)) = lb2 / (1 + 2^z), z = -a * log2(e) * (x + b).
-// Softplus: -a * log2(e) * softplus(x + b). `Floor` applies
-// `unbounded_step_floor`; the [-5, 0) bounds never reach it and skip it.
+// The checked gates (`Floor`) evaluate lb * sigmoid(a * (x + b)) or
+// -a * softplus(x + b) in nats, apply `unbounded_step_floor`, and only then
+// convert to log2, so neither a finite exp(A_log) nor a finite bound
+// overflows on the way. The floor is a select that lets NaN through, like
+// the token-serial kernel.
 template <int V, bool Softplus, bool Floor>
 struct GateStep {
+  static_assert(Floor || !Softplus, "the softplus gate is unbounded");
   float coef;
   float lb2;
+  float a;
+  float lb;
   float bias[V];
 
   GateStep(const Params& p, int head, int lane) {
-    coef = -sycl::exp(p.a_log[head]) * log2e;
+    a = sycl::exp(p.a_log[head]);
+    coef = -a * log2e;
     lb2 = p.lower_bound_log2;
+    lb = p.lower_bound;
 #pragma unroll
     for (int e = 0; e < V; ++e) {
       bias[e] = p.dt_bias == nullptr
@@ -586,17 +597,20 @@ struct GateStep {
   }
 
   float operator()(uint16_t raw, int e) const {
-    float step;
-    if constexpr (Softplus) {
-      step = coef * fast_softplus(from_bf16(raw) + bias[e]);
-    } else {
-      const float z = coef * (from_bf16(raw) + bias[e]);
-      step = lb2 * sycl::native::recip(1.0f + sycl::native::exp2(z));
-    }
+    const float x = from_bf16(raw) + bias[e];
     if constexpr (Floor) {
-      step = sycl::fmax(step, unbounded_step_floor);
+      float g;
+      if constexpr (Softplus) {
+        g = -a * fast_softplus(x);
+      } else {
+        g = lb * kda_gate::native_sigmoid(a * x);
+      }
+      g = g < unbounded_step_floor_nats ? unbounded_step_floor_nats : g;
+      return g * log2e;
+    } else {
+      const float z = coef * x;
+      return lb2 * sycl::native::recip(1.0f + sycl::native::exp2(z));
     }
-    return step;
   }
 };
 
@@ -973,8 +987,9 @@ inline void exact_kernel(const Params& p, float* slm, sycl::nd_item<1> item) {
       for (int c = 0; c < sub_group_size; ++c) {
         const int at = i * pitch + cb + c;
         // Columns j > i only get masked garbage; the clamp keeps it finite.
-        const float w =
-            sycl::native::exp2(sycl::fmin(gs[at] - gj[c], 0.0f)) * kj[c];
+        // A select rather than fmin, so a NaN gate stays NaN.
+        const float dg = gs[at] - gj[c];
+        const float w = sycl::native::exp2(dg > 0.0f ? 0.0f : dg) * kj[c];
         l += ks[at] * w;
         m += qs[at] * w;
       }

@@ -243,6 +243,7 @@ void flash_kda_xe2(
   p.a_log = reinterpret_cast<const float*>(a_log.data_ptr());
   p.dt_bias = dt_bias;
   p.lower_bound_log2 = lower_bound * log2e;
+  p.lower_bound = lower_bound;
   p.scale = scale;
   p.l2norm = use_qk_l2norm;
   p.cu_seqlens = reinterpret_cast<const int*>(cu_seqlens.data_ptr());
