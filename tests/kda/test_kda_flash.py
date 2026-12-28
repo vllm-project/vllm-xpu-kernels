@@ -587,6 +587,24 @@ def test_flash_softplus_propagates_nan_gates(_require_flash_build):
                                rtol=2e-2)
 
 
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@torch.inference_mode()
+def test_flash_softplus_near_max_state(_require_flash_build):
+    """An fp32 state above the largest finite bf16 must not become inf - inf
+    in the precise hi/lo products: with zero q and k the output is exactly 0
+    and the state only decays."""
+    T, H, D = 48, 2, 128
+    initial = torch.full((1, H, D, D), 3.4e38, device=DEVICE)
+    t = _edge_inputs(T, H, D, q=0.0, k=0.0, v=0.5, raw_g=0.0,
+                     initial=initial)
+    names = _kernels(lambda: _call(t))
+    assert any(FLASH_KERNEL in n for n in names)
+    _, ref_final = _ref(t)
+    assert (t["out"] == 0).all()
+    _assert_rel("final", t["final"], ref_final)
+
+
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
 def test_unknown_backend_is_rejected(tmp_path):
     env = dict(os.environ)

@@ -199,7 +199,21 @@ inline AVec to_a(const CVec& c) {
   return a;
 }
 
-// The bf16 rounding error of `c` given its rounded value `hi`: hi + lo carries
+// The high part of a hi/lo split: `c` truncated to bf16. Unlike rounding to
+// nearest, truncation never carries a finite fp32 value above the largest
+// finite bf16 (up to FLT_MAX) to inf, which would make the low part -inf and
+// the products inf - inf = NaN. It costs the same as the conversion, and the
+// low part absorbs the larger residual. NaN stays NaN in the low part.
+inline AVec to_a_hi(const CVec& c) {
+  AVec a;
+#pragma unroll
+  for (int i = 0; i < slice_rows; ++i) {
+    a[i] = static_cast<uint16_t>(sycl::bit_cast<uint32_t>(c[i]) >> 16);
+  }
+  return a;
+}
+
+// The bf16 rounding error of `c` given its high part `hi`: hi + lo carries
 // about 16 significant bits of the fp32 value into a DPAS A operand.
 inline AVec to_a_lo(const CVec& c, const AVec& hi) {
   AVec lo;
@@ -1322,7 +1336,7 @@ inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
       }
       static_for<Atoms>([&](auto a_c) {
         constexpr int a = decltype(a_c)::value;
-        const AVec av = to_a(S[a][kb]);
+        const AVec av = Precise ? to_a_hi(S[a][kb]) : to_a(S[a][kb]);
         if constexpr (kb < chains) {
           dpas_zero(x[a][c], av, kt_f[kb % NB]);
           dpas_zero(y[a][c], av, qt_f[kb % NB]);
@@ -1376,12 +1390,12 @@ inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
         d[i] = vi - xi;
       }
       CVec u;
-      const AVec ad = to_a(d);
+      const AVec ad = Precise ? to_a_hi(d) : to_a(d);
       dpas_zero(u, ad, inv_f);
       if constexpr (Precise) {
         dpas(u, to_a_lo(d, ad), inv_f);
       }
-      au[a] = to_a(u);
+      au[a] = Precise ? to_a_hi(u) : to_a(u);
       dpas(y[a][0], au[a], m_f);
       if constexpr (Precise) {
         au_lo[a] = to_a_lo(u, au[a]);
