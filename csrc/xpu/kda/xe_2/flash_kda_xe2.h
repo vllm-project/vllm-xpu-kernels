@@ -9,8 +9,8 @@
 
 #include "../kda_common.hpp"
 
-// FlashKDA-style (16-token tile) KDA prefill on Xe2 for the bounded sigmoid
-// gate; see flash_kda_kernels_xe2.hpp.
+// FlashKDA-style (16-token tile) KDA prefill on Xe2 for every gate (bounded
+// sigmoid or unbounded softplus); see flash_kda_kernels_xe2.hpp.
 //
 // q/k/v/raw_gate/out are `[1, tokens, heads, dim]` bf16 views with dense heads
 // whose token rows are 16-byte aligned (pointer and token stride); `out` may
@@ -37,11 +37,12 @@ void flash_kda_xe2(
     bool has_initial_state,
     const kda::PrefillCheckpoints& checkpoints);
 
-// The steepest gate the 16-token tiles represent: 2^-G reaches
-// 2^(16 * 5 * log2(e)) ~= 2^115.4 at -5, which leaves 2^12 of bf16 headroom
-// for the key magnitude. Steeper bounds (and the unbounded softplus gate)
-// are not supported.
+// The steepest bound whose tiles the factorized intra-tile products always
+// represent: 2^-G reaches 2^(16 * 5 * log2(e)) ~= 2^115.4 at -5, which leaves
+// 2^12 of bf16 headroom for the key magnitude. Steeper bounds and the
+// unbounded softplus gate check every (tile, head) and compute the ones out
+// of that range pairwise.
 constexpr float flash_kda_xe2_min_lower_bound = -5.0f;
 
-// True when the pipeline supports this head dimension and gate.
-bool flash_kda_xe2_supported(int64_t head_dim, float lower_bound);
+// True when the pipeline supports this head dimension.
+bool flash_kda_xe2_supported(int64_t head_dim);

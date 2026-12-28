@@ -12,8 +12,10 @@
 #include "flash_kda_xe2.h"
 
 namespace kda_flash_xe2 {
-template <int D>
+template <int D, bool Softplus, bool Checked>
 class FlashKdaXe2K1Kernel;
+template <int D, bool Softplus>
+class FlashKdaXe2ExactKernel;
 template <int D, bool Ckpt>
 class FlashKdaXe2K2Kernel;
 class FlashKdaXe2LayoutKernel;
@@ -38,10 +40,22 @@ int64_t align_up(int64_t value) {
   return (value + plane_alignment - 1) / plane_alignment * plane_alignment;
 }
 
-// Qt, Kt, Kr, INV' | M and Gm of one (tile, head).
-int64_t tile_head_bytes(int64_t head_dim) {
-  return 3 * chunk * head_dim * 2 + chunk * im_width * 2 + head_dim * 4;
+// Qt, Kt, Kr, INV' | M and Gm of one (tile, head), plus its exact-tile flag
+// when the gate is `checked`.
+int64_t tile_head_bytes(int64_t head_dim, bool checked) {
+  return 3 * chunk * head_dim * 2 + chunk * im_width * 2 + head_dim * 4 +
+         (checked ? 4 : 0);
 }
+
+// Gates the factorized L and M may not represent, see `launch_gate`.
+bool checked_gate(float lower_bound) {
+  return !kda_gate::use_lower_bound(lower_bound) ||
+         lower_bound < flash_kda_xe2_min_lower_bound;
+}
+
+static_assert(
+    factorized_range_log2 == chunk * -flash_kda_xe2_min_lower_bound * log2e,
+    "the factorized range is the one of the steepest unchecked bound");
 
 template <int D, bool Ckpt>
 void launch_k2(sycl::queue& queue, const Params& p, int64_t num_seqs) {
@@ -75,7 +89,7 @@ void launch_layout(sycl::queue& queue, const Params& p, int* cnt) {
   });
 }
 
-template <int D>
+template <int D, bool Softplus, bool Checked>
 void launch(
     sycl::queue& queue,
     Params p,
@@ -94,14 +108,29 @@ void launch(
     queue.submit([&](sycl::handler& cgh) {
       sycl::local_accessor<uint16_t, 1> kh(
           sycl::range<1>(chunk * K1Shape<D>::kh_pitch), cgh);
-      cgh.parallel_for<FlashKdaXe2K1Kernel<D>>(
+      cgh.parallel_for<FlashKdaXe2K1Kernel<D, Softplus, Checked>>(
           sycl::nd_range<1>(groups * sub_group_size, sub_group_size),
           k1_props,
           [=](sycl::nd_item<1> item) {
-            k1_kernel<D>(
+            k1_kernel<D, Softplus, Checked>(
                 p, kh.get_multi_ptr<sycl::access::decorated::no>().get(), item);
           });
     });
+    if constexpr (Checked) {
+      queue.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> slm(
+            sycl::range<1>(ExactShape<D>::slm_floats), cgh);
+        cgh.parallel_for<FlashKdaXe2ExactKernel<D, Softplus>>(
+            sycl::nd_range<1>(groups * sub_group_size, sub_group_size),
+            k1_props,
+            [=](sycl::nd_item<1> item) {
+              exact_kernel<D, Softplus>(
+                  p,
+                  slm.get_multi_ptr<sycl::access::decorated::no>().get(),
+                  item);
+            });
+      });
+    }
     if (p.checkpoints.offsets != nullptr) {
       launch_k2<D, true>(queue, p, num_seqs);
     } else {
@@ -110,11 +139,29 @@ void launch(
   }
 }
 
+// Bounds in [-5, 0) keep every tile in the factorized range; every other
+// gate needs the range check and the exact kernel.
+template <int D>
+void launch_gate(
+    sycl::queue& queue,
+    const Params& p,
+    float lower_bound,
+    int64_t num_seqs,
+    int64_t tile_bound,
+    int64_t segment_tiles) {
+  if (!kda_gate::use_lower_bound(lower_bound)) {
+    launch<D, true, true>(queue, p, num_seqs, tile_bound, segment_tiles);
+  } else if (lower_bound < flash_kda_xe2_min_lower_bound) {
+    launch<D, false, true>(queue, p, num_seqs, tile_bound, segment_tiles);
+  } else {
+    launch<D, false, false>(queue, p, num_seqs, tile_bound, segment_tiles);
+  }
+}
+
 }  // namespace
 
-bool flash_kda_xe2_supported(int64_t head_dim, float lower_bound) {
-  return (head_dim == 64 || head_dim == 128) && lower_bound < 0.0f &&
-         lower_bound >= flash_kda_xe2_min_lower_bound;
+bool flash_kda_xe2_supported(int64_t head_dim) {
+  return head_dim == 64 || head_dim == 128;
 }
 
 void flash_kda_xe2(
@@ -139,13 +186,9 @@ void flash_kda_xe2(
   const int64_t head_dim = q.size(3);
   const int64_t num_seqs = cu_seqlens.size(0) - 1;
   TORCH_CHECK(
-      flash_kda_xe2_supported(head_dim, lower_bound),
-      "flash_kda_xe2 needs head_dim 64 or 128 and a gate lower bound in [",
-      flash_kda_xe2_min_lower_bound,
-      ", 0), got ",
-      head_dim,
-      " and ",
-      lower_bound);
+      flash_kda_xe2_supported(head_dim),
+      "flash_kda_xe2 needs head_dim 64 or 128, got ",
+      head_dim);
   TORCH_CHECK(
       q.scalar_type() == at::kBFloat16, "flash_kda_xe2 needs bf16 activations");
   TORCH_CHECK(
@@ -154,7 +197,8 @@ void flash_kda_xe2(
 
   // The tiles of all sequences sum to at most floor((T + 15 N) / 16).
   const int64_t tile_bound = (num_tokens + (chunk - 1) * num_seqs) / chunk;
-  const int64_t per_tile = num_heads * tile_head_bytes(head_dim);
+  const bool checked = checked_gate(lower_bound);
+  const int64_t per_tile = num_heads * tile_head_bytes(head_dim, checked);
   const int64_t segment_tiles = std::min(
       tile_bound, std::max(segment_min_tiles, segment_budget_bytes / per_tile));
 
@@ -170,6 +214,7 @@ void flash_kda_xe2(
   const int64_t kr_at = take(pairs * chunk * head_dim * 2);
   const int64_t im_at = take(pairs * chunk * im_width * 2);
   const int64_t gm_at = take(pairs * head_dim * 4);
+  const int64_t exact_at = checked ? take(pairs * 4) : 0;
   // Every sequence has at most ceil(T / 16) tiles.
   const int64_t max_tiles = (num_tokens + chunk - 1) / chunk;
   const int64_t tiles_at = take(num_seqs * 4);
@@ -212,11 +257,13 @@ void flash_kda_xe2(
   p.kr = reinterpret_cast<uint16_t*>(base + kr_at);
   p.im = reinterpret_cast<uint16_t*>(base + im_at);
   p.gm = reinterpret_cast<float*>(base + gm_at);
+  p.exact_tiles = checked ? reinterpret_cast<int*>(base + exact_at) : nullptr;
 
   launch_layout(queue, p, reinterpret_cast<int*>(base + cnt_at));
   if (head_dim == 128) {
-    launch<128>(queue, p, num_seqs, tile_bound, segment_tiles);
+    launch_gate<128>(
+        queue, p, lower_bound, num_seqs, tile_bound, segment_tiles);
   } else {
-    launch<64>(queue, p, num_seqs, tile_bound, segment_tiles);
+    launch_gate<64>(queue, p, lower_bound, num_seqs, tile_bound, segment_tiles);
   }
 }

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The FlashKDA (16-token tile) ``kda_prefill`` pipeline for the bounded gate.
+"""The FlashKDA (16-token tile) ``kda_prefill`` pipeline.
 
-On Xe2 (BMG) bf16 prefills with a gate lower bound in [-5, 0) and head_dim 64
-or 128 take this pipeline under both ``auto`` and the forced ``chunk``
-backend. It is checked against the PyTorch reference of test_kda.py and, since
+On Xe2 (BMG) bf16 prefills with head_dim 64 or 128 take this pipeline under
+both ``auto`` and the forced ``chunk`` backend, for every gate: bounds in
+[-5, 0) always fit its factorized intra-tile products, the softplus gate and
+steeper bounds go through its exact kernel wherever a tile's decay does not.
+It is checked against the PyTorch reference of test_kda.py and, since
 ``VLLM_XPU_KDA_PREFILL_BACKEND`` is read once per process, against the
 token-serial backend in a second process (``python <this file> <out.pt>``).
 """
@@ -62,6 +64,36 @@ CASES = {
     "no_l2norm_saturated": dict(lens=(64, 32), l2norm=False, scale=0.3,
                                 gate_shift=20.0, qk_scale=0.2,
                                 state="float32", offsets=(0, 0)),
+    # The softplus gate (lb=None). Mild decays keep every tile factorized.
+    "softplus_mild": dict(lens=(1, 15, 16, 17, 64, 65, 1000, 0), lb=None,
+                          offsets=(0, 0, 0, 64, 64, 64, 960, 0)),
+    "softplus_d64": dict(lens=(100, 333, 16), D=64, lb=None, gate_shift=0.0,
+                         a_log=2.0, offsets=(64, 320, 0)),
+    # Kimi-Linear-like: exp(A_log) from ~1 to ~150 across heads, so some
+    # (tile, head) pairs stay factorized and the others take the exact kernel.
+    "softplus_mixed_heads": dict(lens=(700, 129, 64), H=8, lb=None,
+                                 gate_shift=-1.5, head_a_log=(
+                                     0.0, 5.0, 1.0, 3.0, 0.0, 2.0, 4.0, 0.5),
+                                 offsets=(640, 64, 0)),
+    # Single tokens decaying half the channels by ~50, 100 and 1000 nats, at
+    # tile and 64-token boundaries; the other tokens decay mildly.
+    "softplus_spikes": dict(lens=(300, 90), lb=None, a_log=0.0,
+                            dt_bias=False, spikes=((0, 50.0), (15, 100.0),
+                                                   (16, 1000.0), (63, 100.0),
+                                                   (64, 50.0), (200, 1000.0),
+                                                   (305, 100.0)),
+                            offsets=(256, 64)),
+    # Every token decays every channel by ~100 nats: the state is forgotten
+    # at each token.
+    "softplus_saturated": dict(lens=(160, 33), lb=None, a_log=0.0,
+                               gate_shift=100.0, offsets=(128, 0)),
+    "softplus_no_l2norm": dict(lens=(130, 70), lb=None, l2norm=False,
+                               scale=0.3, qk_scale=0.2, gate_shift=0.0,
+                               a_log=3.0, offsets=(128, 64)),
+    # Bounds below -5 take the same checks as softplus.
+    "steep_bound": dict(lens=(300, 77), lb=-5.5, gate_shift=20.0,
+                        offsets=(256, 64)),
+    "steep_bound_mild": dict(lens=(200, 37), lb=-40.0, offsets=(128, 0)),
 }
 
 # Long enough to span two workspace segments (512 MiB, 808 tiles at 48 heads
@@ -98,6 +130,8 @@ def _build(case, seed):
     if case.get("broadcast_q"):
         q = q[:, :1].expand(1, T, H, D)
     raw_g = rand(1, T, H, D, scale=0.5) + case.get("gate_shift", -2.5)
+    for token, value in case.get("spikes", ()):
+        raw_g[0, token, :, ::2] = value
     state_dtype = case.get("state", "float32")
     initial = final = None
     if state_dtype is not None:
@@ -122,7 +156,10 @@ def _build(case, seed):
         v=v,
         raw_g=raw_g.to(torch.bfloat16),
         raw_beta=rand(T, H + 3).to(torch.bfloat16)[:, 1:1 + H].unsqueeze(0),
-        A_log=rand(H, scale=0.1) + case.get("a_log", 0.0),
+        A_log=rand(H, scale=0.1) + (torch.tensor(
+            case["head_a_log"], device=DEVICE)
+                                    if "head_a_log" in case else case.get(
+                                        "a_log", 0.0)),
         dt_bias=rand(H * D, scale=0.1) if case.get("dt_bias", True) else None,
         scale=case.get("scale", D**-0.5),
         l2norm=case.get("l2norm", True),
@@ -134,10 +171,16 @@ def _build(case, seed):
         ckpt=ckpt,
         offsets=(torch.tensor(offsets, dtype=torch.int32, device=DEVICE)
                  if offsets is not None else None),
+        lb=case.get("lb", LOWER_BOUND),
     )
 
 
-def _call(t, lower_bound=LOWER_BOUND):
+_CASE_BOUND = object()
+
+
+def _call(t, lower_bound=_CASE_BOUND):
+    if lower_bound is _CASE_BOUND:
+        lower_bound = t["lb"]
     torch.ops._xpu_C.kda_prefill(t["out"], t["q"], t["k"], t["v"], t["raw_g"],
                                  t["raw_beta"], t["A_log"], t["dt_bias"],
                                  t["scale"], lower_bound, t["l2norm"], t["cu"],
@@ -228,7 +271,7 @@ def test_flash_matches_reference(name, flash_results):
     assert actual["flash_ran"], name
     ref_out, ref_final, ref_ckpt = ref_prefill(
         t["q"], t["k"], t["v"], t["raw_g"], t["raw_beta"], t["A_log"],
-        t["dt_bias"], t["scale"], LOWER_BOUND, t["l2norm"], t["cu"],
+        t["dt_bias"], t["scale"], t["lb"], t["l2norm"], t["cu"],
         t["initial"], t["offsets"])
     # The output rows of `v` itself were overwritten by the kernel; the
     # reference ran on the original values rebuilt from the seed.
@@ -298,17 +341,15 @@ def _require_chunk_build():
 
 @requires_flash
 @pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
-@pytest.mark.parametrize("lower_bound,flash", [(-5.0, True), (-1.0, True),
-                                               (-5.5, False), (None, False)])
+@pytest.mark.parametrize("lower_bound", [-5.0, -1.0, -5.5, None])
 @torch.inference_mode()
-def test_auto_backend_selection(_require_chunk_build, lower_bound, flash):
-    """Bounded gates the 16-token tiles can represent take FlashKDA; a
-    steeper bound or the softplus gate never does."""
+def test_auto_backend_selection(_require_chunk_build, lower_bound):
+    """Every gate takes FlashKDA, including steeper bounds and softplus."""
     import vllm_xpu_kernels._xpu_C  # noqa: F401
     from tests.kda.test_kda import ref_prefill
     t = _build(dict(lens=(300, 200), offsets=(256, 64)), 0)
     names = _kernels(lambda: _call(t, lower_bound))
-    assert any(FLASH_KERNEL in n for n in names) == flash
+    assert any(FLASH_KERNEL in n for n in names)
     ref_out, ref_final, _ = ref_prefill(t["q"], t["k"], t["v"], t["raw_g"],
                                         t["raw_beta"], t["A_log"],
                                         t["dt_bias"], t["scale"], lower_bound,

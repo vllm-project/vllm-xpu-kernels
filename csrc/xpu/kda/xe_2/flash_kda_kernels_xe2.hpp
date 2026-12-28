@@ -14,7 +14,8 @@
 
 #include "../kda_common.hpp"
 
-// FlashKDA-style KDA prefill for Xe2 (chunk size 16, bounded sigmoid gate).
+// FlashKDA-style KDA prefill for Xe2 (chunk size 16), for the bounded sigmoid
+// gate and the unbounded softplus gate.
 //
 // FlashKDA works in the log2 domain on 16-token tiles. With the bounded gate
 // every token decays each key channel by at most |lower_bound| nats, so the
@@ -23,9 +24,20 @@
 // unlike the 64-token pipeline (chunk_kda_kernels_xe2.hpp) nothing is clamped
 // and no sequence has to be recomputed token by token.
 //
+// Only the intra-tile pair matrices L and M need 2^(G_i - G_j) as the product
+// 2^G_i * 2^-G_j; every other operand below scales by 2^(<= 0) and merely
+// underflows towards zero, harmlessly. So gates without that bound (softplus,
+// or a bound below -5) keep the factorized form for every (tile, head) whose
+// decay stays within the -5 bound's range, and compute L and M of the other
+// tiles pairwise as sum_c k_i k_j 2^min(G_i - G_j, 0), like FLA's unbounded
+// diagonal sub-chunks (`chunk_kda_fwd_kernel_intra_token_parallel`): the
+// `exact` kernel below. Real Kimi-Linear prefills exceed the range in about
+// 44% of (tile, head) pairs, through a few channels each.
+//
 // Per (tile, head), with the gate g2 = lower_bound * log2(e) *
-// sigmoid(exp(A_log) * (raw_gate + dt_bias)), G its inclusive cumsum over the
-// tile and Gamma = G of the last valid row:
+// sigmoid(exp(A_log) * (raw_gate + dt_bias)) (or -exp(A_log) * log2(e) *
+// softplus(raw_gate + dt_bias)), G its inclusive cumsum over the tile and
+// Gamma = G of the last valid row:
 //   Qt = q_hat * 2^G * scale        Kt = k_hat * 2^G
 //   Kh = k_hat * 2^-G               Kr = k_hat * 2^(Gamma - G)
 //   L  = StrictTril(Kt Kh^T) * diag(beta) (rows)
@@ -40,7 +52,11 @@
 //   layout  numbers the tiles of all sequences round robin (local tile
 //           index first), so a segment advances every sequence.
 //   K1      one sub-group per (tile, head), fully parallel; writes Qt, Kt, Kr,
-//           INV' | M and Gm into the workspace.
+//           INV' | M and Gm into the workspace. Without the -5 bound it also
+//           flags the (tile, head) pairs out of the factorized range and
+//           leaves their INV' | M to
+//   exact   (unbounded gates only) one sub-group per (tile, head); rebuilds
+//           L and M of the flagged pairs elementwise, then INV' | M.
 //   K2      one work-group per (sequence, head), sequential over the
 //           sequence's tiles. A sub-group keeps 16 value rows of the fp32
 //           state in registers, as two 8-row DPAS atoms in C layout, so a
@@ -60,6 +76,14 @@ constexpr int slice_rows = 8;
 // INV' and M side by side.
 constexpr int im_width = 2 * chunk;
 constexpr float log2e = 1.4426950408889634f;
+// The widest log2-decay range of a tile the factorized L and M handle: what
+// the -5 bound allows, so 2^-G stays below 2^115.4.
+constexpr float factorized_range_log2 = chunk * 5.0f * log2e;
+// Per-token log2-decay floor of the unbounded gates: 2^-1024 is zero in fp32
+// many times over, so the floor changes no representable weight, but it keeps
+// a tile's cumsum below 2^14 in magnitude, where fp32 still resolves the
+// differences G_i - G_j of the tokens after a huge decay to about 1e-3.
+constexpr float unbounded_step_floor = -1024.0f;
 
 #ifdef __SYCL_DEVICE_ONLY__
 template <typename E, int N>
@@ -94,9 +118,9 @@ struct Params {
   const uint16_t* gate;
   int64_t gate_stride;
   kda::RawBeta beta;
-  const float* a_log;    // [heads]
-  const float* dt_bias;  // [heads * dim] or null
-  float lower_bound_log2;
+  const float* a_log;      // [heads]
+  const float* dt_bias;    // [heads * dim] or null
+  float lower_bound_log2;  // unused by the softplus gate
   float scale;
   bool l2norm;
   const int* cu_seqlens;  // sanitized
@@ -119,6 +143,9 @@ struct Params {
   uint16_t* kr;  // [ws][16][dim]
   uint16_t* im;  // [ws][16][32]: INV' | M
   float* gm;     // [ws][dim]
+  // [ws]: nonzero where K1 left INV' | M to the exact kernel. Null for gates
+  // in [-5, 0), which never leave the factorized range.
+  int* exact_tiles;
   int tile_begin;
   int tile_end;
   int num_tokens;
@@ -146,6 +173,19 @@ inline void static_for_impl(std::integer_sequence<int, Is...>, F&& f) {
 template <int N, class F>
 inline void static_for(F&& f) {
   static_for_impl(std::make_integer_sequence<int, N>{}, f);
+}
+
+// f(r) for r = 0 .. N - 1, unrolled with constant indices or as a plain loop
+// (less code) when the body does not index registers by r.
+template <int N, bool Unrolled, class F>
+inline void for_rows(F&& f) {
+  if constexpr (Unrolled) {
+    static_for<N>(f);
+  } else {
+    for (int r = 0; r < N; ++r) {
+      f(r);
+    }
+  }
 }
 
 inline AVec to_a(const CVec& c) {
@@ -223,6 +263,19 @@ inline void block_store_local(E* ptr, const V& value) {
   __spirv_SubgroupBlockWriteINTEL(local_ptr(ptr), value);
 #else
   (void)ptr, (void)value;
+#endif
+}
+
+// Makes `value` look redefined once `dep` is computed, so the compiler cannot
+// hoist work that reads `value` above the producer of `dep`. K2 uses it to
+// keep the streamed B operands of a tile from all being loaded up front,
+// which would not fit the 256 registers next to the state.
+template <class T, class Dep>
+inline void order_after(T& value, const Dep& dep) {
+#ifdef __SYCL_DEVICE_ONLY__
+  asm volatile("" : "+rw"(value) : "rw"(dep));
+#else
+  (void)value, (void)dep;
 #endif
 }
 
@@ -431,19 +484,25 @@ struct K1Shape {
   static constexpr int slm_bytes = chunk * kh_pitch * 2;
 };
 
-template <int D>
-inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
-  constexpr int V = K1Shape<D>::lane_channels;
-  constexpr int pitch = K1Shape<D>::kh_pitch;
-  using Row = vec<uint16_t, V>;
+// The (tile, head) of a K1 or exact-kernel sub-group.
+struct TileRef {
+  int seq;
+  int head;
+  int t0;     // first token
+  int valid;  // tokens of the tile inside the sequence
+  int64_t ws;
+};
+
+// False when the sub-group maps past the tiles of the segment.
+inline bool resolve_tile(const Params& p, sycl::nd_item<1> item, TileRef& t) {
   auto sg = item.get_sub_group();
   const int lane = static_cast<int>(sg.get_local_linear_id());
   const int num_heads = p.num_heads;
   const int group = static_cast<int>(item.get_group(0));
-  const int head = group % num_heads;
+  t.head = group % num_heads;
   const int tile = p.tile_begin + group / num_heads;
   if (tile >= sycl::min(p.tile_offset[p.max_tiles], p.tile_end)) {
-    return;
+    return false;
   }
   // Local tile j: the last one whose first global tile is at or before
   // `tile`; then the r-th sequence with more than j tiles.
@@ -470,32 +529,129 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
     r -= sycl::reduce_over_group(sg, more, sycl::plus<int>());
   }
   if (seq < 0) {
+    return false;
+  }
+  t.seq = seq;
+  t.t0 = p.cu_seqlens[seq] + j * chunk;
+  t.valid = sycl::min(chunk, p.cu_seqlens[seq + 1] - t.t0);
+  t.ws = static_cast<int64_t>(tile - p.tile_begin) * num_heads + t.head;
+  return true;
+}
+
+// softplus(x) = max(x, 0) + log1p(2^(-|x| log2 e)) from two hardware
+// transcendentals: log(1 + y) is accurate to a few fp32 ulps of y for
+// y >= 1/16, and below that the series keeps the small negative-logit tail
+// (1 + y == 1 in fp32 for y < 2^-24) that `log1p` exists for. Above x = 20
+// the log term is below fp32 resolution of x, as in the reference's
+// threshold.
+inline float fast_softplus(float x) {
+  const float y = sycl::native::exp2(-sycl::fabs(x) * log2e);
+  const float series =
+      y * (1.0f - y * (0.5f - y * (1.0f / 3 - y * (0.25f - y * 0.2f))));
+  const float log_term = y > 0.0625f ? sycl::native::log(1.0f + y) : series;
+  return sycl::fmax(x, 0.0f) + log_term;
+}
+
+// Log2-domain gate step of channel 16 e + lane. Bounded:
+// lb2 * sigmoid(a * (x + b)) = lb2 / (1 + 2^z), z = -a * log2(e) * (x + b).
+// Softplus: -a * log2(e) * softplus(x + b). `Floor` applies
+// `unbounded_step_floor`; the [-5, 0) bounds never reach it and skip it.
+template <int V, bool Softplus, bool Floor>
+struct GateStep {
+  float coef;
+  float lb2;
+  float bias[V];
+
+  GateStep(const Params& p, int head, int lane) {
+    coef = -sycl::exp(p.a_log[head]) * log2e;
+    lb2 = p.lower_bound_log2;
+#pragma unroll
+    for (int e = 0; e < V; ++e) {
+      bias[e] = p.dt_bias == nullptr
+                    ? 0.0f
+                    : p.dt_bias
+                          [static_cast<int64_t>(head) * V * sub_group_size +
+                           sub_group_size * e + lane];
+    }
+  }
+
+  float operator()(uint16_t raw, int e) const {
+    float step;
+    if constexpr (Softplus) {
+      step = coef * fast_softplus(from_bf16(raw) + bias[e]);
+    } else {
+      const float z = coef * (from_bf16(raw) + bias[e]);
+      step = lb2 * sycl::native::recip(1.0f + sycl::native::exp2(z));
+    }
+    if constexpr (Floor) {
+      step = sycl::fmax(step, unbounded_step_floor);
+    }
+    return step;
+  }
+};
+
+// Stores INV' | M of a tile from L and M by columns: lane j holds L[i][j]
+// (i > j, row i scaled by beta_i) and M[i][j] (i >= j).
+inline void store_inverse(
+    const Params& p,
+    int64_t ws,
+    const float (&l_col)[chunk],
+    const float (&m_col)[chunk],
+    float beta_lane,
+    int lane) {
+  auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+  // Column `lane` of (I + L)^-1 by forward substitution in fp32:
+  // x[r] = delta(r, lane) - sum_{e < r} L[r][e] x[e], L[r][e] from lane e.
+  float x[chunk];
+#pragma unroll
+  for (int r = 0; r < chunk; ++r) {
+    float acc = r == lane ? 1.0f : 0.0f;
+#pragma unroll
+    for (int e = 0; e < r; ++e) {
+      acc -= sycl::group_broadcast(sg, l_col[r], e) * x[e];
+    }
+    x[r] = acc;
+  }
+
+  // INV' = INV diag(beta) scales column `lane` by its beta (zero for tail
+  // columns). One block store covers four rows: element 2m is INV' row
+  // 4j + m, element 2m + 1 is M row 4j + m.
+  uint16_t* const im_tile = p.im + ws * chunk * im_width;
+#pragma unroll
+  for (int j = 0; j < chunk / 4; ++j) {
+    vec<uint16_t, 8> rows;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      rows[2 * m] = to_bf16(x[4 * j + m] * beta_lane);
+      rows[2 * m + 1] = to_bf16(m_col[4 * j + m]);
+    }
+    block_store(im_tile + 4 * j * im_width, rows);
+  }
+}
+
+// `Softplus` selects the gate; `Checked` (every gate but bounds in [-5, 0))
+// flags the (tile, head) pairs whose decay leaves the factorized range in
+// `exact_tiles` and leaves their INV' | M to `exact_kernel`.
+template <int D, bool Softplus, bool Checked>
+inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
+  static_assert(Checked || !Softplus, "the softplus gate is unbounded");
+  constexpr int V = K1Shape<D>::lane_channels;
+  constexpr int pitch = K1Shape<D>::kh_pitch;
+  using Row = vec<uint16_t, V>;
+  auto sg = item.get_sub_group();
+  const int lane = static_cast<int>(sg.get_local_linear_id());
+  TileRef t;
+  if (!resolve_tile(p, item, t)) {
     return;
   }
-  const int t0 = p.cu_seqlens[seq] + j * chunk;
-  const int valid = sycl::min(chunk, p.cu_seqlens[seq + 1] - t0);
-  const int64_t ws =
-      static_cast<int64_t>(tile - p.tile_begin) * num_heads + head;
-  const int64_t head_off = static_cast<int64_t>(head) * D;
+  const int t0 = t.t0;
+  const int valid = t.valid;
+  const int64_t ws = t.ws;
+  const int64_t head_off = static_cast<int64_t>(t.head) * D;
   auto row_of = [&](const uint16_t* base, int64_t stride, int r) {
     return base + static_cast<int64_t>(t0 + r) * stride + head_off;
   };
-
-  // Log2-domain gate step: lb2 * sigmoid(a * (x + b)) = lb2 / (1 + 2^z),
-  // z = -a * log2(e) * (x + b).
-  const float coef = -sycl::exp(p.a_log[head]) * log2e;
-  float bias[V];
-#pragma unroll
-  for (int e = 0; e < V; ++e) {
-    bias[e] = p.dt_bias == nullptr
-                  ? 0.0f
-                  : p.dt_bias[head_off + sub_group_size * e + lane];
-  }
-  const float lb2 = p.lower_bound_log2;
-  auto gate_step = [&](uint16_t raw, int e) {
-    const float z = coef * (from_bf16(raw) + bias[e]);
-    return lb2 * sycl::native::recip(1.0f + sycl::native::exp2(z));
-  };
+  const GateStep<V, Softplus, Checked> gate_step(p, t.head, lane);
 
   // Every row of the tile is read twice (gate pass and main pass), so the
   // whole tile is prefetched first and only its first load waits for memory.
@@ -503,10 +659,10 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
     const uint16_t* inputs[3] = {p.gate, p.q, p.k};
     const int64_t strides[3] = {p.gate_stride, p.q_stride, p.k_stride};
 #pragma unroll
-    for (int t = 0; t < 3; ++t) {
+    for (int i = 0; i < 3; ++i) {
       int x0;
       int* pl =
-          rows_payload<D>(inputs[t], strides[t], head_off, p.num_tokens, x0);
+          rows_payload<D>(inputs[i], strides[i], head_off, p.num_tokens, x0);
       block2d_set_y(pl, t0);
 #pragma unroll
       for (int c = 0; c < D * 2 / 64; ++c) {
@@ -522,8 +678,11 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
   for (int e = 0; e < V; ++e) {
     gamma[e] = 0.0f;
   }
-  static_for<chunk>([&](auto r_c) {
-    constexpr int r = decltype(r_c)::value;
+  // The softplus rows are long, so they keep the row loops rolled to stay in
+  // the instruction cache; the bounded ones unroll them.
+  constexpr bool unrolled = !Softplus;
+  for_rows<chunk, unrolled>([&](auto r_c) {
+    const int r = r_c;
     const Row g =
         block_load<Row>(row_of(p.gate, p.gate_stride, sycl::min(r, valid - 1)));
     const float live = r < valid ? 1.0f : 0.0f;
@@ -537,10 +696,25 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
   for (int e = 0; e < V; ++e) {
     gm[e] = sycl::native::exp2(gamma[e]);
   }
+  // G only decreases, so the tile's range is -Gamma.
+  bool exact = false;
+  if constexpr (Checked) {
+    float range = 0.0f;
+#pragma unroll
+    for (int e = 0; e < V; ++e) {
+      range = sycl::fmax(range, -gamma[e]);
+    }
+    exact = sycl::reduce_over_group(sg, range, sycl::maximum<float>()) >
+            factorized_range_log2;
+    if (lane == 0) {
+      p.exact_tiles[ws] = exact ? 1 : 0;
+    }
+  }
 
   float beta_lane = 0.0f;
   if (lane < valid) {
-    beta_lane = kda_gate::native_beta_from_logit(p.beta.load(t0 + lane, head));
+    beta_lane =
+        kda_gate::native_beta_from_logit(p.beta.load(t0 + lane, t.head));
   }
 
   const int64_t tile_off = ws * chunk * D;
@@ -551,8 +725,8 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
   for (int e = 0; e < V; ++e) {
     cum[e] = 0.0f;
   }
-  static_for<chunk>([&](auto r_c) {
-    constexpr int r = decltype(r_c)::value;
+  for_rows<chunk, unrolled>([&](auto r_c) {
+    const int r = r_c;
     // Tail rows reread the last valid row and are zeroed through their
     // factors, so they never touch padding.
     const bool live = r < valid;
@@ -592,6 +766,7 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
     for (int e = 0; e < V; ++e) {
       cum[e] += live_f * gate_step(gr[e], e);
       const float decay = sycl::native::exp2(cum[e]);
+      // An exact tile's 2^-G may overflow; its Kh is never read.
       const float inv_decay = sycl::native::exp2(-cum[e]);
       const float kn = kv[e] * k_mul;
       const float kh_v = kn * inv_decay;
@@ -599,8 +774,11 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
       kt_row[e] = to_bf16(kn * decay);
       kr_row[e] = to_bf16(kn * sycl::native::exp2(gamma[e] - cum[e]));
       kh_row[e] = to_bf16(kh_v);
-      kt_a[r / slice_rows][e][r % slice_rows] = kt_row[e];
-      qt_a[r / slice_rows][e][r % slice_rows] = qt_row[e];
+      if constexpr (unrolled) {
+        constexpr int rc = decltype(r_c)::value;
+        kt_a[rc / slice_rows][e][rc % slice_rows] = kt_row[e];
+        qt_a[rc / slice_rows][e][rc % slice_rows] = qt_row[e];
+      }
     }
     block_store_local(kh + r * pitch, kh_row);
     block_store(p.qt + tile_off + r * D, qt_row);
@@ -614,6 +792,24 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
       bits[e] = sycl::bit_cast<uint32_t>(gm[e]);
     }
     block_store(reinterpret_cast<uint32_t*>(p.gm + ws * D), bits);
+  }
+  if (exact) {
+    return;
+  }
+  if constexpr (!unrolled) {
+    // The rolled loop cannot index the A operands by row; each lane reads
+    // back its own stores instead (the tile is still in L1). Carrying them
+    // through the softplus rows would spill anyway.
+    static_for<chunk>([&](auto r_c) {
+      constexpr int r = decltype(r_c)::value;
+      const Row kt_row = block_load<Row>(p.kt + tile_off + r * D);
+      const Row qt_row = block_load<Row>(p.qt + tile_off + r * D);
+#pragma unroll
+      for (int e = 0; e < V; ++e) {
+        kt_a[r / slice_rows][e][r % slice_rows] = kt_row[e];
+        qt_a[r / slice_rows][e][r % slice_rows] = qt_row[e];
+      }
+    });
   }
   sycl::group_barrier(sg);
 
@@ -657,34 +853,140 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
     l_col[i] = i > lane ? c1v * beta_i : 0.0f;
     m_col[i] = i >= lane ? c2v : 0.0f;
   }
+  store_inverse(p, ws, l_col, m_col, beta_lane, lane);
+}
 
-  // Column `lane` of (I + L)^-1 by forward substitution in fp32:
-  // x[r] = delta(r, lane) - sum_{e < r} L[r][e] x[e], L[r][e] from lane e.
-  float x[chunk];
+// ---------------------------------------------------------------------------
+// Exact kernel: one sub-group per (tile, head) K1 flagged. Rebuilds the
+// tile's rows (normalized q and k, the log2 cumsum G) into SLM in fp32 and
+// computes, with lane j owning column j,
+//   L[i][j] = beta_i sum_c k_i[c] k_j[c] 2^(G_i[c] - G_j[c])   (i > j)
+//   M[i][j] =        sum_c q_i[c] k_j[c] 2^(G_i[c] - G_j[c])   (i >= j)
+// pairwise, so no exponent is ever positive: FLA's formulation of its
+// diagonal sub-chunks for unbounded gates. Row i is read as a broadcast, row
+// j by its own lane.
+// ---------------------------------------------------------------------------
+
+template <int D>
+struct ExactShape {
+  // fp32 SLM row pitch of G, k and q; the padding spreads the lanes' own-row
+  // reads over the banks.
+  static constexpr int pitch = D + 4;
+  static constexpr int slm_floats = 3 * chunk * pitch;
+};
+
+template <int D, bool Softplus>
+inline void exact_kernel(const Params& p, float* slm, sycl::nd_item<1> item) {
+  constexpr int V = D / sub_group_size;
+  constexpr int pitch = ExactShape<D>::pitch;
+  using Row = vec<uint16_t, V>;
+  auto sg = item.get_sub_group();
+  const int lane = static_cast<int>(sg.get_local_linear_id());
+  TileRef t;
+  if (!resolve_tile(p, item, t) || p.exact_tiles[t.ws] == 0) {
+    return;
+  }
+  const int valid = t.valid;
+  const int64_t head_off = static_cast<int64_t>(t.head) * D;
+  auto row_of = [&](const uint16_t* base, int64_t stride, int r) {
+    return base + static_cast<int64_t>(t.t0 + r) * stride + head_off;
+  };
+  const GateStep<V, Softplus, true> gate_step(p, t.head, lane);
+  float* const gs = slm;
+  float* const ks = gs + chunk * pitch;
+  float* const qs = ks + chunk * pitch;
+
+  // The same rows as K1: tail rows reread the last valid row and are zeroed.
+  float cum[V];
 #pragma unroll
+  for (int e = 0; e < V; ++e) {
+    cum[e] = 0.0f;
+  }
   for (int r = 0; r < chunk; ++r) {
-    float acc = r == lane ? 1.0f : 0.0f;
+    const int row = sycl::min(r, valid - 1);
+    const Row qr = block_load<Row>(row_of(p.q, p.q_stride, row));
+    const Row kr = block_load<Row>(row_of(p.k, p.k_stride, row));
+    const Row gr = block_load<Row>(row_of(p.gate, p.gate_stride, row));
+    float qv[V];
+    float kv[V];
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
 #pragma unroll
-    for (int e = 0; e < r; ++e) {
-      acc -= sycl::group_broadcast(sg, l_col[r], e) * x[e];
+    for (int e = 0; e < V; ++e) {
+      qv[e] = from_bf16(qr[e]);
+      kv[e] = from_bf16(kr[e]);
+      q_sq += qv[e] * qv[e];
+      k_sq += kv[e] * kv[e];
     }
-    x[r] = acc;
+    float q_mul = p.scale;
+    float k_mul = 1.0f;
+    if (p.l2norm) {
+      q_sq = sycl::reduce_over_group(sg, q_sq, sycl::plus<float>());
+      k_sq = sycl::reduce_over_group(sg, k_sq, sycl::plus<float>());
+      q_mul *= sycl::rsqrt(q_sq + kda::l2norm_eps);
+      k_mul = sycl::rsqrt(k_sq + kda::l2norm_eps);
+    }
+    const float live_f = r < valid ? 1.0f : 0.0f;
+    q_mul *= live_f;
+    k_mul *= live_f;
+#pragma unroll
+    for (int e = 0; e < V; ++e) {
+      cum[e] += live_f * gate_step(gr[e], e);
+      const int c = r * pitch + sub_group_size * e + lane;
+      gs[c] = cum[e];
+      ks[c] = kv[e] * k_mul;
+      qs[c] = qv[e] * q_mul;
+    }
+  }
+  sycl::group_barrier(sg);
+
+  float l_acc[chunk];
+  float m_acc[chunk];
+#pragma unroll
+  for (int i = 0; i < chunk; ++i) {
+    l_acc[i] = 0.0f;
+    m_acc[i] = 0.0f;
+  }
+  for (int cb = 0; cb < D; cb += sub_group_size) {
+    float gj[sub_group_size];
+    float kj[sub_group_size];
+#pragma unroll
+    for (int c = 0; c < sub_group_size; ++c) {
+      gj[c] = gs[lane * pitch + cb + c];
+      kj[c] = ks[lane * pitch + cb + c];
+    }
+#pragma unroll
+    for (int i = 0; i < chunk; ++i) {
+      float l = 0.0f;
+      float m = 0.0f;
+#pragma unroll
+      for (int c = 0; c < sub_group_size; ++c) {
+        const int at = i * pitch + cb + c;
+        // Columns j > i only get masked garbage; the clamp keeps it finite.
+        const float w =
+            sycl::native::exp2(sycl::fmin(gs[at] - gj[c], 0.0f)) * kj[c];
+        l += ks[at] * w;
+        m += qs[at] * w;
+      }
+      l_acc[i] += l;
+      m_acc[i] += m;
+    }
   }
 
-  // INV' = INV diag(beta) scales column `lane` by its beta (zero for tail
-  // columns). One block store covers four rows: element 2m is INV' row
-  // 4j + m, element 2m + 1 is M row 4j + m.
-  uint16_t* const im_tile = p.im + ws * chunk * im_width;
-#pragma unroll
-  for (int j = 0; j < chunk / 4; ++j) {
-    vec<uint16_t, 8> rows;
-#pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      rows[2 * m] = to_bf16(x[4 * j + m] * beta_lane);
-      rows[2 * m + 1] = to_bf16(m_col[4 * j + m]);
-    }
-    block_store(im_tile + 4 * j * im_width, rows);
+  float beta_lane = 0.0f;
+  if (lane < valid) {
+    beta_lane =
+        kda_gate::native_beta_from_logit(p.beta.load(t.t0 + lane, t.head));
   }
+  float l_col[chunk];
+  float m_col[chunk];
+#pragma unroll
+  for (int i = 0; i < chunk; ++i) {
+    const float beta_i = sycl::group_broadcast(sg, beta_lane, i);
+    l_col[i] = i > lane ? l_acc[i] * beta_i : 0.0f;
+    m_col[i] = i >= lane ? m_acc[i] : 0.0f;
+  }
+  store_inverse(p, t.ws, l_col, m_col, beta_lane, lane);
 }
 
 // ---------------------------------------------------------------------------
@@ -728,19 +1030,6 @@ constexpr int k2_prefetch_distance = 2;
 // two units each, INV' | M and Gm one each.
 using Prefetch64 = cute::XE_PREFETCH_2D<32, 2 * chunk, 16>;
 constexpr int prefetch_units = 8;
-
-// Makes `value` look redefined once `dep` is computed, so the compiler cannot
-// hoist work that reads `value` above the producer of `dep`. Keeps the
-// streamed B operands of a tile from all being loaded up front, which would
-// not fit the 256 registers next to the state.
-template <class T, class Dep>
-inline void order_after(T& value, const Dep& dep) {
-#ifdef __SYCL_DEVICE_ONLY__
-  asm volatile("" : "+rw"(value) : "rw"(dep));
-#else
-  (void)value, (void)dep;
-#endif
-}
 
 // Rows v0 .. v0 + 8 Atoms - 1 of a sub-group's state slice to row `row` of
 // `sink`, `offset` elements in (the slice's first row): one block write per

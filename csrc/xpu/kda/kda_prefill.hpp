@@ -291,7 +291,7 @@ inline void run_prefill(
   const torch::Tensor cu =
       sanitize_cu_seqlens(queue, cu_seqlens, a.shape.tokens);
 #ifdef VLLM_XPU_ENABLE_XE2
-  if (use_chunk && use_flash_prefill(a.q, a.shape, a.lower_bound)) {
+  if (use_chunk && use_flash_prefill(a.q, a.shape)) {
     launch_flash_prefill(
         queue, out, a, cu, work, has_initial_state, checkpoints);
     return;

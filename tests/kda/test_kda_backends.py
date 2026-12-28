@@ -50,9 +50,17 @@ CASES = {
     # Too shallow to reach the clamp within a chunk.
     "b2_d128_lb_shallow": ((192, 256), 128, "float32", -0.9, (0.0, 0.0),
                            (64, 128)),
-    # Steeper than FlashKDA's [-5, 0) range: skipped by auto even on BMG.
+    # Steeper than FlashKDA's factorized [-5, 0) range: FlashKDA checks its
+    # tiles on BMG.
     "b2_d128_lb_steep": ((192, 256), 128, "float32", -5.5, (0.0, 0.0),
                          (64, 128)),
+    # head_dim 256 keeps the 64-token pipeline even on BMG: a steep bound
+    # (skipped by auto) and a saturating softplus gate (handed back to the
+    # token-serial kernel).
+    "b2_d256_lb_steep": ((192, 256), 256, "float32", -5.5, (0.0, 0.0),
+                         (64, 128)),
+    "b2_d256_softplus_sat": ((200, 256), 256, "float32", None, (0.0, 6.0),
+                             (128, 192)),
 }
 # The chunked pipeline's chunk size and per-chunk log-decay floor.
 CHUNK_SIZE = 64
@@ -149,8 +157,8 @@ def _run(t):
         torch.xpu.synchronize()
     result = {name: t[name].float().cpu() for name in ("out", "final", "ckpt")}
     # Which backend actually ran, so a forced backend cannot silently fall
-    # back to the other one. Bounded gates in [-5, 0) take the 16-token
-    # FlashKDA pipeline (test_kda_flash.py) on BMG.
+    # back to the other one. head_dim 64 and 128 take the 16-token FlashKDA
+    # pipeline (test_kda_flash.py) on BMG.
     result["flash_ran"] = any("FlashKdaXe2K2" in event.name
                               for event in prof.events())
     result["chunk_ran"] = result["flash_ran"] or any(
@@ -261,8 +269,8 @@ def test_auto_skips_chunk_for_steep_bounded_gates(results_dir):
     """`auto` runs a bounded gate that can reach the decay clamp within one
     chunk on the token-serial kernel (same results as `serial`), and keeps the
     chunked pipeline for shallower bounds and the softplus gate (same results
-    as `chunk`). On BMG, bounded gates in [-5, 0) take the 16-token FlashKDA
-    pipeline instead, which has no clamp."""
+    as `chunk`). On BMG, every gate at head_dim 64 or 128 takes the 16-token
+    FlashKDA pipeline instead, which has no clamp."""
     auto = _collect("auto", results_dir)
     serial = _collect("serial", results_dir)
     chunk = _collect("chunk", results_dir)
@@ -270,8 +278,7 @@ def test_auto_skips_chunk_for_steep_bounded_gates(results_dir):
     bmg = torch.ops._xpu_C.is_bmg(torch.xpu.current_device())
     for case, result in auto.items():
         lb = result["lower_bound"]
-        flash = (bmg and result["head_dim"] in (64, 128) and lb is not None
-                 and lb >= -5.0)
+        flash = bmg and result["head_dim"] in (64, 128)
         assert result["flash_ran"] == flash, case
         steep = (not flash and lb is not None
                  and CHUNK_SIZE * -lb > -G_FLOOR)
