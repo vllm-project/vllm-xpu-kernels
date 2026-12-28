@@ -1353,10 +1353,14 @@ void persistent_topk(
   int maxChunk = 1;
   int minCtas = 0;
   if (xeCoresProbe > 0) {
+    // PVC hangs when each Xe core must host exactly one cooperative WG (a WG
+    // using over half the SLM), although BMG and CRI run that layout fine, so
+    // on PVC keep every WG within half the SLM to leave residency headroom.
+    const size_t slmShare = vllm::xpu::is_pvc(logits.get_device()) ? 2 : 1;
     const size_t devSlmInts =
         (queue.get_device().get_info<sycl::info::device::local_mem_size>() -
          kSlmReserve) /
-        sizeof(int);
+        sizeof(int) / slmShare;
     maxChunk = static_cast<int>(
         std::min<size_t>(size_t{1} << 15, devSlmInts - 2 * Coop::kRadix - 8));
     minCtas = static_cast<int>((numColumns + maxChunk - 1) / maxChunk);
