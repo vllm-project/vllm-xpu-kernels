@@ -833,7 +833,7 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/gdn_attn/gdn_attn_interface.cpp")
   endif()
   if(KDA_KERNELS_ENABLED)
-    # The chunked Xe2 prefill lives in kda_kernels_xe_2; without SYCL-TLA the
+    # The FlashKDA Xe2 prefill lives in kda_kernels_xe_2; without SYCL-TLA the
     # ops fall back to the token-serial kernel.
     list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/kda/kda_interface.cpp")
   endif()

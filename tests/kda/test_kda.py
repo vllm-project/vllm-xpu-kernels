@@ -164,9 +164,9 @@ def _tol(dtype):
 
 # name: (sequence lengths, checkpoint offsets). Offsets cover 0 ("none"), an
 # unaligned value, an offset equal to the sequence length (not stored) and
-# aligned ones strictly inside a sequence. Long bf16 batches take the chunked
-# pipeline (the 16-token FlashKDA one for the -5 bound on BMG), short ones the
-# token-serial kernel.
+# aligned ones strictly inside a sequence. Long bf16 batches with head_dim 64
+# take the 16-token FlashKDA pipeline on BMG, the rest the token-serial
+# kernel.
 PREFILL_CASES = {
     "short": ((5, 0, 37, 1), (0, 0, 0, 0)),
     "long": ((256, 1, 0, 320, 128), (128, 0, 0, 192, 128)),
@@ -184,8 +184,8 @@ def test_kda_prefill(case, dtype, head_dim, lower_bound, state_dtype):
     lens, offsets = PREFILL_CASES[case]
     H, D = 4, head_dim
     T, N = sum(lens), len(lens)
-    # A retention-regime logit keeps the bounded gate inside the chunked
-    # pipeline's decay range; test_kda_backends.py covers the fallback.
+    # A retention-regime logit, as trained sigmoid-gate models have;
+    # test_kda_flash.py covers saturated gates.
     shift = -2.5 if lower_bound is not None else 0.0
     q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(
         T, H, D, dtype, layout="packed", beta_dtype=torch.bfloat16,
@@ -264,16 +264,13 @@ def test_kda_prefill_final_state_of_empty_sequences():
 
 
 @torch.inference_mode()
-def test_kda_prefill_chunk_fallback_runs_in_a_graph():
-    """The chunked pipeline hands saturating sequences to the token-serial
-    kernel on the device. A host synchronization could not be captured, and
-    the replay has to match the reference including the saturated
-    sequence."""
+def test_kda_prefill_saturated_gate_runs_in_a_graph():
+    """A sequence whose softplus gate saturates (FlashKDA's exact intra-tile
+    kernel on BMG) next to a mild one. A host synchronization could not be
+    captured, and the replay has to match the reference."""
     H, D, dtype = 2, 64, torch.bfloat16
     lens = (192, 160)
     T = sum(lens)
-    # `auto` keeps the chunked pipeline for the softplus gate (it skips it for
-    # bounded gates that can reach the clamp).
     q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D, dtype,
                                                      gate_shift=-1.0)
     # Saturate the gate of the second sequence only.
@@ -300,12 +297,11 @@ def test_kda_prefill_chunk_fallback_runs_in_a_graph():
 
 @pytest.mark.parametrize("with_initial", [True, False])
 @torch.inference_mode()
-def test_kda_prefill_mixed_recompute_in_place(with_initial):
-    """Only the middle sequence saturates the chunked pipeline's decay clamp,
-    with ``final_state`` updated in place (the same tensor as
-    ``initial_state``) and checkpoints in every sequence. The recomputed
-    sequence has to start from its initial state, and the others must not be
-    advanced a second time."""
+def test_kda_prefill_mixed_saturation_in_place(with_initial):
+    """Only the middle sequence saturates its gate, with ``final_state``
+    updated in place (the same tensor as ``initial_state``) and checkpoints
+    in every sequence: every sequence has to start from its own initial state
+    and be advanced exactly once."""
     H, D, dtype = 2, 64, torch.bfloat16
     lens = (256, 192, 130)
     T, N = sum(lens), len(lens)
@@ -337,7 +333,7 @@ def test_kda_prefill_mixed_recompute_in_place(with_initial):
 @torch.inference_mode()
 def test_kda_prefill_unaligned_final_state(with_initial):
     """A dense fp32 `final_state` whose base is not 64-byte aligned cannot be
-    the chunked pipeline's working buffer; the result has to match the
+    the prefill's working buffer; the result has to match the
     reference and an aligned `final_state` exactly."""
     H, D, dtype = 2, 64, torch.bfloat16
     lens = (256, 192)
@@ -857,18 +853,18 @@ def test_kda_out_may_be_v_with_beta_in_the_same_rows(op):
 
 
 @pytest.mark.parametrize(
-    "case", ["recurrent", "prefill_serial", "prefill_chunk"])
+    "case", ["recurrent", "prefill_serial", "prefill_flash"])
 @torch.inference_mode()
 def test_kda_softplus_small_tail(case):
     """Preserve small negative-logit softplus tails where 1 + exp(x) == 1.0f."""
     H, D, dtype = 2, 64, torch.bfloat16
-    T = 128 if case == "prefill_chunk" else 1
+    T = 128 if case == "prefill_flash" else 1
     q = torch.ones((1, T, H, D), device=DEVICE, dtype=dtype)
     k = torch.zeros_like(q)
     v = torch.zeros_like(q)
     raw_g = torch.full((1, T, H, D), -20.0, device=DEVICE, dtype=dtype)
     raw_beta = torch.zeros((1, T, H), device=DEVICE, dtype=dtype)
-    a_val = 15.0 if case == "prefill_chunk" else 20.0
+    a_val = 15.0 if case == "prefill_flash" else 20.0
     A_log = torch.full((H, ), a_val, device=DEVICE, dtype=torch.float32)
     initial_state = torch.ones((1, H, D, D),
                                device=DEVICE,
@@ -894,5 +890,5 @@ def test_kda_softplus_small_tail(case):
 
     expected_val = math.exp(-T * math.exp(a_val) * math.log1p(math.exp(-20.0)))
     expected_state = torch.full_like(final_state, expected_val)
-    tol = 2e-2 if case == "prefill_chunk" else 1e-2
+    tol = 2e-2 if case == "prefill_flash" else 1e-2
     torch.testing.assert_close(final_state, expected_state, atol=tol, rtol=tol)

@@ -3,7 +3,7 @@
 """The FlashKDA (16-token tile) ``kda_prefill`` pipeline.
 
 On Xe2 (BMG) bf16 prefills with head_dim 64 or 128 take this pipeline under
-both ``auto`` and the forced ``chunk`` backend, for every gate: bounds in
+both ``auto`` and the forced ``flash`` backend, for every gate: bounds in
 [-5, 0) always fit its factorized intra-tile products, the softplus gate and
 steeper bounds go through its exact kernel wherever a tile's decay does not.
 It is checked against the PyTorch reference of test_kda.py and, since
@@ -226,8 +226,8 @@ def _collect(backend, tmp_path):
                           env=env,
                           capture_output=True,
                           text=True)
-    if done.returncode != 0 and "has no chunked KDA prefill" in done.stderr:
-        pytest.skip("this build has no chunked KDA prefill")
+    if done.returncode != 0 and "has no FlashKDA prefill" in done.stderr:
+        pytest.skip("this build has no FlashKDA prefill")
     assert done.returncode == 0, done.stderr
     return torch.load(out_path)
 
@@ -257,7 +257,7 @@ def _assert_case(name, actual, expected, tol=2e-2):
 
 @pytest.fixture(scope="module")
 def flash_results(tmp_path_factory):
-    return _collect("chunk", tmp_path_factory.mktemp("flash"))
+    return _collect("flash", tmp_path_factory.mktemp("flash"))
 
 
 @requires_flash
@@ -311,9 +311,9 @@ def _auto_backend():
 
 
 @pytest.fixture(scope="module")
-def _require_chunk_build():
+def _require_flash_build():
     env = dict(os.environ)
-    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = "chunk"
+    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = "flash"
     env.setdefault("PYTHONPATH", os.getcwd())
     code = (
         "import torch, vllm_xpu_kernels._xpu_C\n"
@@ -326,7 +326,7 @@ def _require_chunk_build():
         "        torch.tensor([0, 1], dtype=torch.int32, device='xpu'),\n"
         "        None, None)\n"
         "except RuntimeError as e:\n"
-        "    if 'has no chunked KDA prefill' in str(e):\n"
+        "    if 'has no FlashKDA prefill' in str(e):\n"
         "        raise SystemExit(2)\n"
         "    raise\n"
     )
@@ -335,7 +335,7 @@ def _require_chunk_build():
                           capture_output=True,
                           text=True)
     if done.returncode == 2:
-        pytest.skip("this build has no chunked KDA prefill")
+        pytest.skip("this build has no FlashKDA prefill")
     assert done.returncode == 0, done.stderr
 
 
@@ -343,7 +343,7 @@ def _require_chunk_build():
 @pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
 @pytest.mark.parametrize("lower_bound", [-5.0, -1.0, -5.5, None])
 @torch.inference_mode()
-def test_auto_backend_selection(_require_chunk_build, lower_bound):
+def test_auto_backend_selection(_require_flash_build, lower_bound):
     """Every gate takes FlashKDA, including steeper bounds and softplus."""
     import vllm_xpu_kernels._xpu_C  # noqa: F401
     from tests.kda.test_kda import ref_prefill
@@ -391,5 +391,119 @@ def test_flash_runs_in_a_graph():
     torch.testing.assert_close(final, ref_final, atol=2e-2, rtol=2e-2)
 
 
+def _build_large_value(per_token_logit, value):
+    """One 128-token sequence of unit keys with beta ~ 1 and one large value.
+
+    With the bounded gate at -5 and `A_log = 0`, a gate logit of -1.1 decays
+    by ~-1.25 per token (~-20 over a tile, ~-80 over 64 tokens) and -1.49 by
+    ~-0.92. A state update that multiplies the values by exp(-G) before
+    applying the decay overflows fp32 on these inputs.
+    """
+    T, H, D = 128, 4, 128
+    gen = torch.Generator(device="cpu").manual_seed(5)
+    unit = torch.zeros(1, T, H, D)
+    unit[..., 0] = 1.0
+    v = torch.randn(1, T, H, D, generator=gen) * 0.1
+    v[0, 0, :, 3] = value
+    return dict(
+        out=torch.zeros(1, T, H, D, dtype=torch.bfloat16, device=DEVICE),
+        q=unit.to(DEVICE, torch.bfloat16),
+        k=unit.to(DEVICE, torch.bfloat16),
+        v=v.to(DEVICE, torch.bfloat16),
+        raw_g=torch.full((1, T, H, D), per_token_logit, dtype=torch.bfloat16,
+                         device=DEVICE),
+        raw_beta=torch.full((1, T, H), 10.0, dtype=torch.bfloat16,
+                            device=DEVICE),
+        A_log=torch.zeros(H, device=DEVICE),
+        dt_bias=None,
+        scale=D**-0.5,
+        l2norm=True,
+        cu=torch.tensor([0, T], dtype=torch.int32, device=DEVICE),
+        initial=(torch.randn(1, H, D, D, generator=gen) * 0.1).to(DEVICE),
+        final=torch.zeros(1, H, D, D, device=DEVICE),
+        ckpt=torch.zeros(1, H, D, D, device=DEVICE),
+        offsets=torch.tensor([64], dtype=torch.int32, device=DEVICE),
+        lb=LOWER_BOUND,
+    )
+
+
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@pytest.mark.parametrize("logit,value", [(-1.1, 2.0**17), (-1.49, 2.0**45)])
+@torch.inference_mode()
+def test_flash_large_value(logit, value):
+    """Errors scale with the large value, so they are compared relative to the
+    largest magnitude of the reference."""
+    from tests.kda.test_kda import ref_prefill
+    t = _build_large_value(logit, value)
+    names = _kernels(lambda: _call(t))
+    assert any(FLASH_KERNEL in n for n in names)
+    ref_out, ref_final, ref_ckpt = ref_prefill(
+        t["q"], t["k"], t["v"], t["raw_g"], t["raw_beta"], t["A_log"],
+        t["dt_bias"], t["scale"], LOWER_BOUND, True, t["cu"], t["initial"],
+        t["offsets"])
+    for name, act, ref in (("out", t["out"][0].float(), ref_out),
+                           ("final", t["final"], ref_final),
+                           ("ckpt", t["ckpt"][0], ref_ckpt[0])):
+        assert torch.isfinite(act).all(), name
+        err = (act - ref).abs().max() / ref.abs().max()
+        assert err < 2e-2, f"{name}: relative error {err}"
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
+def test_unknown_backend_is_rejected(tmp_path):
+    env = dict(os.environ)
+    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = "chunk"
+    env.setdefault("PYTHONPATH", os.getcwd())
+    done = subprocess.run(
+        [sys.executable,
+         os.path.abspath(__file__),
+         str(tmp_path / "rejected.pt")],
+        env=env,
+        capture_output=True,
+        text=True)
+    assert done.returncode != 0
+    assert "auto, flash or serial" in done.stderr
+
+
+def _unsupported_worker():
+    """Forces the FlashKDA backend on fp16 activations it cannot run, with a
+    `final_state` the prefill would otherwise use as its working buffer."""
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    t = _build(dict(lens=(256, ), offsets=(128, )), 0)
+    t = {
+        name: value.half() if name in ("q", "k", "v", "raw_g", "out") else value
+        for name, value in t.items()
+    }
+    before = {name: t[name].clone() for name in ("out", "final", "ckpt")}
+    try:
+        _call(t)
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+    else:
+        sys.exit("the forced FlashKDA backend accepted fp16 activations")
+    for name, value in before.items():
+        assert torch.equal(t[name], value), f"{name} was written"
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
+def test_forced_flash_rejects_before_writing():
+    env = dict(os.environ)
+    env["VLLM_XPU_KDA_PREFILL_BACKEND"] = "flash"
+    env.setdefault("PYTHONPATH", os.getcwd())
+    done = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--unsupported"],
+        env=env,
+        capture_output=True,
+        text=True)
+    if "has no FlashKDA prefill" in done.stderr:
+        pytest.skip("this build has no FlashKDA prefill")
+    assert done.returncode == 0, done.stderr
+    assert "VLLM_XPU_KDA_PREFILL_BACKEND=flash" in done.stderr
+
+
 if __name__ == "__main__":
-    _worker(sys.argv[1])
+    if sys.argv[1] == "--unsupported":
+        _unsupported_worker()
+    else:
+        _worker(sys.argv[1])

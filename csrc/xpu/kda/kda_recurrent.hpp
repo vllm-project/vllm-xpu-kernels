@@ -7,9 +7,8 @@
 #include "kda_common.hpp"
 
 // Token-serial KDA recurrence. It backs `kda_recurrent` (decode and spec
-// decode on vLLM's state pool) and every `kda_prefill` the chunked Xe2
-// pipeline does not take, including the sequences that pipeline hands back
-// when its decay clamp engages.
+// decode on vLLM's state pool) and every `kda_prefill` the Xe2 FlashKDA
+// pipeline does not take.
 //
 // Per token: decay the state per key channel, read it with `k`, write back the
 // rank-1 delta scaled by `beta`, then read the result out with `q` (see
@@ -77,8 +76,6 @@ struct RecurrentArgs {
   // prefill
   bool has_initial_state;
   PrefillCheckpoints checkpoints;
-  // Non-null when only the sequences flagged here are to be processed.
-  const int* fallback_flags;
 };
 
 // `N` is always a power of two in {1, 2, 4, 8}, so the vector path maps onto a
@@ -148,9 +145,6 @@ struct recurrent_kda_kernel {
     const int seq = item.get_group(0);
     const int head = item.get_group(1);
     const int value_bucket = item.get_group(2);
-    if (args.fallback_flags != nullptr && args.fallback_flags[seq] == 0) {
-      return;
-    }
     const auto sub_group = item.get_sub_group();
     const int lane = sub_group.get_local_id();
     const int value_start = value_bucket * values_per_work_group +

@@ -10,7 +10,6 @@
 #include "kda_launch.hpp"
 
 #ifdef VLLM_XPU_ENABLE_XE2
-  #include "xe_2/chunk_kda_xe2.h"
   #include "xe_2/flash_kda_xe2.h"
 #endif
 
@@ -20,11 +19,7 @@
 // caching allocator orders reuse on the stream).
 //
 // Both backends carry the state in a dense fp32 `work` row per sequence,
-// seeded with the initial state. The chunked pipeline leaves the rows of the
-// sequences it flags in `fallback_flags` untouched (output, state and
-// checkpoint), so the token-serial kernel, filtered by the same flags,
-// recomputes exactly those sequences from their initial state and never
-// touches the others a second time.
+// seeded with the initial state.
 
 namespace kda::host {
 
@@ -46,9 +41,9 @@ inline kda::PrefillCheckpoints make_checkpoints(
 // Copies `cu_seqlens` into a sanitized form both prefill backends can trust:
 // clamped to [0, num_tokens] and made non-decreasing (a running maximum). It
 // is a no-op for valid metadata and keeps malformed metadata from walking
-// outside the activations or the chunked pipeline's workspace, without a host
-// round trip. One work-group scans the bounds in blocks, carrying the running
-// maximum across them.
+// outside the activations or the FlashKDA pipeline's workspace, without a
+// host round trip. One work-group scans the bounds in blocks, carrying the
+// running maximum across them.
 inline torch::Tensor sanitize_cu_seqlens(
     sycl::queue& queue, const torch::Tensor& cu_seqlens, int64_t num_tokens) {
   constexpr int block = 256;
@@ -79,22 +74,11 @@ inline torch::Tensor sanitize_cu_seqlens(
   return clean;
 }
 
-// The chunked kernels use 2D block messages and wide loads on their tensors
-// and state, which need a 64-byte aligned, dense base.
+// The dense fp32 work state needs a 64-byte aligned, dense base.
 inline bool is_dense_aligned(const torch::Tensor& t) {
   return t.is_contiguous() &&
          reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 64 == 0;
 }
-
-#ifdef VLLM_XPU_ENABLE_XE2
-// Copies tensors the chunked kernels cannot read in place.
-inline torch::Tensor dense_aligned(const torch::Tensor& t) {
-  if (is_dense_aligned(t)) {
-    return t;
-  }
-  return t.clone(at::MemoryFormat::Contiguous);
-}
-#endif
 
 // The dense fp32 state both backends work on: the caller's `final_state` when
 // it already is a dense, aligned fp32 tensor (`is_final`), a scratch buffer
@@ -138,8 +122,7 @@ inline void write_back_final_state(
   }
 }
 
-// Runs the token-serial kernel over `work`; with `fallback_flags` defined,
-// only the flagged sequences.
+// Runs the token-serial kernel over `work`.
 inline void launch_serial_prefill(
     sycl::queue& queue,
     torch::Tensor& out,
@@ -147,17 +130,12 @@ inline void launch_serial_prefill(
     const torch::Tensor& cu,
     torch::Tensor& work,
     bool has_initial_state,
-    const kda::PrefillCheckpoints& checkpoints,
-    const torch::Tensor& fallback_flags) {
+    const kda::PrefillCheckpoints& checkpoints) {
   dispatch_activation(a.q.scalar_type(), [&](auto tag) {
     using T = decltype(tag);
     auto args = make_args<T>(out, a, cu);
     args.has_initial_state = has_initial_state;
     args.checkpoints = checkpoints;
-    args.fallback_flags =
-        fallback_flags.defined()
-            ? reinterpret_cast<const int*>(fallback_flags.data_ptr())
-            : nullptr;
     launch_recurrent<T, float, kda::state_mode_prefill>(
         queue,
         args,
@@ -166,55 +144,6 @@ inline void launch_serial_prefill(
         a.shape.dim);
   });
 }
-
-#ifdef VLLM_XPU_ENABLE_XE2
-// Runs the chunked pipeline into `out_dense`. Returns the per-sequence
-// fallback flags when the gate can saturate its decay clamp, an undefined
-// tensor otherwise.
-inline torch::Tensor launch_chunk_prefill(
-    sycl::queue& queue,
-    torch::Tensor& out_dense,
-    const Activations& a,
-    const torch::Tensor& cu,
-    torch::Tensor& work,
-    bool has_initial_state,
-    const kda::PrefillCheckpoints& checkpoints,
-    int64_t num_seqs) {
-  torch::Tensor fallback_flags;
-  if (chunk_kda_xe2_decay_range_reachable(a.lower_bound)) {
-    fallback_flags = torch::zeros(
-        {num_seqs}, torch::dtype(torch::kInt32).device(a.q.device()));
-  }
-  std::optional<torch::Tensor> bias;
-  if (a.dt_bias.has_value()) {
-    bias = dense_aligned(*a.dt_bias);
-  }
-  // Like the Triton chunk kernels, the pipeline works on dense copies of
-  // anything that is not already a dense, aligned tensor.
-  chunk_kda_xe2(
-      queue,
-      out_dense,
-      dense_aligned(a.q),
-      dense_aligned(a.k),
-      dense_aligned(a.v),
-      dense_aligned(a.raw_g),
-      make_raw_beta(a.raw_beta),
-      a.a_log,
-      bias.has_value() ? reinterpret_cast<const float*>(bias->data_ptr())
-                       : nullptr,
-      a.lower_bound,
-      static_cast<float>(a.scale),
-      a.use_qk_l2norm,
-      cu,
-      work,
-      has_initial_state,
-      checkpoints,
-      fallback_flags.defined()
-          ? reinterpret_cast<int*>(fallback_flags.data_ptr())
-          : nullptr);
-  return fallback_flags;
-}
-#endif
 
 #ifdef VLLM_XPU_ENABLE_XE2
 // The FlashKDA kernels move whole token rows with 16-byte messages, and read
@@ -241,7 +170,7 @@ row_aligned(const torch::Tensor& t, bool for_block2d = true) {
                                       : t.clone(at::MemoryFormat::Contiguous);
 }
 
-// Runs the 16-token FlashKDA pipeline, which needs no fallback.
+// Runs the 16-token FlashKDA pipeline.
 inline void launch_flash_prefill(
     sycl::queue& queue,
     torch::Tensor& out,
@@ -283,50 +212,23 @@ inline void run_prefill(
     torch::Tensor& out,
     const Activations& a,
     const torch::Tensor& cu_seqlens,
-    int64_t num_seqs,
     torch::Tensor& work,
     bool has_initial_state,
     const kda::PrefillCheckpoints& checkpoints,
-    bool use_chunk) {
+    bool use_flash) {
   const torch::Tensor cu =
       sanitize_cu_seqlens(queue, cu_seqlens, a.shape.tokens);
 #ifdef VLLM_XPU_ENABLE_XE2
-  if (use_chunk && use_flash_prefill(a.q, a.shape)) {
+  if (use_flash) {
     launch_flash_prefill(
         queue, out, a, cu, work, has_initial_state, checkpoints);
     return;
   }
+#else
+  (void)use_flash;
 #endif
-  torch::Tensor out_dense = out;
-  torch::Tensor fallback_flags;
-#ifdef VLLM_XPU_ENABLE_XE2
-  if (use_chunk) {
-    out_dense = dense_aligned(out);
-    fallback_flags = launch_chunk_prefill(
-        queue,
-        out_dense,
-        a,
-        cu,
-        work,
-        has_initial_state,
-        checkpoints,
-        num_seqs);
-  }
-#endif
-  if (!use_chunk || fallback_flags.defined()) {
-    launch_serial_prefill(
-        queue,
-        out_dense,
-        a,
-        cu,
-        work,
-        has_initial_state,
-        checkpoints,
-        fallback_flags);
-  }
-  if (!out_dense.is_same(out)) {
-    out.copy_(out_dense);
-  }
+  launch_serial_prefill(
+      queue, out, a, cu, work, has_initial_state, checkpoints);
 }
 
 }  // namespace kda::host

@@ -14,9 +14,7 @@
 //     g = lower_bound * sigmoid(exp(A_log[h]) * (raw_gate + dt_bias))
 //                                                                in (lb, 0)
 //
-// Both produce a non-positive log-domain decay, so the chunked prefill path can
-// keep clamping the running cumsum at `g_floor` (max(x + d, floor) still
-// composes because `d <= 0`).
+// Both produce a non-positive log-domain decay.
 //
 // The mode is carried through the kernels as a single float: any value < 0 is a
 // valid lower bound and selects the sigmoid gate, while `no_lower_bound` (0)

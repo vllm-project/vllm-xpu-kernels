@@ -7,7 +7,7 @@
 #include "kda_gate.hpp"
 
 // Types shared by the token-serial KDA kernel (kda_recurrent.hpp) and the
-// chunked Xe2 prefill pipeline (xe_2/).
+// FlashKDA Xe2 prefill pipeline (xe_2/).
 
 namespace kda {
 

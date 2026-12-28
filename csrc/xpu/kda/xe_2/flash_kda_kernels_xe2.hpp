@@ -20,9 +20,8 @@
 // FlashKDA works in the log2 domain on 16-token tiles. With the bounded gate
 // every token decays each key channel by at most |lower_bound| nats, so the
 // cumulative log2-decay G of a tile stays within 16 * |lower_bound| * log2(e)
-// (about 115 at -5) and both 2^G and 2^-G fit the bf16/fp32 exponent range:
-// unlike the 64-token pipeline (chunk_kda_kernels_xe2.hpp) nothing is clamped
-// and no sequence has to be recomputed token by token.
+// (about 115 at -5) and both 2^G and 2^-G fit the bf16/fp32 exponent range,
+// so nothing is clamped and no sequence has to be recomputed token by token.
 //
 // Only the intra-tile pair matrices L and M need 2^(G_i - G_j) as the product
 // 2^G_i * 2^-G_j; every other operand below scales by 2^(<= 0) and merely

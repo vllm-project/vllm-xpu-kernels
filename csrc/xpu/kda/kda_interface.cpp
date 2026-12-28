@@ -26,17 +26,11 @@
 // or the bounded sigmoid when `lower_bound` is set, after adding `dt_bias`) and
 // `sigmoid(raw_beta)` are applied in-kernel in fp32 (kda_gate.hpp).
 //
-// `kda_prefill` runs either the Xe2 chunked XMX pipeline (bf16, head_dim a
-// multiple of 64, long enough sequences, and no bounded gate steep enough to
-// reach its decay clamp within one chunk) or the token-serial kernel. The
-// chunked pipeline cannot represent a per-chunk log-decay below its clamp; the
-// affected sequences are flagged on the device and recomputed by the
-// token-serial kernel, which is always enqueued behind it with the flags as a
-// filter, so no call synchronizes with the host. On BMG, bounded gates in
-// [-5, 0) with head_dim 64 or 128 take the 16-token FlashKDA pipeline
-// (xe_2/flash_kda_xe2.h) instead, whose tiles never reach a clamp.
-// `VLLM_XPU_KDA_PREFILL_BACKEND=auto|chunk|serial` overrides the choice for
-// debugging and tests; forcing `chunk` where it cannot run is an error.
+// `kda_prefill` runs either the 16-token FlashKDA XMX pipeline
+// (xe_2/flash_kda_xe2.h: BMG, bf16, head_dim 64 or 128, long enough sequences,
+// any gate) or the token-serial kernel. No call synchronizes with the host.
+// `VLLM_XPU_KDA_PREFILL_BACKEND=auto|flash|serial` overrides the choice for
+// debugging and tests; forcing `flash` where it cannot run is an error.
 //
 // Index tensors (`cu_seqlens`, `ssm_state_indices`, `num_accepted_tokens`,
 // `checkpoint_offsets`) are int32, as vLLM builds them. Their contents are
@@ -50,7 +44,7 @@
 //   kda_validation.hpp  shapes, dtypes, devices and aliasing rules
 //   kda_dispatch.hpp    prefill backend override and selection
 //   kda_launch.hpp      token-serial kernel launch, `kda_recurrent` body
-//   kda_prefill.hpp     prefill work state, chunked pipelines and fallback
+//   kda_prefill.hpp     prefill work state and backend launches
 //
 // Every check, including the backend choice, runs before the first write.
 
@@ -161,9 +155,8 @@ void kda_prefill(
       scale,
       use_qk_l2norm,
       layout.shape};
-  const bool use_chunk =
-      layout.shape.tokens > 0 &&
-      use_chunk_prefill(q, layout.shape, layout.num_seqs, acts.lower_bound);
+  const bool use_flash = layout.shape.tokens > 0 &&
+                         use_flash_prefill(q, layout.shape, layout.num_seqs);
 
   WorkState work = prepare_work_state(
       initial_state, final_state, layout.shape, layout.num_seqs, q.device());
@@ -173,11 +166,10 @@ void kda_prefill(
         out,
         acts,
         cu_seqlens,
-        layout.num_seqs,
         work.state,
         initial_state.has_value(),
         make_checkpoints(checkpoint_state, checkpoint_offsets),
-        use_chunk);
+        use_flash);
   }
   write_back_final_state(work, final_state);
 }

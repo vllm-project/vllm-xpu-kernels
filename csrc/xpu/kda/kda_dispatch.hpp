@@ -11,17 +11,16 @@
 #include "utils.h"
 
 #ifdef VLLM_XPU_ENABLE_XE2
-  #include "xe_2/chunk_kda_xe2.h"
   #include "xe_2/flash_kda_xe2.h"
 #endif
 
 // Prefill backend selection: the `VLLM_XPU_KDA_PREFILL_BACKEND` override, the
-// device and shape requirements of the Xe2 chunked pipeline and the
-// heuristics that pick it in `auto` mode. Host-only; never touches tensors.
+// device and shape requirements of the Xe2 FlashKDA pipeline and the heuristic
+// that picks it in `auto` mode. Host-only; never touches tensors.
 
 namespace kda::host {
 
-enum class PrefillBackend { Auto, Serial, Chunk };
+enum class PrefillBackend { Auto, Serial, Flash };
 
 inline PrefillBackend prefill_backend() {
   static const PrefillBackend backend = [] {
@@ -30,18 +29,18 @@ inline PrefillBackend prefill_backend() {
     if (value == "serial") {
       return PrefillBackend::Serial;
     }
-    if (value == "chunk") {
+    if (value == "flash") {
 #ifndef VLLM_XPU_ENABLE_XE2
       TORCH_CHECK(
           false,
-          "VLLM_XPU_KDA_PREFILL_BACKEND=chunk, but this build has no chunked "
-          "KDA prefill (it needs VLLM_XPU_ENABLE_XE2 and SYCL-TLA kernels)");
+          "VLLM_XPU_KDA_PREFILL_BACKEND=flash, but this build has no FlashKDA "
+          "prefill (it needs VLLM_XPU_ENABLE_XE2 and SYCL-TLA kernels)");
 #endif
-      return PrefillBackend::Chunk;
+      return PrefillBackend::Flash;
     }
     TORCH_CHECK(
         value == "auto",
-        "VLLM_XPU_KDA_PREFILL_BACKEND must be auto, chunk or serial, got ",
+        "VLLM_XPU_KDA_PREFILL_BACKEND must be auto, flash or serial, got ",
         value);
     return PrefillBackend::Auto;
   }();
@@ -49,38 +48,15 @@ inline PrefillBackend prefill_backend() {
 }
 
 #ifdef VLLM_XPU_ENABLE_XE2
-// Below this average sequence length the chunked pipeline's fixed cost (five
-// launches plus its workspace) outweighs its throughput.
-constexpr int64_t chunk_min_avg_seqlen = 128;
-// Prefills whose scratch would exceed this run on the token-serial kernel
-// instead. The workspace grows with heads * tokens (about 150 KiB per token at
-// 96 heads of 128), so this caps a single-rank call at roughly 14K tokens for
-// that shape; tensor parallelism divides the per-token cost.
-constexpr int64_t chunk_max_workspace_bytes = int64_t{2} << 30;
-
-// The chunked kernels are compiled ahead of time for the Xe2 targets only, so
-// they may only run on those devices; anything else uses the token-serial
-// kernel. The answer is cached per device.
-inline bool chunk_device_supported(at::DeviceIndex index) {
-  static thread_local std::unordered_map<int, bool> cache;
-  auto it = cache.find(index);
-  if (it == cache.end()) {
-    it = cache
-             .emplace(
-                 index, vllm::xpu::is_bmg(index) || vllm::xpu::is_pvc(index))
-             .first;
-  }
-  return it->second;
-}
-
 // The 16-token FlashKDA pipeline takes every gate (the unbounded ones through
-// its exact intra-tile kernel), needs no decay clamp and no token-serial
-// recomputation, and its fixed cost is small: on B70 it overtakes the
-// token-serial kernel from about 4 tokens per sequence. It is validated on
-// BMG only; other Xe2 devices keep the 64-token pipeline.
+// its exact intra-tile kernel) and its fixed cost is small: on B70 it
+// overtakes the token-serial kernel from about 4 tokens per sequence. Its
+// kernels are compiled for and validated on BMG only; other devices,
+// head_dims and activation dtypes run the token-serial kernel.
 constexpr int64_t flash_min_avg_seqlen = 8;
 
-inline bool use_flash_prefill(const torch::Tensor& q, const Shape& shape) {
+inline bool
+flash_prefill_supported(const torch::Tensor& q, const Shape& shape) {
   // A contiguous copy can fix pitch, but cannot reduce the 24-bit
   // block-2D surface height (encoded as tokens - 1).
   if (shape.tokens > (int64_t{1} << 24)) {
@@ -97,14 +73,11 @@ inline bool use_flash_prefill(const torch::Tensor& q, const Shape& shape) {
 }
 #endif
 
-// True when the prefill should run on the chunked pipeline. Throws when the
-// backend override is invalid or forces `chunk` where it cannot run, so it
+// True when the prefill should run on the FlashKDA pipeline. Throws when the
+// backend override is invalid or forces `flash` where it cannot run, so it
 // must be called before any output is written.
-inline bool use_chunk_prefill(
-    const torch::Tensor& q,
-    const Shape& shape,
-    int64_t num_seqs,
-    float lower_bound) {
+inline bool use_flash_prefill(
+    const torch::Tensor& q, const Shape& shape, int64_t num_seqs) {
   const PrefillBackend backend = prefill_backend();
 #ifndef VLLM_XPU_ENABLE_XE2
   // Only `serial` and `auto` parse in this build, and both run serially.
@@ -112,41 +85,18 @@ inline bool use_chunk_prefill(
   (void)q;
   (void)shape;
   (void)num_seqs;
-  (void)lower_bound;
   return false;
 #else
-  const bool chunk_supported = q.scalar_type() == at::kBFloat16 &&
-                               chunk_kda_xe2_supported(shape.dim) &&
-                               chunk_device_supported(q.device().index());
+  const bool supported = flash_prefill_supported(q, shape);
   TORCH_CHECK(
-      backend != PrefillBackend::Chunk || chunk_supported,
-      "VLLM_XPU_KDA_PREFILL_BACKEND=chunk needs bfloat16 activations, a "
-      "head_dim that is a multiple of 64 and an Xe2 device");
-  if (backend == PrefillBackend::Serial || !chunk_supported) {
+      backend != PrefillBackend::Flash || supported,
+      "VLLM_XPU_KDA_PREFILL_BACKEND=flash needs bfloat16 activations, "
+      "head_dim 64 or 128 and a BMG device");
+  if (backend == PrefillBackend::Serial || !supported) {
     return false;
   }
-  if (backend == PrefillBackend::Chunk) {
-    return true;
-  }
-  const int64_t avg_seqlen = shape.tokens / num_seqs;
-  if (use_flash_prefill(q, shape)) {
-    return avg_seqlen >= flash_min_avg_seqlen;
-  }
-  // Elsewhere, a bounded gate that can cross the 64-token pipeline's decay
-  // clamp within one chunk (chunk_size * -lower_bound > -g_floor) gets
-  // sequences flagged and recomputed token by token, in practice all of them,
-  // so `auto` runs the token-serial kernel up front.
-  if (kda_gate::use_lower_bound(lower_bound) &&
-      chunk_kda_xe2_decay_range_reachable(lower_bound)) {
-    return false;
-  }
-  return avg_seqlen >= chunk_min_avg_seqlen &&
-         chunk_kda_xe2_workspace_bytes(
-             num_seqs,
-             shape.tokens,
-             shape.heads,
-             shape.dim,
-             q.element_size()) <= chunk_max_workspace_bytes;
+  return backend == PrefillBackend::Flash ||
+         shape.tokens / num_seqs >= flash_min_avg_seqlen;
 #endif
 }
 

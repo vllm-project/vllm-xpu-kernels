@@ -56,6 +56,9 @@ bool checked_gate(float lower_bound) {
 static_assert(
     factorized_range_log2 == chunk * -flash_kda_xe2_min_lower_bound * log2e,
     "the factorized range is the one of the steepest unchecked bound");
+static_assert(
+    kda::checkpoint_alignment % chunk == 0,
+    "prefill checkpoints must land on tile boundaries");
 
 template <int D, bool Ckpt, bool Precise>
 void launch_k2(sycl::queue& queue, const Params& p, int64_t num_seqs) {
