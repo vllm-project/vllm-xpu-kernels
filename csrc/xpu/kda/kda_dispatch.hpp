@@ -50,10 +50,13 @@ inline PrefillBackend prefill_backend() {
 #ifdef VLLM_XPU_ENABLE_XE2
 // The 16-token FlashKDA pipeline takes every gate (the unbounded ones through
 // its exact intra-tile kernel) and its fixed cost is small: on B70 it
-// overtakes the token-serial kernel from about 4 tokens per sequence. Its
-// kernels are compiled for and validated on BMG only; other devices,
-// head_dims and activation dtypes run the token-serial kernel.
+// overtakes the token-serial kernel from about 4 tokens per sequence with a
+// bound in [-5, 0), and from about 10 with the other gates, whose extra
+// checks and precise state products cost more. Its kernels are compiled for
+// and validated on BMG only; other devices, head_dims and activation dtypes
+// run the token-serial kernel.
 constexpr int64_t flash_min_avg_seqlen = 8;
+constexpr int64_t flash_checked_min_avg_seqlen = 12;
 
 inline bool
 flash_prefill_supported(const torch::Tensor& q, const Shape& shape) {
@@ -77,7 +80,10 @@ flash_prefill_supported(const torch::Tensor& q, const Shape& shape) {
 // backend override is invalid or forces `flash` where it cannot run, so it
 // must be called before any output is written.
 inline bool use_flash_prefill(
-    const torch::Tensor& q, const Shape& shape, int64_t num_seqs) {
+    const torch::Tensor& q,
+    const Shape& shape,
+    int64_t num_seqs,
+    float lower_bound) {
   const PrefillBackend backend = prefill_backend();
 #ifndef VLLM_XPU_ENABLE_XE2
   // Only `serial` and `auto` parse in this build, and both run serially.
@@ -85,6 +91,7 @@ inline bool use_flash_prefill(
   (void)q;
   (void)shape;
   (void)num_seqs;
+  (void)lower_bound;
   return false;
 #else
   const bool supported = flash_prefill_supported(q, shape);
@@ -95,8 +102,11 @@ inline bool use_flash_prefill(
   if (backend == PrefillBackend::Serial || !supported) {
     return false;
   }
+  const bool checked = !kda_gate::use_lower_bound(lower_bound) ||
+                       lower_bound < flash_kda_xe2_min_lower_bound;
   return backend == PrefillBackend::Flash ||
-         shape.tokens / num_seqs >= flash_min_avg_seqlen;
+         shape.tokens / num_seqs >=
+             (checked ? flash_checked_min_avg_seqlen : flash_min_avg_seqlen);
 #endif
 }
 
