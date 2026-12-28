@@ -221,6 +221,39 @@ def test_kda_prefill(case, dtype, head_dim, lower_bound, state_dtype):
             assert (checkpoint_state[n] == 7.0).all(), n
 
 
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+@torch.inference_mode()
+def test_kda_prefill_head_dim_256(lower_bound):
+    """head_dim 256 (the token-serial kernel's large-register-file
+    instantiation) with varlen sequences, initial and final states and a
+    checkpoint."""
+    lens, offsets = (130, 200), (64, 0)
+    H, D, dtype = 2, 256, torch.bfloat16
+    T, N = sum(lens), len(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(
+        T, H, D, dtype, layout="packed",
+        gate_shift=-2.5 if lower_bound is not None else 0.0, seed=256)
+    cu = _cu(lens)
+    initial = torch.randn(N, H, D, D, device=DEVICE) * 0.1
+    final = torch.full((N, H, D, D), 7.0, device=DEVICE)
+    checkpoint_offsets = torch.tensor(offsets, dtype=torch.int32,
+                                      device=DEVICE)
+    checkpoint_state = torch.full((N, H, D, D), 7.0, device=DEVICE)
+    out = torch.empty(1, T, H, D, dtype=dtype, device=DEVICE)
+    torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log, dt_bias,
+                                 D**-0.5, lower_bound, True, cu, initial,
+                                 final, checkpoint_state, checkpoint_offsets)
+    ref_out, ref_final, ref_ckpt = ref_prefill(q, k, v, raw_g, raw_beta, A_log,
+                                               dt_bias, D**-0.5, lower_bound,
+                                               True, cu, initial,
+                                               checkpoint_offsets)
+    torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(final, ref_final, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(checkpoint_state[0], ref_ckpt[0], atol=6e-2,
+                               rtol=6e-2)
+    assert (checkpoint_state[1] == 7.0).all()
+
+
 @pytest.mark.parametrize("case", ["short", "long"])
 @torch.inference_mode()
 def test_kda_prefill_optional_arguments(case):
@@ -372,7 +405,7 @@ def test_kda_prefill_unaligned_final_state(with_initial):
 
 @pytest.mark.parametrize("mode", ["decode", "spec", "spec_no_accepted"])
 @pytest.mark.parametrize("layout", ["dense", "packed", "odd"])
-@pytest.mark.parametrize("head_dim", [32, 128])
+@pytest.mark.parametrize("head_dim", [32, 128, 256])
 @pytest.mark.parametrize("dtype,state_dtype", [
     (torch.bfloat16, torch.float32),
     (torch.bfloat16, torch.bfloat16),

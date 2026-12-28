@@ -96,6 +96,13 @@ CASES = {
 # Long enough to span two workspace segments (512 MiB, 808 tiles at 48 heads
 # of 128), with checkpoints in the second one.
 SEGMENTED = dict(lens=(12000, 9000, 33), offsets=(11968, 8960, 0), H=48)
+# The same with the softplus gate and alternating mild and steep heads, so
+# both segments mix factorized and exact tiles and the second one reuses the
+# exact-tile flags at tile_begin > 0.
+SEGMENTED_SOFTPLUS = dict(lens=(12000, 9000, 33), offsets=(11968, 8960, 0),
+                          H=48, lb=None, gate_shift=-1.5,
+                          head_a_log=(0.0, 4.0) * 24)
+LONG_CASES = {"segmented": SEGMENTED, "segmented_softplus": SEGMENTED_SOFTPLUS}
 
 
 def _build(case, seed):
@@ -205,7 +212,7 @@ def _run(t):
 
 def _worker(out_path):
     import vllm_xpu_kernels._xpu_C  # noqa: F401
-    cases = dict(CASES, segmented=SEGMENTED)
+    cases = dict(CASES, **LONG_CASES)
     results = {
         name: _run(_build(case, seed))
         for seed, (name, case) in enumerate(sorted(cases.items()))
@@ -262,7 +269,7 @@ def flash_results(tmp_path_factory):
 @torch.inference_mode()
 def test_flash_matches_reference(name, flash_results):
     from tests.kda.test_kda import ref_prefill
-    seed = sorted(dict(CASES, segmented=SEGMENTED)).index(name)
+    seed = sorted(dict(CASES, **LONG_CASES)).index(name)
     t = _build(CASES[name], seed)
     actual = flash_results[name]
     assert actual["flash_ran"], name
@@ -293,7 +300,7 @@ def test_flash_matches_the_serial_backend(flash_results, tmp_path):
     for name, expected in serial.items():
         assert flash_results[name]["flash_ran"], name
         assert not expected["flash_ran"], name
-        scale = max(1.0, dict(CASES, segmented=SEGMENTED)[name].get(
+        scale = max(1.0, dict(CASES, **LONG_CASES)[name].get(
             "value_scale", 1.0))
         _assert_case(name,
                      {k: v / scale
@@ -428,7 +435,7 @@ def _build_large_value(per_token_logit, value):
 @pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
 @pytest.mark.parametrize("logit,value", [(-1.1, 2.0**17), (-1.49, 2.0**45)])
 @torch.inference_mode()
-def test_flash_large_value(logit, value):
+def test_flash_large_value(_require_flash_build, logit, value):
     """Errors scale with the large value, so they are compared relative to the
     largest magnitude of the reference."""
     from tests.kda.test_kda import ref_prefill
