@@ -16,7 +16,7 @@ template <int D, bool Softplus, bool Checked>
 class FlashKdaXe2K1Kernel;
 template <int D, bool Softplus>
 class FlashKdaXe2ExactKernel;
-template <int D, bool Ckpt>
+template <int D, bool Ckpt, bool Precise>
 class FlashKdaXe2K2Kernel;
 class FlashKdaXe2LayoutKernel;
 }  // namespace kda_flash_xe2
@@ -57,20 +57,20 @@ static_assert(
     factorized_range_log2 == chunk * -flash_kda_xe2_min_lower_bound * log2e,
     "the factorized range is the one of the steepest unchecked bound");
 
-template <int D, bool Ckpt>
+template <int D, bool Ckpt, bool Precise>
 void launch_k2(sycl::queue& queue, const Params& p, int64_t num_seqs) {
   namespace syclex = sycl::ext::oneapi::experimental;
   namespace intelex = sycl::ext::intel::experimental;
-  using Shape = K2Shape<D, k2_atoms<D, Ckpt>>;
+  using Shape = K2Shape<D, k2_atoms<D, Ckpt, Precise>>;
   syclex::properties props{
       syclex::sub_group_size<sub_group_size>, intelex::maximum_registers<256>};
   const int64_t groups = num_seqs * p.num_heads;
   queue.submit([&](sycl::handler& cgh) {
-    cgh.parallel_for<FlashKdaXe2K2Kernel<D, Ckpt>>(
+    cgh.parallel_for<FlashKdaXe2K2Kernel<D, Ckpt, Precise>>(
         sycl::nd_range<1>(
             groups * Shape::work_group_size, Shape::work_group_size),
         props,
-        [=](sycl::nd_item<1> item) { k2_kernel<D, Ckpt>(p, item); });
+        [=](sycl::nd_item<1> item) { k2_kernel<D, Ckpt, Precise>(p, item); });
   });
 }
 
@@ -131,10 +131,11 @@ void launch(
             });
       });
     }
+    // The unbounded gates also take the precise state products.
     if (p.checkpoints.offsets != nullptr) {
-      launch_k2<D, true>(queue, p, num_seqs);
+      launch_k2<D, true, Checked>(queue, p, num_seqs);
     } else {
-      launch_k2<D, false>(queue, p, num_seqs);
+      launch_k2<D, false, Checked>(queue, p, num_seqs);
     }
   }
 }

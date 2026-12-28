@@ -197,6 +197,17 @@ inline AVec to_a(const CVec& c) {
   return a;
 }
 
+// The bf16 rounding error of `c` given its rounded value `hi`: hi + lo carries
+// about 16 significant bits of the fp32 value into a DPAS A operand.
+inline AVec to_a_lo(const CVec& c, const AVec& hi) {
+  AVec lo;
+#pragma unroll
+  for (int i = 0; i < slice_rows; ++i) {
+    lo[i] = to_bf16(c[i] - from_bf16(hi[i]));
+  }
+  return lo;
+}
+
 using Dpas = cute::XE_DPAS_TT<8, float, cute::bfloat16_t>;
 
 // c += A B, with B the `BOffset`-byte slice of a (possibly wider) B vector.
@@ -1007,9 +1018,10 @@ inline void exact_kernel(const Params& p, float* slm, sycl::nd_item<1> item) {
 // 8-row atoms per K2 sub-group. Two halve the operand traffic (and the
 // threads) of one, and their 128 fp32 state registers still fit next to the
 // streamed operands. With the checkpoint store in the tile loop they no
-// longer do at head_dim 128, so that variant keeps one.
-template <int D, bool Ckpt>
-constexpr int k2_atoms = Ckpt && D > 64 ? 1 : 2;
+// longer do at head_dim 128, so that variant keeps one, and neither do the
+// precise products' hi/lo operands.
+template <int D, bool Ckpt, bool Precise>
+constexpr int k2_atoms = (Ckpt || Precise) && D > 64 ? 1 : 2;
 
 template <int D, int Atoms>
 struct K2Shape {
@@ -1087,9 +1099,12 @@ inline void store_rows(
   }
 }
 
-template <int D, bool Ckpt>
+// `Precise` (the unbounded gates) splits each fp32 A operand (the state S,
+// V - X and U) into bf16 hi + lo, as FlashInfer's KdaFusedTC does, so the
+// products carry the fp32 state instead of its bf16 rounding.
+template <int D, bool Ckpt, bool Precise>
 inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
-  using Shape = K2Shape<D, k2_atoms<D, Ckpt>>;
+  using Shape = K2Shape<D, k2_atoms<D, Ckpt, Precise>>;
   constexpr int Atoms = Shape::atoms;
   constexpr int KB = Shape::key_blocks;
   constexpr int sub_groups = Shape::sub_groups;
@@ -1301,6 +1316,11 @@ inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
           dpas(x[a][c], av, kt_f[kb % NB]);
           dpas(y[a][c], av, qt_f[kb % NB]);
         }
+        if constexpr (Precise) {
+          const AVec av_lo = to_a_lo(S[a][kb], av);
+          dpas(x[a][c], av_lo, kt_f[kb % NB]);
+          dpas(y[a][c], av_lo, qt_f[kb % NB]);
+        }
       });
     });
 
@@ -1322,6 +1342,7 @@ inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
     // O^T = Y^T + U^T M^T. Tokens past the sequence are zero: INV' ignores
     // them, but they must stay finite.
     AVec au[Atoms];
+    AVec au_lo[Atoms];
     static_for<Atoms>([&](auto a_c) {
       constexpr int a = decltype(a_c)::value;
       CVec d;
@@ -1341,9 +1362,17 @@ inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
         d[i] = vi - xi;
       }
       CVec u;
-      dpas_zero(u, to_a(d), inv_f);
+      const AVec ad = to_a(d);
+      dpas_zero(u, ad, inv_f);
+      if constexpr (Precise) {
+        dpas(u, to_a_lo(d, ad), inv_f);
+      }
       au[a] = to_a(u);
       dpas(y[a][0], au[a], m_f);
+      if constexpr (Precise) {
+        au_lo[a] = to_a_lo(u, au[a]);
+        dpas(y[a][0], au_lo[a], m_f);
+      }
     });
 
     // Valid tokens only, so a tail tile never writes the next sequence.
@@ -1394,6 +1423,9 @@ inline void k2_kernel(const Params& p, sycl::nd_item<1> item) {
             S[a][kb][i] *= decay;
           }
           dpas<h * sizeof(BVec)>(S[a][kb], au[a], kr_f[m % 2]);
+          if constexpr (Precise) {
+            dpas<h * sizeof(BVec)>(S[a][kb], au_lo[a], kr_f[m % 2]);
+          }
         });
       });
     });
