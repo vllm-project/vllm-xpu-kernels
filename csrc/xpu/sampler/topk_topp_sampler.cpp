@@ -100,7 +100,8 @@ void topk_topp_sampler(
       vocab_size,                                                        \
       seed,                                                              \
       offset,                                                            \
-      lambda);
+      lambda,                                                            \
+      vllm::xpu::is_cri(logits.get_device()));
 
   if (logprobs_mode == "raw_logits" || logprobs_mode == "raw_logprobs") {
     LAUNCHER(TopkToppSamplerImpl::LogprobsMode::default_mode)

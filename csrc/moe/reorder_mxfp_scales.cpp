@@ -45,7 +45,7 @@ namespace moe {
 // dispatch collective) can hand it to the fused act+quant kernel so gemm2's
 // scales are produced in GEMM layout without a second reorder.
 template <bool VecLoad>
-class ReorderMxfpScalesKernel : public vllm::xpu::SyclKernelConfigConvention {
+class ReorderMxfpScalesKernel : public vllm::xpu::SyclKernelScratchConvention {
  public:
   static constexpr int GroupWorkItem = 256;
   // Destination rows owned by one work-group.
@@ -86,13 +86,7 @@ class ReorderMxfpScalesKernel : public vllm::xpu::SyclKernelConfigConvention {
         scale_k(scale_k),
         num_experts(num_experts) {}
 
-  // Shared local memory has to be bound while the command group is being
-  // built, so sycl_kernel_submit() calls this back on the handler.
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    tile_slm = sycl::local_accessor<uint8_t, 1>(sycl::range<1>(TileBytes), cgh);
-    prefix_slm = sycl::local_accessor<int, 1>(
-        sycl::range<1>(2 * (num_experts + 1)), cgh);
-  }
+  size_t sycl_ker_scratch_bytes() const { return scratch_layout().total; }
 
   static inline sycl::nd_range<1> get_nd_range(const int num_row_groups) {
     return sycl::nd_range<1>(
@@ -103,12 +97,11 @@ class ReorderMxfpScalesKernel : public vllm::xpu::SyclKernelConfigConvention {
     auto group = item.get_group();
     const int group_id = item.get_group(0);
     const int local_id = item.get_local_id(0);
-    uint8_t* tile =
-        tile_slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+    const ScratchLayout layout = scratch_layout();
+    uint8_t* tile = vllm::xpu::scratch_ptr<uint8_t>(layout.tile);
     // [0, E]: source prefix, [E + 1, 2E + 1]: padded destination prefix,
     // each with the total appended (the same layout as expert_scale_desc).
-    int* src_prefix =
-        prefix_slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+    int* src_prefix = vllm::xpu::scratch_ptr<int>(layout.prefix);
     int* dst_prefix = src_prefix + num_experts + 1;
 
     // ---- Phase 1: per-expert prefixes, computed by every work-group. ----
@@ -305,8 +298,21 @@ class ReorderMxfpScalesKernel : public vllm::xpu::SyclKernelConfigConvention {
   int* desc;
   const int scale_k;
   const int num_experts;
-  sycl::local_accessor<uint8_t, 1> tile_slm;
-  sycl::local_accessor<int, 1> prefix_slm;
+
+  // Shared by sycl_ker_scratch_bytes() and operator() so the host-side size
+  // and the device-side offsets can never disagree.
+  struct ScratchLayout {
+    size_t tile;
+    size_t prefix;
+    size_t total;
+  };
+
+  ScratchLayout scratch_layout() const {
+    vllm::xpu::ScratchPlan plan;
+    const size_t tile = plan.add<uint8_t>(TileBytes);
+    const size_t prefix = plan.add<int>(2 * (num_experts + 1));
+    return ScratchLayout{tile, prefix, plan.bytes()};
+  }
 };
 
 template <bool VecLoad>

@@ -26,3 +26,4 @@ This inventory tracks Python-visible custom operators added to this repository.
 | `_vllm_fa2_C` | `spec_decode_expand_meta` | Build expanded speculative-decode metadata (per-token cu_seqlens, causal seqused_k, block-table rows) from device `cu_seqlens_q` in one kernel; ragged and graph-padded batches need no host sync. |
 | `_vllm_fa2_C` | `get_paged_decode_num_splits` | Report the KV split count `varlen_fwd` picks for a single-token paged decode, for tests of the split heuristic. |
 | `_vllm_fa2_C` | `get_paged_decode_tile_rows` | Report the rows per work-group of the XE3P head_dim 129..256 paged decode tile `varlen_fwd` launches (0 where it does not apply). |
+| `_C` | `persistent_topk` | Select the per-row top-k of the DSA indexer logits for rows of varying length, with a cooperative multi-work-group path for long rows. |

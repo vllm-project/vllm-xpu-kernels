@@ -24,6 +24,7 @@
 #include <cmath>
 
 #include "dispatch_utils.h"
+#include "sycl_launch.h"
 #include "utils.h"
 
 namespace vllm {
@@ -37,7 +38,8 @@ enum class QkNormPolicy : int {
 };
 
 template <typename scalar_t, int HEAD_DIM, bool USE_FP8, int Q_PER_KV>
-class fused_rope_norm_store_kv_fp8_kernel {
+class fused_rope_norm_store_kv_fp8_kernel
+    : public vllm::xpu::SyclKernelScratchConvention {
  public:
   static constexpr int SG_SIZE = 32;
   static constexpr int ELEMS = HEAD_DIM / SG_SIZE;  // 4 for HEAD_DIM=128
@@ -66,7 +68,7 @@ class fused_rope_norm_store_kv_fp8_kernel {
       const int64_t kv_page_stride,
       const int64_t kv_seq_stride,
       const int64_t kv_head_stride,
-      sycl::local_accessor<float, 1> slm)
+      const int slm_floats)
       : qkv_(qkv),
         out_q_(out_q),
         q_scale_out_(q_scale_out),
@@ -87,10 +89,19 @@ class fused_rope_norm_store_kv_fp8_kernel {
         kv_page_stride_(kv_page_stride),
         kv_seq_stride_(kv_seq_stride),
         kv_head_stride_(kv_head_stride),
-        slm_(slm) {}
+        slm_floats_(slm_floats) {}
 
-  void operator() [[sycl::reqd_sub_group_size(SG_SIZE)]] (
-      const sycl::nd_item<1>& item) const {
+  size_t sycl_ker_scratch_bytes() const {
+    return static_cast<size_t>(slm_floats_) * sizeof(float);
+  }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        VLLM_SUB_GROUP_SIZE_PROP(SG_SIZE)};
+  }
+
+  void operator()(const sycl::nd_item<1>& item) const {
+    float* slm_ = vllm::xpu::scratch_ptr<float>();
     auto sg = item.get_sub_group();
     const int lane = sg.get_local_linear_id();
     const int sg_in_wg = sg.get_group_linear_id();
@@ -102,8 +113,7 @@ class fused_rope_norm_store_kv_fp8_kernel {
 
     const bool valid = (token_idx < num_tokens_);
 
-    float* slm_base =
-        slm_.template get_multi_ptr<sycl::access::decorated::no>().get();
+    float* slm_base = slm_;
     float* my_cos_sin = slm_base + sg_in_wg * HEAD_DIM;
     float* slm_q_norm = slm_base + sgs_per_wg * HEAD_DIM;
     float* slm_k_norm = slm_q_norm + HEAD_DIM;
@@ -389,7 +399,7 @@ class fused_rope_norm_store_kv_fp8_kernel {
   const int64_t kv_page_stride_;
   const int64_t kv_seq_stride_;
   const int64_t kv_head_stride_;
-  sycl::local_accessor<float, 1> slm_;
+  const int slm_floats_;
 };
 
 template <typename scalar_t>
@@ -441,38 +451,32 @@ void launch_fused_rope_norm_store_kv_fp8(
   const bool use_norm = qk_norm_policy != 0;
   const int slm_size = SGS_PER_WG * head_dim + (use_norm ? 2 * head_dim : 0);
 
-#define LAUNCH(USE_FP8_V, Q_PER_KV_V)                                  \
-  queue.submit([&](sycl::handler& cgh) {                               \
-    sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_size), cgh); \
-    cgh.parallel_for(                                                  \
-        sycl::nd_range<1>(grid_sz * WG_SIZE, WG_SIZE),                 \
-        fused_rope_norm_store_kv_fp8_kernel<                           \
-            sycl_t,                                                    \
-            128,                                                       \
-            USE_FP8_V,                                                 \
-            Q_PER_KV_V>(                                               \
-            qkv_ptr,                                                   \
-            out_q_ptr,                                                 \
-            q_scale_ptr,                                               \
-            cos_sin_ptr,                                               \
-            positions_ptr,                                             \
-            k_cache_ptr,                                               \
-            v_cache_ptr,                                               \
-            slot_mapping_ptr,                                          \
-            num_q_heads,                                               \
-            num_kv_heads,                                              \
-            num_tokens,                                                \
-            q_norm_weight_ptr,                                         \
-            k_norm_weight_ptr,                                         \
-            qk_norm_policy,                                            \
-            k_scale,                                                   \
-            v_scale,                                                   \
-            block_size,                                                \
-            kv_page_stride,                                            \
-            kv_seq_stride,                                             \
-            kv_head_stride,                                            \
-            slm));                                                     \
-  })
+#define LAUNCH(USE_FP8_V, Q_PER_KV_V)                                          \
+  vllm::xpu::sycl_kernel_submit(                                               \
+      queue,                                                                   \
+      sycl::nd_range<1>(grid_sz * WG_SIZE, WG_SIZE),                           \
+      fused_rope_norm_store_kv_fp8_kernel<sycl_t, 128, USE_FP8_V, Q_PER_KV_V>( \
+          qkv_ptr,                                                             \
+          out_q_ptr,                                                           \
+          q_scale_ptr,                                                         \
+          cos_sin_ptr,                                                         \
+          positions_ptr,                                                       \
+          k_cache_ptr,                                                         \
+          v_cache_ptr,                                                         \
+          slot_mapping_ptr,                                                    \
+          num_q_heads,                                                         \
+          num_kv_heads,                                                        \
+          num_tokens,                                                          \
+          q_norm_weight_ptr,                                                   \
+          k_norm_weight_ptr,                                                   \
+          qk_norm_policy,                                                      \
+          k_scale,                                                             \
+          v_scale,                                                             \
+          block_size,                                                          \
+          kv_page_stride,                                                      \
+          kv_seq_stride,                                                       \
+          kv_head_stride,                                                      \
+          slm_size));
 
   if (use_fp8) {
     if (q_per_kv == 8) {
