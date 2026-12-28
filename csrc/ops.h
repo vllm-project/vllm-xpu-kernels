@@ -466,6 +466,14 @@ void top_k_per_row_decode(
     int64_t stride1,
     int64_t topK);
 
+void persistent_topk(
+    const torch::Tensor& logits,
+    const torch::Tensor& lengths,
+    torch::Tensor& output,
+    torch::Tensor& workspace,
+    int64_t topK,
+    int64_t maxSeqLen);
+
 void top_k_per_row_prefill(
     const torch::Tensor& logits,
     const torch::Tensor& rowStarts,
@@ -475,6 +483,52 @@ void top_k_per_row_prefill(
     int64_t stride0,
     int64_t stride1,
     int64_t topK);
+
+// DeepSeek-V4 DSA fused top-k transform ops (port of sglang CUDA kernels).
+void topk_transform_ragged(
+    torch::Tensor& scores,
+    const torch::Tensor& seq_lens,
+    torch::Tensor& out_indices,
+    const torch::Tensor& out_offsets,
+    const std::optional<torch::Tensor>& row_starts);
+
+void topk_transform_paged(
+    const torch::Tensor& scores,
+    const torch::Tensor& seq_lens,
+    const std::optional<torch::Tensor>& page_table,
+    torch::Tensor& out_indices,
+    int64_t page_size,
+    const std::optional<torch::Tensor>& out_raw_indices);
+
+void topk_transform_sparse(
+    const torch::Tensor& logits,
+    const torch::Tensor& valid_lens,
+    const torch::Tensor& blocks,
+    torch::Tensor& out_indices,
+    int64_t block_size);
+
+// DSA top-k v2: direct SYCL port of sglang CUDA kernels (csrc/dsa_topk/).
+void dsa_topk_paged(
+    const torch::Tensor& scores,
+    const torch::Tensor& seq_lens,
+    const std::optional<torch::Tensor>& page_table,
+    torch::Tensor& out_indices,
+    int64_t page_size,
+    const std::optional<torch::Tensor>& out_raw_indices);
+
+void dsa_topk_ragged(
+    torch::Tensor& scores,
+    const torch::Tensor& seq_lens,
+    torch::Tensor& out_indices,
+    const torch::Tensor& out_offsets,
+    const std::optional<torch::Tensor>& row_starts);
+
+void dsa_topk_sparse(
+    const torch::Tensor& logits,
+    const torch::Tensor& valid_lens,
+    const torch::Tensor& blocks,
+    torch::Tensor& out_indices,
+    int64_t block_size);
 
 void xpu_memcpy_sync(
     int64_t dst_ptr,

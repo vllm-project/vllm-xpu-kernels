@@ -8,6 +8,7 @@
 #include "../utils.h"
 #include "../dispatch_utils.h"
 #include "sycl_launch.h"
+#include "topk_net.hpp"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -74,11 +75,15 @@ template <int ELTS_PER_LDG, int LDG_PER_THREAD, int THREADS_PER_ROW>
 struct RowChunkLoader<float, ELTS_PER_LDG, LDG_PER_THREAD, THREADS_PER_ROW> {
   static inline void load(float* row_chunk, const float* read_ptr) {
     using VecType = AlignedArray<float, ELTS_PER_LDG>;
-    VecType* row_chunk_vec_ptr = reinterpret_cast<VecType*>(row_chunk);
     const VecType* vec_read_ptr = reinterpret_cast<const VecType*>(read_ptr);
 #pragma unroll
     for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
-      row_chunk_vec_ptr[ii] = vec_read_ptr[ii * THREADS_PER_ROW];
+      // Element-wise copy keeps row_chunk in registers.
+      const VecType vec = vec_read_ptr[ii * THREADS_PER_ROW];
+#pragma unroll
+      for (int jj = 0; jj < ELTS_PER_LDG; ++jj) {
+        row_chunk[ii * ELTS_PER_LDG + jj] = vec.data[jj];
+      }
     }
   }
 };
@@ -142,18 +147,16 @@ template <
     int BYTES_PER_LDG,
     int WARP_SIZE_PARAM,
     bool USE_HASH,
+    int FIXED_K,
     typename IndType,
     typename InputType = float>
 struct TopkGatingSoftplusSqrtKernel {
   const InputType* input;
-  const bool* finished;
   float* output;
   int num_rows;
   IndType* indices;
   int* source_rows;
   int k;
-  int start_expert;
-  int end_expert;
   bool renormalize;
   double routed_scaling_factor;
   const float* correction_bias;
@@ -221,16 +224,7 @@ struct TopkGatingSoftplusSqrtKernel {
     if (thread_row >= num_rows) {
       return;
     }
-    const bool row_is_active = finished ? !finished[thread_row] : true;
-    const bool is_pad_row = is_padding != nullptr && is_padding[thread_row];
-
-    const int64_t token_id =
-        input_ids != nullptr ? static_cast<int64_t>(input_ids[thread_row]) : 0;
-    const bool use_vl_bias = bias_vl != nullptr && image_sentinel_lo > 0 &&
-                             token_id >= image_sentinel_lo &&
-                             token_id < image_sentinel_lo + 5;
-    const float* row_bias = use_vl_bias ? bias_vl : correction_bias;
-
+    // Row load first: it does not depend on the per-row metadata below.
     const InputType* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
 
     const int thread_group_idx = tidx % THREADS_PER_ROW;
@@ -242,6 +236,15 @@ struct TopkGatingSoftplusSqrtKernel {
     RowChunkLoader<InputType, ELTS_PER_LDG, LDG_PER_THREAD, THREADS_PER_ROW>::
         load(row_chunk, thread_read_ptr);
 
+    const bool is_pad_row = is_padding != nullptr && is_padding[thread_row];
+
+    const int64_t token_id =
+        input_ids != nullptr ? static_cast<int64_t>(input_ids[thread_row]) : 0;
+    const bool use_vl_bias = bias_vl != nullptr && image_sentinel_lo > 0 &&
+                             token_id >= image_sentinel_lo &&
+                             token_id < image_sentinel_lo + 5;
+    const float* row_bias = use_vl_bias ? bias_vl : correction_bias;
+
     constexpr float threshold = 20.0f;
     constexpr float beta = 1.0f;
 
@@ -250,6 +253,58 @@ struct TopkGatingSoftplusSqrtKernel {
     if constexpr (USE_HASH) {
       if (!use_vl_bias) {
         const IndType* expert_indices_for_token = tid2eid + token_id * k;
+        if (k <= THREADS_PER_ROW) {
+          // Lane j of the row handles slot j.
+          static constexpr int COLS = ELTS_PER_LDG * THREADS_PER_ROW;
+          const int row_lane0 = THREADS_PER_ROW == WARP_SIZE_PARAM
+                                    ? 0
+                                    : thread_row_in_warp * THREADS_PER_ROW;
+          const bool holds_slot = thread_group_idx < k;
+          const int my_expert =
+              holds_slot
+                  ? static_cast<int>(expert_indices_for_token[thread_group_idx])
+                  : 0;
+          float my_logit = 0.f;
+          for (int j = 0; j < k; ++j) {
+            const int e = sycl::select_from_group(
+                sg, my_expert, static_cast<uint32_t>(row_lane0 + j));
+            const int ec = e >= 0 && e < NUM_EXPERTS ? e : 0;
+            const int owner = (ec / ELTS_PER_LDG) % THREADS_PER_ROW;
+            const int slot = (ec / COLS) * ELTS_PER_LDG + ec % ELTS_PER_LDG;
+            uint32_t bits = 0u;
+#pragma unroll
+            for (int ii = 0; ii < VPT; ++ii) {
+              bits |= sycl::bit_cast<uint32_t>(row_chunk[ii]) &
+                      (0u - static_cast<uint32_t>(ii == slot));
+            }
+            const float logit = sycl::bit_cast<float>(sycl::select_from_group(
+                sg, bits, static_cast<uint32_t>(row_lane0 + owner)));
+            my_logit = thread_group_idx == j ? logit : my_logit;
+          }
+          const bool valid = my_expert >= 0 && my_expert < NUM_EXPERTS;
+          float weight = 0.f;
+          if (holds_slot && valid && !is_pad_row) {
+            float val = my_logit * beta;
+            val = (val > threshold)
+                      ? my_logit
+                      : sycl::native::log(1.0f + sycl::native::exp(val)) / beta;
+            val = sycl::sqrt(val);
+            weight = (sycl::isnan(val) || sycl::isinf(val)) ? 0.f : val;
+          }
+          float scale = static_cast<float>(routed_scaling_factor);
+          if (renormalize) {
+            const float sum = warpReduceSumWidth(weight, sg, THREADS_PER_ROW);
+            scale /= sum > 0.f ? sum : 1.f;
+          }
+          if (holds_slot) {
+            const int idx = k * thread_row + thread_group_idx;
+            output[idx] = weight * scale;
+            indices[idx] = is_pad_row ? static_cast<IndType>(-1)
+                                      : (valid ? my_expert : NUM_EXPERTS);
+            source_rows[idx] = thread_group_idx * num_rows + thread_row;
+          }
+          return;
+        }
 
         float selected_sum = 0.f;
         for (int k_idx = 0; k_idx < k; ++k_idx) {
@@ -270,7 +325,8 @@ struct TopkGatingSoftplusSqrtKernel {
                 float val_b = val * beta;
                 val = (val_b > threshold)
                           ? val
-                          : (sycl::log(1.0f + sycl::exp(val_b))) / beta;
+                          : sycl::native::log(1.0f + sycl::native::exp(val_b)) /
+                                beta;
                 val = sycl::sqrt(val);
                 if (sycl::isnan(val) || sycl::isinf(val)) {
                   val = 0.f;
@@ -285,15 +341,11 @@ struct TopkGatingSoftplusSqrtKernel {
               warpReduceSumWidth(selected_weight_lane, sg, THREADS_PER_ROW);
 
           if (thread_group_idx == 0) {
-            const bool node_uses_expert =
-                expert >= start_expert && expert < end_expert;
-            const bool should_process_row = row_is_active && node_uses_expert;
+            const bool valid_expert = expert >= 0 && expert < NUM_EXPERTS;
 
             output[idx] = selected_weight;
-            indices[idx] = is_pad_row
-                               ? static_cast<IndType>(-1)
-                               : (should_process_row ? (expert - start_expert)
-                                                     : NUM_EXPERTS);
+            indices[idx] = is_pad_row ? static_cast<IndType>(-1)
+                                      : (valid_expert ? expert : NUM_EXPERTS);
             source_rows[idx] = k_idx * num_rows + thread_row;
             if (renormalize && !is_pad_row) {
               selected_sum += selected_weight;
@@ -317,35 +369,56 @@ struct TopkGatingSoftplusSqrtKernel {
       }
     }
 
+    alignas(sizeof(float) * ELTS_PER_LDG) float bias_chunk[VPT];
+    if (row_bias != nullptr) {
+      constexpr auto alignment = alignof(AlignedArray<float, ELTS_PER_LDG>);
+      if (reinterpret_cast<std::uintptr_t>(row_bias) % alignment == 0) {
+        RowChunkLoader<float, ELTS_PER_LDG, LDG_PER_THREAD, THREADS_PER_ROW>::
+            load(bias_chunk, row_bias + first_elt_read_by_thread);
+      } else {
 #pragma unroll
-    for (int ii = 0; ii < VPT; ++ii) {
-      float val = 0.f;
-      if (!is_pad_row) {
-        val = row_chunk[ii];
-        float val_b = val * beta;
-        val = (val_b > threshold) ? val
-                                  : (sycl::log(1.0f + sycl::exp(val_b))) / beta;
-        val = sycl::sqrt(val);
-        if (sycl::isnan(val) || sycl::isinf(val)) {
-          val = 0.f;
-        }
-        if (row_bias) {
-          const int group_id = ii / ELTS_PER_LDG;
-          const int local_id = ii % ELTS_PER_LDG;
-          const int expert_idx = first_elt_read_by_thread +
-                                 group_id * THREADS_PER_ROW * ELTS_PER_LDG +
-                                 local_id;
-          val = val + row_bias[expert_idx];
+        for (int ii = 0; ii < VPT; ++ii) {
+          const int expert_idx =
+              first_elt_read_by_thread +
+              (ii / ELTS_PER_LDG) * THREADS_PER_ROW * ELTS_PER_LDG +
+              ii % ELTS_PER_LDG;
+          bias_chunk[ii] = row_bias[expert_idx];
         }
       }
-      row_chunk[ii] = val;
+    }
+
+    // raw: unbiased score (the output weight); row_chunk: selection score.
+    float raw[VPT];
+#pragma unroll
+    for (int ii = 0; ii < VPT; ++ii) {
+      float val = row_chunk[ii];
+      float val_b = val * beta;
+      val = (val_b > threshold)
+                ? val
+                : sycl::native::log(1.0f + sycl::native::exp(val_b)) / beta;
+      val = sycl::sqrt(val);
+      if (sycl::isnan(val) || sycl::isinf(val)) {
+        val = 0.f;
+      }
+      raw[ii] = val;
+      row_chunk[ii] = row_bias != nullptr ? val + bias_chunk[ii] : val;
     }
 
     int start_col = first_elt_read_by_thread;
     static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
+    const int row_first_lane = THREADS_PER_ROW == WARP_SIZE_PARAM
+                                   ? 0
+                                   : thread_row_in_warp * THREADS_PER_ROW;
+    const int num_k = FIXED_K > 0 ? FIXED_K : k;
+    // With k <= THREADS_PER_ROW, lane k_idx of the row keeps slot k_idx.
+    const bool lanes_hold_slots =
+        FIXED_K > 0 ? FIXED_K <= THREADS_PER_ROW : k <= THREADS_PER_ROW;
 
+    float slot_weight = 0.f;
+    int slot_expert = 0;
     float selected_sum = 0.f;
-    for (int k_idx = 0; k_idx < k; ++k_idx) {
+#pragma unroll
+    for (int k_idx = 0; k_idx < num_k; ++k_idx) {
       float max_val = row_chunk[0];
       int expert = start_col;
 #pragma unroll
@@ -361,62 +434,81 @@ struct TopkGatingSoftplusSqrtKernel {
         }
       }
 
+      if constexpr (THREADS_PER_ROW == WARP_SIZE_PARAM) {
+        // One row per sub-group: max, then the lowest expert holding it.
+        const float row_max =
+            sycl::reduce_over_group(sg, max_val, sycl::maximum<float>());
+        expert = sycl::reduce_over_group(
+            sg,
+            max_val == row_max ? expert : NUM_EXPERTS,
+            sycl::minimum<int>());
+        max_val = row_max;
+      } else {
 #pragma unroll
-      for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
-        float other_max = shflXorWidth(sg, max_val, mask, THREADS_PER_ROW);
-        int other_expert = shflXorWidth(sg, expert, mask, THREADS_PER_ROW);
+        for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+          float other_max = shflXorWidth(sg, max_val, mask, THREADS_PER_ROW);
+          int other_expert = shflXorWidth(sg, expert, mask, THREADS_PER_ROW);
 
-        if (other_max > max_val ||
-            (other_max == max_val && other_expert < expert)) {
-          max_val = other_max;
-          expert = other_expert;
+          if (other_max > max_val ||
+              (other_max == max_val && other_expert < expert)) {
+            max_val = other_max;
+            expert = other_expert;
+          }
         }
       }
 
-      if (thread_group_idx == 0) {
-        const bool node_uses_expert =
-            expert >= start_expert && expert < end_expert;
-        const bool should_process_row = row_is_active && node_uses_expert;
+      const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
+      const int owner_in_group = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+      const int slot_for_expert =
+          ldg_group_for_expert * ELTS_PER_LDG + expert % ELTS_PER_LDG;
+      const bool is_owner = thread_group_idx == owner_in_group;
+      float owner_raw = 0.f;
+#pragma unroll
+      for (int ii = 0; ii < VPT; ++ii) {
+        const bool hit = ii == slot_for_expert;
+        owner_raw = hit ? raw[ii] : owner_raw;
+        row_chunk[ii] = hit && is_owner ? -10000.f : row_chunk[ii];
+      }
+      const float weight = sycl::select_from_group(
+          sg,
+          owner_raw,
+          static_cast<uint32_t>(row_first_lane + owner_in_group));
 
-        const int idx = k * thread_row + k_idx;
-        float output_val = max_val;
-        if (is_pad_row) {
-          output_val = 0.f;
-        } else if (row_bias != nullptr) {
-          output_val -= row_bias[expert];
+      if (lanes_hold_slots) {
+        if (thread_group_idx == k_idx) {
+          slot_weight = weight;
+          slot_expert = expert;
         }
+      } else if (thread_group_idx == 0) {
+        const int idx = num_k * thread_row + k_idx;
+        const float output_val = is_pad_row ? 0.f : weight;
         output[idx] = output_val;
-        indices[idx] =
-            is_pad_row
-                ? static_cast<IndType>(-1)
-                : (should_process_row ? (expert - start_expert) : NUM_EXPERTS);
+        indices[idx] = is_pad_row ? static_cast<IndType>(-1) : expert;
         source_rows[idx] = k_idx * num_rows + thread_row;
-        if (renormalize && !is_pad_row) {
-          selected_sum += output_val;
-        }
-      }
-
-      if (k_idx + 1 < k) {
-        const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
-        const int thread_to_clear_in_group =
-            (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
-
-        if (thread_group_idx == thread_to_clear_in_group) {
-          const int offset_for_expert = expert % ELTS_PER_LDG;
-          row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] =
-              -10000.f;
-        }
+        selected_sum += output_val;
       }
     }
 
-    if (thread_group_idx == 0) {
-      float scale = static_cast<float>(routed_scaling_factor);
+    float scale = static_cast<float>(routed_scaling_factor);
+    if (lanes_hold_slots) {
+      const bool holds_slot = thread_group_idx < num_k;
       if (renormalize) {
-        const float denom = selected_sum > 0.f ? selected_sum : 1.f;
-        scale /= denom;
+        const float sum = warpReduceSumWidth(
+            holds_slot ? slot_weight : 0.f, sg, THREADS_PER_ROW);
+        scale /= sum > 0.f ? sum : 1.f;
       }
-      for (int k_idx = 0; k_idx < k; ++k_idx) {
-        const int idx = k * thread_row + k_idx;
+      if (holds_slot) {
+        const int idx = num_k * thread_row + thread_group_idx;
+        output[idx] = is_pad_row ? 0.f : slot_weight * scale;
+        indices[idx] = is_pad_row ? static_cast<IndType>(-1) : slot_expert;
+        source_rows[idx] = thread_group_idx * num_rows + thread_row;
+      }
+    } else if (thread_group_idx == 0) {
+      if (renormalize) {
+        scale /= selected_sum > 0.f ? selected_sum : 1.f;
+      }
+      for (int k_idx = 0; k_idx < num_k; ++k_idx) {
+        const int idx = num_k * thread_row + k_idx;
         output[idx] = output[idx] * scale;
       }
     }
@@ -443,15 +535,6 @@ struct TopkConstants {
 };
 }  // namespace detail
 
-#define DISPATCH_HASH(use_hash, USE_HASH, ...) \
-  if (use_hash) {                              \
-    constexpr bool USE_HASH = true;            \
-    __VA_ARGS__                                \
-  } else {                                     \
-    constexpr bool USE_HASH = false;           \
-    __VA_ARGS__                                \
-  }
-
 template <
     int EXPERTS,
     int WARPS_PER_TB,
@@ -461,14 +544,11 @@ template <
     typename InputType>
 void topkGatingSoftplusSqrtLauncherHelper(
     const InputType* input,
-    const bool* finished,
     float* output,
     IndType* indices,
     int* source_row,
     const int num_rows,
     const int k,
-    const int start_expert,
-    const int end_expert,
     const bool renormalize,
     double routed_scaling_factor,
     const float* correction_bias,
@@ -493,26 +573,24 @@ void topkGatingSoftplusSqrtLauncherHelper(
       static_cast<size_t>(num_blocks), WARPS_PER_TB, WARP_SIZE_PARAM);
   sycl::nd_range<3> ndr(global_range, local_range);
 
-  DISPATCH_HASH(use_hash, USE_HASH, {
+  auto launch = [&](auto use_hash_c, auto fixed_k_c) {
     using Kernel = TopkGatingSoftplusSqrtKernel<
         VPT,
         EXPERTS,
         WARPS_PER_TB,
         BYTES_PER_LDG,
         WARP_SIZE_PARAM,
-        USE_HASH,
+        decltype(use_hash_c)::value,
+        decltype(fixed_k_c)::value,
         IndType,
         InputType>;
     Kernel k_obj{
         input,
-        finished,
         output,
         num_rows,
         indices,
         source_row,
         k,
-        start_expert,
-        end_expert,
         renormalize,
         routed_scaling_factor,
         correction_bias,
@@ -522,7 +600,37 @@ void topkGatingSoftplusSqrtLauncherHelper(
         bias_vl,
         image_sentinel_lo};
     vllm::xpu::sycl_kernel_submit(q, ndr, k_obj);
-  })
+  };
+  if constexpr (std::is_same_v<IndType, int>) {
+    const bool image_bias = bias_vl != nullptr && image_sentinel_lo > 0;
+    if (!use_hash && !image_bias) {
+      const topk_net::Args net_args{
+          correction_bias,
+          output,
+          indices,
+          source_row,
+          is_padding,
+          num_rows,
+          renormalize,
+          static_cast<float>(routed_scaling_factor)};
+      if (topk_net::try_launch_softplus_sqrt(q, input, net_args, EXPERTS, k)) {
+        return;
+      }
+    }
+  }
+  using NoFixedK = std::integral_constant<int, 0>;
+  if (use_hash) {
+    launch(std::true_type{}, NoFixedK{});
+  } else if constexpr (EXPERTS == 256 || EXPERTS == 384) {
+    // DeepSeek V4 routing (top-6) gets a compile-time k.
+    if (k == 6) {
+      launch(std::false_type{}, std::integral_constant<int, 6>{});
+    } else {
+      launch(std::false_type{}, NoFixedK{});
+    }
+  } else {
+    launch(std::false_type{}, NoFixedK{});
+  }
 }
 
 #define LAUNCH_SOFTPLUS_SQRT(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES) \
@@ -532,14 +640,11 @@ void topkGatingSoftplusSqrtLauncherHelper(
       32,                                                          \
       MAX_BYTES>(                                                  \
       gating_output,                                               \
-      nullptr,                                                     \
       topk_weights,                                                \
       topk_indices,                                                \
       token_expert_indices,                                        \
       num_tokens,                                                  \
       topk,                                                        \
-      0,                                                           \
-      num_experts,                                                 \
       renormalize,                                                 \
       routed_scaling_factor,                                       \
       correction_bias,                                             \

@@ -951,3 +951,95 @@ def ngram_compute_n_gram_ids(
         column_starts,
         n_gram_ids,
     )
+
+
+def persistent_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    k: int,
+    max_seq_len: int,
+) -> None:
+    torch.ops._C.persistent_topk(
+        logits,
+        lengths,
+        output,
+        workspace,
+        k,
+        max_seq_len,
+    )
+
+
+def topk_transform_ragged(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_indices: torch.Tensor,
+    out_offsets: torch.Tensor,
+    row_starts=None,
+) -> None:
+    torch.ops._C.topk_transform_ragged(
+        scores, seq_lens, out_indices, out_offsets, row_starts
+    )
+
+
+def topk_transform_paged(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table,
+    out_indices: torch.Tensor,
+    page_size: int,
+    out_raw_indices=None,
+) -> None:
+    torch.ops._C.topk_transform_paged(
+        scores, seq_lens, page_table, out_indices, page_size, out_raw_indices
+    )
+
+
+def topk_transform_sparse(
+    logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    out_indices: torch.Tensor,
+    block_size: int,
+) -> None:
+    torch.ops._C.topk_transform_sparse(
+        logits, valid_lens, blocks, out_indices, block_size
+    )
+
+
+def dsa_topk_paged(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table,
+    out_indices: torch.Tensor,
+    page_size: int,
+    out_raw_indices=None,
+) -> None:
+    torch.ops._C.dsa_topk_paged(
+        scores, seq_lens, page_table, out_indices, page_size, out_raw_indices
+    )
+
+
+def dsa_topk_ragged(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_indices: torch.Tensor,
+    out_offsets: torch.Tensor,
+    row_starts=None,
+) -> None:
+    torch.ops._C.dsa_topk_ragged(
+        scores, seq_lens, out_indices, out_offsets, row_starts
+    )
+
+
+def dsa_topk_sparse(
+    logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    out_indices: torch.Tensor,
+    block_size: int,
+) -> None:
+    torch.ops._C.dsa_topk_sparse(
+        logits, valid_lens, blocks, out_indices, block_size
+    )
