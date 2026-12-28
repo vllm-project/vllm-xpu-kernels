@@ -87,9 +87,6 @@ CASES = {
     # at each token.
     "softplus_saturated": dict(lens=(160, 33), lb=None, a_log=0.0,
                                gate_shift=100.0, offsets=(128, 0)),
-    "softplus_no_l2norm": dict(lens=(130, 70), lb=None, l2norm=False,
-                               scale=0.3, qk_scale=0.2, gate_shift=0.0,
-                               a_log=3.0, offsets=(128, 64)),
     # Bounds below -5 take the same checks as softplus.
     "steep_bound": dict(lens=(300, 77), lb=-5.5, gate_shift=20.0,
                         offsets=(256, 64)),
@@ -448,6 +445,93 @@ def test_flash_large_value(logit, value):
         assert torch.isfinite(act).all(), name
         err = (act - ref).abs().max() / ref.abs().max()
         assert err < 2e-2, f"{name}: relative error {err}"
+
+
+def _edge_inputs(T, H, D, *, k=None, q=None, v=None, raw_g=0.0, raw_beta=0.0,
+                 a_log=0.0, initial=None, l2norm=True):
+    """One sequence of constant (or given) inputs for the edge-case tests."""
+
+    def full(value, *shape, dtype=torch.bfloat16):
+        if isinstance(value, torch.Tensor):
+            return value.to(DEVICE, dtype)
+        return torch.full(shape, value, dtype=dtype, device=DEVICE)
+
+    return dict(
+        out=torch.full((1, T, H, D), 5.0, dtype=torch.bfloat16,
+                       device=DEVICE),
+        q=full(0.1 if q is None else q, 1, T, H, D),
+        k=full(0.1 if k is None else k, 1, T, H, D),
+        v=full(0.1 if v is None else v, 1, T, H, D),
+        raw_g=full(raw_g, 1, T, H, D),
+        raw_beta=full(raw_beta, 1, T, H),
+        A_log=torch.full((H, ), a_log, device=DEVICE),
+        dt_bias=None,
+        scale=D**-0.5,
+        l2norm=l2norm,
+        cu=torch.tensor([0, T], dtype=torch.int32, device=DEVICE),
+        initial=(torch.zeros(1, H, D, D, device=DEVICE)
+                 if initial is None else initial),
+        final=torch.full((1, H, D, D), 7.0, device=DEVICE),
+        ckpt=None,
+        offsets=None,
+        lb=None,
+    )
+
+
+def _ref(t):
+    from tests.kda.test_kda import ref_prefill
+    out, final, _ = ref_prefill(t["q"], t["k"], t["v"], t["raw_g"],
+                                t["raw_beta"], t["A_log"], t["dt_bias"],
+                                t["scale"], t["lb"], t["l2norm"], t["cu"],
+                                t["initial"], None)
+    return out, final
+
+
+def _assert_rel(name, act, ref, tol=2e-2):
+    assert torch.isfinite(act).all(), name
+    err = (act.float() - ref).abs().max() / ref.abs().max().clamp_min(1e-30)
+    assert err < tol, f"{name}: relative error {err}"
+
+
+def _large_key_inputs():
+    """Unnormalized keys of 16384 in one channel with a softplus decay of
+    ~79.6 nats per 16-token tile, inside the factorized range: k * 2^-G would
+    overflow bf16. A tiny beta keeps the recurrence itself finite."""
+    T, H, D = 64, 2, 128
+    k = torch.zeros(1, T, H, D)
+    k[..., 0] = 16384.0
+    return _edge_inputs(T, H, D, k=k, raw_g=4.97, raw_beta=-30.0,
+                        l2norm=False)
+
+
+def _flat_key_inputs():
+    """Unnormalized keys of 4 in every channel, gate logit 0 and beta 0.5:
+    beta |k|^2 = 1024, so (I + L)^-1 grows like 1024^15 over a tile. v and the
+    state are zero, so the exact result is zero."""
+    T, H, D = 32, 2, 128
+    return _edge_inputs(T, H, D, k=4.0, v=0.0, l2norm=False)
+
+
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@pytest.mark.parametrize("build", [_large_key_inputs, _flat_key_inputs])
+@torch.inference_mode()
+def test_unbounded_gate_without_l2norm_runs_serially(_require_flash_build,
+                                                     build):
+    """Without L2-normalized keys, FlashKDA's checked path can overflow (the
+    factorized operand k * 2^-G, or the tile's inverse), so `auto` keeps those
+    prefills token-serial and forcing `flash` is rejected."""
+    t = build()
+    names = _kernels(lambda: _call(t))
+    assert not any(FLASH_KERNEL in n for n in names)
+    ref_out, ref_final = _ref(t)
+    out = t["out"][0].float()
+    assert torch.isfinite(out).all() and torch.isfinite(t["final"]).all()
+    if ref_out.abs().max() == 0:
+        assert (out == 0).all() and (t["final"] == 0).all()
+    else:
+        _assert_rel("out", out, ref_out)
+        _assert_rel("final", t["final"], ref_final)
 
 
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")

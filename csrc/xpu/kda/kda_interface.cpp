@@ -157,7 +157,8 @@ void kda_prefill(
       layout.shape};
   const bool use_flash =
       layout.shape.tokens > 0 &&
-      use_flash_prefill(q, layout.shape, layout.num_seqs, acts.lower_bound);
+      use_flash_prefill(
+          q, layout.shape, layout.num_seqs, acts.lower_bound, use_qk_l2norm);
 
   WorkState work = prepare_work_state(
       initial_state, final_state, layout.shape, layout.num_seqs, q.device());

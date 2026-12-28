@@ -58,8 +58,25 @@ inline PrefillBackend prefill_backend() {
 constexpr int64_t flash_min_avg_seqlen = 8;
 constexpr int64_t flash_checked_min_avg_seqlen = 12;
 
-inline bool
-flash_prefill_supported(const torch::Tensor& q, const Shape& shape) {
+// Gates other than a bound in [-5, 0) go through FlashKDA's range check,
+// exact intra-tile kernel and precise state products.
+inline bool flash_checked_gate(float lower_bound) {
+  return !kda_gate::use_lower_bound(lower_bound) ||
+         lower_bound < flash_kda_xe2_min_lower_bound;
+}
+
+// The checked gates rely on L2-normalized keys: unnormalized ones can
+// overflow the factorized operand k * 2^-G or the inverse of (I + L), which
+// grows like (beta |k|^2)^16 over a tile. Those prefills stay token-serial.
+// Bounds in [-5, 0) keep their existing selection.
+inline bool flash_prefill_supported(
+    const torch::Tensor& q,
+    const Shape& shape,
+    float lower_bound,
+    bool use_qk_l2norm) {
+  if (flash_checked_gate(lower_bound) && !use_qk_l2norm) {
+    return false;
+  }
   // A contiguous copy can fix pitch, but cannot reduce the 24-bit
   // block-2D surface height (encoded as tokens - 1).
   if (shape.tokens > (int64_t{1} << 24)) {
@@ -83,7 +100,8 @@ inline bool use_flash_prefill(
     const torch::Tensor& q,
     const Shape& shape,
     int64_t num_seqs,
-    float lower_bound) {
+    float lower_bound,
+    bool use_qk_l2norm) {
   const PrefillBackend backend = prefill_backend();
 #ifndef VLLM_XPU_ENABLE_XE2
   // Only `serial` and `auto` parse in this build, and both run serially.
@@ -92,21 +110,23 @@ inline bool use_flash_prefill(
   (void)shape;
   (void)num_seqs;
   (void)lower_bound;
+  (void)use_qk_l2norm;
   return false;
 #else
-  const bool supported = flash_prefill_supported(q, shape);
+  const bool supported =
+      flash_prefill_supported(q, shape, lower_bound, use_qk_l2norm);
   TORCH_CHECK(
       backend != PrefillBackend::Flash || supported,
       "VLLM_XPU_KDA_PREFILL_BACKEND=flash needs bfloat16 activations, "
-      "head_dim 64 or 128 and a BMG device");
+      "head_dim 64 or 128, a BMG device and, unless the gate has a lower "
+      "bound in [-5, 0), use_qk_l2norm");
   if (backend == PrefillBackend::Serial || !supported) {
     return false;
   }
-  const bool checked = !kda_gate::use_lower_bound(lower_bound) ||
-                       lower_bound < flash_kda_xe2_min_lower_bound;
   return backend == PrefillBackend::Flash ||
-         shape.tokens / num_seqs >=
-             (checked ? flash_checked_min_avg_seqlen : flash_min_avg_seqlen);
+         shape.tokens / num_seqs >= (flash_checked_gate(lower_bound)
+                                         ? flash_checked_min_avg_seqlen
+                                         : flash_min_avg_seqlen);
 #endif
 }
 
