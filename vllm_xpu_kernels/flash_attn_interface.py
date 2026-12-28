@@ -66,18 +66,10 @@ _SPEC_DECODE_PACKED = os.environ.get("VLLM_XPU_SPEC_DECODE_PACKED",
                                      "1") not in ("0", "false", "False")
 
 
-def _is_env_enabled(env_name: str, default: str = "0") -> bool:
-    value = os.environ.get(env_name, default).strip().upper()
-    return value in ("1", "ON", "TRUE", "YES", "Y")
-
-
 @functools.cache
 def _spec_decode_packed_supported(device_index: int) -> bool:
     """Packed spec decode (spec_q_len > 1) only exists in the XE3 paged
-    decode kernel, which the dispatcher uses on CRI / NVL_P only (or on any
-    device with FORCE_XE3P_KERNEL set)."""
-    if _is_env_enabled("FORCE_XE3P_KERNEL"):
-        return True
+    decode kernel, which the dispatcher uses on CRI / NVL_P only."""
     try:
         from . import _xpu_C  # noqa: F401
         return bool(

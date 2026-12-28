@@ -430,6 +430,11 @@ void topk_topp_sampler(
     torch::Tensor& seeds,  // CPU [2] shared or XPU [batch_size, 2] per-row
     const double lambda);
 
+void topk_topp_filter(
+    torch::Tensor& logits,
+    const std::optional<torch::Tensor>& k,
+    const std::optional<torch::Tensor>& p);
+
 #ifdef VLLM_MQA_LOGITS_ENABLED
 torch::Tensor fp8_mqa_logits(
     const torch::Tensor& q,

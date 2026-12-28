@@ -38,8 +38,19 @@ class MoeGather {
   // types on Xe3P) a large GRF, which lowers their work-group limit below
   // MaxGroupWorkItem.
   static inline int max_group_work_item() {
-    static const int limit = static_cast<int>(std::min<int64_t>(
-        MaxGroupWorkItem, vllm::xpu::getMaxWorkGroupSize<MoeGather>()));
+    static const int limit = [] {
+      int64_t l = std::min<int64_t>(
+          MaxGroupWorkItem, vllm::xpu::getMaxWorkGroupSize<MoeGather>());
+      // Register-heavy instances (TOPK >= 10 with ElemsPerItem >= 4) compile
+      // with 256-GRF on PVC (max 512 work-items), but the runtime query above
+      // has been seen to intermittently report the device max (1024) there.
+      // Clamp them on PVC only: other targets rely on the query, since a global
+      // 512 cap slows down large-token gathers where 1024 is allowed.
+      if constexpr (TOPK >= 10 && ElemsPerItem >= 4) {
+        if (vllm::xpu::is_pvc()) l = std::min<int64_t>(l, 512);
+      }
+      return static_cast<int>(l);
+    }();
     return limit;
   }
 

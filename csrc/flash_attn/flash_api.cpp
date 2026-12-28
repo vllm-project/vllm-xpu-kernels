@@ -183,8 +183,8 @@ inline int get_num_splits(
 }
 
 // Tuned decode configuration for these tensors: the XE3P paged decode kernels
-// (csrc/xpu/attn/xe_3, selected on XE3P devices or by FORCE_XE3P_KERNEL, see
-// attn_interface.cpp) with 16-bit Q/KV, fp8 KV and a 16-bit query, or full
+// (csrc/xpu/attn/xe_3, selected on XE3P devices, see attn_interface.cpp) with
+// 16-bit Q/KV, fp8 KV and a 16-bit query, or full
 // fp8, and the policy head-size buckets (96, 128] and (192, 256]. Must match
 // XeFMHAFwdSplitKVKernel::kTunedDecode / kPrecision (get_num_splits checks the
 // KV tile). is_local/is_sink are the decode launch's mask flags, which decide
@@ -211,8 +211,7 @@ inline TunedDecodeConfig tuned_decode_config(
   if (!(q16 || is_fp8(q_type)) || k_type != v.scalar_type() ||
       !(k_type == q_type || (q16 && is_fp8(k_type))) ||
       bucket(q.size(-1)) != bucket(v.size(-1)) ||
-      !(vllm::xpu::force_xe3p_kernel() ||
-        vllm::xpu::is_xe3p_arch(q.device().index()))) {
+      !vllm::xpu::is_xe3p_arch(q.device().index())) {
     return {};
   }
   // Paged K/V are [num_blocks, block_size, num_heads_kv, head_dim] views; dim
@@ -593,8 +592,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
       is_paged && !mix_batch && spec_q_len > 1 && max_seqlen_q == spec_q_len &&
       !is_local && !bidir_range.has_value() && !work_list.has_value() &&
       !return_softmax && !dynamic_causal.has_value() &&
-      (vllm::xpu::force_xe3p_kernel() ||
-       vllm::xpu::is_xe3p_arch(q.device().index()));
+      vllm::xpu::is_xe3p_arch(q.device().index());
   // Where native Q addressing is slower than plain block loads, gather each
   // request's q_len_b rows (from device cu_seqlens_q) into the packed
   // per-sequence layout once; the decode kernel then loads Q directly and

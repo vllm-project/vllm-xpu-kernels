@@ -26,9 +26,8 @@ static torch::Tensor grouped_gemm_dispatch(
     bool w2,
     const c10::optional<at::Tensor>& expert_plan,
     bool expert_plan_ready) {
-  const bool force_xe3p = vllm::xpu::force_xe3p_kernel();
 #ifdef VLLM_XPU_ENABLE_XE3P
-  if (force_xe3p || vllm::xpu::is_xe3p_arch()) {
+  if (vllm::xpu::is_xe3p_arch()) {
     // Xe3P consumes block-scaled activations (MXFP8 / MXFP4 / block-FP8)
     // natively, so ptr_A_scale is forwarded to the device kernel.
     return cutlass_grouped_gemm_xe3(
@@ -49,11 +48,6 @@ static torch::Tensor grouped_gemm_dispatch(
         expert_plan,
         expert_plan_ready);
   }
-#else
-  TORCH_CHECK(
-      !force_xe3p,
-      "FORCE_XE3P_KERNEL is set, but XE3P grouped GEMM is not enabled in "
-      "this build.");
 #endif
   // Only the Xe3P kernel reads prepacked weights.
   TORCH_CHECK(
@@ -180,7 +174,7 @@ torch::Tensor cutlass_grouped_gemm_gate_up_interface(
   // the plain grouped GEMM + activation path.
 #ifdef VLLM_XPU_ENABLE_XE3P
   TORCH_CHECK(
-      vllm::xpu::force_xe3p_kernel() || vllm::xpu::is_xe3p_arch(),
+      vllm::xpu::is_xe3p_arch(),
       "fused gate/up grouped GEMM is only available on Xe3P (CRI/NVL-P)");
   return cutlass_grouped_gemm_gate_up_xe3(
       ptr_A,
