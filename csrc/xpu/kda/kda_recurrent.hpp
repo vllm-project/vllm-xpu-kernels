@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstdint>
 
@@ -397,8 +398,17 @@ void launch_recurrent_kda(
   using Kernel = recurrent_kda_kernel<T, StateT, KBucket, Mode>;
   const auto range = Kernel::get_nd_range(args.num_seqs, args.num_heads);
   queue.submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(
-        range, Kernel(args, state, state_stride, state_vectorized));
+    if constexpr (KBucket == 8) {
+      // At head_dim 256 a lane holds 8 key channels of 4 fp32 state rows
+      // plus their operands, which spills in the default register file.
+      namespace intelex = sycl::ext::intel::experimental;
+      sycl::ext::oneapi::experimental::properties props{intelex::grf_size<256>};
+      cgh.parallel_for(
+          range, props, Kernel(args, state, state_stride, state_vectorized));
+    } else {
+      cgh.parallel_for(
+          range, Kernel(args, state, state_stride, state_vectorized));
+    }
   });
 }
 
