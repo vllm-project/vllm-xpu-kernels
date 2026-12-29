@@ -312,6 +312,35 @@ def test_rms_norm_gated_weight_aliasing_out(out_is):
     torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
 
 
+@pytest.mark.parametrize("operand", ["weight", "input"])
+@torch.inference_mode()
+def test_rms_norm_gated_weak_ref_aliasing_out(operand):
+    """Overlap is judged by bytes, not storages: a `weak_ref_tensor` view
+    (a `from_blob` tensor with its own storage) of `out`'s memory must still
+    be read from a copy."""
+    torch.manual_seed(0)
+    rows, hidden = 1 << 16, 128
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="xpu")
+    gate = torch.randn_like(x)
+    weight = torch.randn(hidden, dtype=torch.bfloat16, device="xpu")
+    if operand == "weight":
+        out = torch.randn_like(x)
+        weight = torch.ops._C.weak_ref_tensor(out[1])
+    else:
+        # `out` shifted one row ahead of `input` in the same buffer.
+        buf = torch.randn((rows + 1) * hidden,
+                          dtype=torch.bfloat16,
+                          device="xpu")
+        x = torch.ops._C.weak_ref_tensor(buf[:rows * hidden].view(rows,
+                                                                  hidden))
+        out = buf[hidden:].view(rows, hidden)
+    expected = torch.empty_like(out)
+    torch.ops._C.fused_rms_norm_gated(expected, x.clone(), gate,
+                                      weight.clone(), 1e-5, "sigmoid")
+    torch.ops._C.fused_rms_norm_gated(out, x, gate, weight, 1e-5, "sigmoid")
+    torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
+
+
 @torch.inference_mode()
 def test_rms_norm_gated_transposed_input():
     """RMSNormGated handles non-overlapping transposed inputs."""

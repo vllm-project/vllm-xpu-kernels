@@ -1,6 +1,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
@@ -410,6 +411,29 @@ std::optional<RowLayout> row_layout(const torch::Tensor& t) {
   return std::nullopt;
 }
 
+// Whether the bytes `a` and `b` may occupy intersect. Unlike comparing
+// storages, this also catches views of the same memory wrapped in different
+// storages (e.g. `torch::from_blob`, as `weak_ref_tensor` returns).
+inline bool may_overlap(const torch::Tensor& a, const torch::Tensor& b) {
+  if (a.numel() == 0 || b.numel() == 0) {
+    return false;
+  }
+  auto span = [](const torch::Tensor& t) {
+    int64_t low = 0;
+    int64_t high = 0;
+    for (int64_t d = 0; d < t.dim(); ++d) {
+      const int64_t extent = (t.size(d) - 1) * t.stride(d);
+      (extent < 0 ? low : high) += extent;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(t.data_ptr());
+    const int64_t element = t.element_size();
+    return std::make_pair(base + low * element, base + (high + 1) * element);
+  };
+  const auto x = span(a);
+  const auto y = span(b);
+  return x.first < y.second && y.first < x.second;
+}
+
 }  // namespace vllm
 
 void fused_rms_norm_gated(
@@ -487,15 +511,15 @@ void fused_rms_norm_gated(
         // `input` and `gate` are read in place as long as their last
         // dimension is dense and their rows fit a two-level `RowLayout`, which
         // covers the row-strided views vLLM slices out of its projections.
-        // Anything else is materialized first. An operand that shares `out`'s
-        // storage is only read in place when it is exactly `out` (each element
+        // Anything else is materialized first. An operand whose bytes overlap
+        // `out` is only read in place when it is exactly `out` (each element
         // is read before the same work-item overwrites it, so `out` may be
         // normalized in place); any other overlap would race between rows and
         // is copied first.
         auto as_rows = [&out](const torch::Tensor& t) {
           const bool exact_alias =
               t.data_ptr() == out.data_ptr() && t.strides() == out.strides();
-          if (!exact_alias && t.storage().is_alias_of(out.storage())) {
+          if (!exact_alias && vllm::may_overlap(t, out)) {
             return std::make_pair(
                 t.clone(at::MemoryFormat::Contiguous),
                 vllm::RowLayout{1, static_cast<int64_t>(t.size(-1)), 0});
@@ -515,11 +539,10 @@ void fused_rms_norm_gated(
         const vllm::RowLayout input_rows = input_view.second;
         const torch::Tensor& gate_c = gate_view.first;
         const vllm::RowLayout gate_rows = gate_view.second;
-        // Every row reads the whole weight, so a weight sharing `out`'s
-        // storage could be overwritten by another row first; read it from a
-        // copy.
+        // Every row reads the whole weight, so a weight overlapping `out`
+        // could be overwritten by another row first; read it from a copy.
         if (has_weight && weight->numel() > 0 &&
-            weight->storage().is_alias_of(out.storage())) {
+            vllm::may_overlap(*weight, out)) {
           weight = weight->clone();
         }
         const scalar_t* weight_ptr =
