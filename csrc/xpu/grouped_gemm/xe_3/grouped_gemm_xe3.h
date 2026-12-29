@@ -1,3 +1,5 @@
+#pragma once
+
 #include <torch/all.h>
 #include <string>
 
@@ -43,3 +45,17 @@ torch::Tensor cutlass_grouped_gemm_gate_up_xe3(
 // Comma-separated "dtype:activation:clamp" list of the fused gate/up kernels
 // this build compiled (see cutlass_grouped_gemm_gate_up_supported in the .cpp).
 std::string cutlass_grouped_gemm_gate_up_supported();
+
+namespace gpu::cutlass_kernel::grouped_gemm {
+// Signed INT4 pairs along K. Bias and scales retain their expert dimension.
+at::Tensor run_w4a16(
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& scales,
+    const std::optional<at::Tensor>& bias,
+    at::Tensor d,
+    const at::Tensor& counts,
+    int64_t n,
+    int64_t k,
+    int64_t experts);
+}  // namespace gpu::cutlass_kernel::grouped_gemm

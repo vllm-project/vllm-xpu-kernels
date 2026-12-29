@@ -58,3 +58,18 @@ def test_int4_xe3_partial_tiles(m):
         a, None, b, s, None, out, counts, 8, 32, 4)
     expected = [0] * m + [64] * 3 + [96] * 9 + [-1] * 2
     assert out.cpu().tolist() == [[v] * 8 for v in expected]
+
+
+@pytest.mark.parametrize("invalid", ["no_scales", "quantized_a", "prepacked"])
+def test_int4_xe3_rejects_invalid_recipe(invalid):
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    a = torch.ones(1, 32, dtype=torch.bfloat16, device="xpu")
+    counts = torch.ones(1, dtype=torch.int32, device="xpu")
+    b = torch.zeros(1, 32, 16, dtype=torch.int8, device="xpu")
+    scales = None if invalid == "no_scales" else a.view(1, 32, 1)
+    a_scale = a.new_ones(1) if invalid == "quantized_a" else None
+    with pytest.raises(RuntimeError, match="W4A16 requires weight scales"):
+        torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+            a, a_scale, b, scales, None, torch.empty_like(a), counts, 32, 32,
+            1, b_prepacked=invalid == "prepacked")

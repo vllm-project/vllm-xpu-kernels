@@ -245,8 +245,7 @@ def _to_xe3_layout(weight, scales):
     return weight, scales
 
 
-# Xe3 grouped GEMM kernel dtype of each recipe (see _infer_recipe); int4 bypasses
-# DPAS prepacking.
+# Xe3 DPAS recipes (see _infer_recipe). INT4 stays packed along K.
 _XE3_RECIPE_DTYPES = {
     "fp8": "fp8_tensor",
     "fp8block": "fp8_block",

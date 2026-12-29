@@ -1,6 +1,8 @@
-#include "int4_grouped_gemm.h"
+// SPDX-License-Identifier: Apache-2.0
+#include "../grouped_gemm_xe3.h"
 #include <c10/xpu/XPUStream.h>
 
+namespace gpu::cutlass_kernel::grouped_gemm {
 namespace {
 // Each subgroup computes one column for Tile rows. Consecutive lanes load
 // consecutive packed bytes, sharing the same scale for each 32-element group.
@@ -83,7 +85,7 @@ void launch(
 }
 }  // namespace
 
-at::Tensor grouped_gemm_w4a16_xe3(
+at::Tensor run_w4a16(
     const at::Tensor& a,
     const at::Tensor& b,
     const at::Tensor& scales,
@@ -142,3 +144,4 @@ at::Tensor grouped_gemm_w4a16_xe3(
     run.template operator()<sycl::ext::oneapi::bfloat16>();
   return d;
 }
+}  // namespace gpu::cutlass_kernel::grouped_gemm
