@@ -378,6 +378,14 @@ def test_auto_backend_selection(_require_flash_build, lower_bound):
         # Mostly decodes: below 3 tokens per sequence.
         ((1, ) * 200 + (300, ), False),
         ((2, ) * 64, False),
+        # The boundaries of the mixed-step clause, where the average rule
+        # alone runs serially: exactly 64 tokens beyond one per sequence at
+        # 3 tokens per sequence, one token fewer, 3 tokens per sequence with
+        # a long prompt, and 4 per sequence with only 39 beyond one.
+        ((1, ) * 31 + (65, ), True),
+        ((1, ) * 30 + (64, ), False),
+        ((1, ) * 80 + (400, ) + (1, ) * 80, True),
+        ((1, ) * 10 + (40, ), False),
     ])
 @torch.inference_mode()
 def test_auto_backend_selection_mixed(_require_flash_build, lens, flash,
