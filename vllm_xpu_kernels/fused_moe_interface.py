@@ -260,6 +260,10 @@ def xe3_grouped_gemm_dtype(input_A, input_A_scale, input_B) -> str:
     xe3_grouped_gemm_b_prepack_group takes it. Mirrors the dispatch in
     csrc/xpu/grouped_gemm/xe_3/grouped_gemm.hpp."""
     a_dtype = input_A.dtype
+    # implement_zp packs two signed INT4 weights per int8 byte.
+    # TODO(W8A16): Pass the weight format from the quantization config to
+    # _infer_recipe, this helper and both GEMM ops. Packed INT4 and native
+    # INT8 share a storage dtype, and their shapes can overlap across layouts.
     if input_B.dtype == torch.int8:
         return "int4"
     if a_dtype == torch.bfloat16:

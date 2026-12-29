@@ -55,6 +55,8 @@ torch::Tensor cutlass_grouped_gemm_xe3(
     bool expert_plan_ready) {
   // INT4 consumes the original per-expert bias and packed [E, N, K/2]
   // weights. Dispatch before expanding bias or selecting a DPAS policy.
+  // TODO(W8A16): Dispatch on the explicit weight format from both GEMM ops.
+  // Reserve this path for packed INT4 and validate each format separately.
   if (ptr_B.scalar_type() == at::kChar) {
     TORCH_CHECK(
         ptr_B_scale && !ptr_A_scale && !b_prepacked,
