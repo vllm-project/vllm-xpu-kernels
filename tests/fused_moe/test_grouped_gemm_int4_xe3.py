@@ -73,3 +73,68 @@ def test_int4_xe3_rejects_invalid_recipe(invalid):
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
             a, a_scale, b, scales, None, torch.empty_like(a), counts, 32, 32,
             1, b_prepacked=invalid == "prepacked")
+
+
+@pytest.mark.parametrize("counts,expected", [
+    ([5], [32] * 4),
+    ([8, 1], [32] * 8),
+    ([3, 8], [32] * 3 + [64] * 5),
+    ([-1, 3], [-1] * 3),
+    ([2, -1, 3], [32, 32, -1, -1]),
+])
+def test_int4_xe3_count_bounds(counts, expected):
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    m, e = len(expected), len(counts)
+    # Keep guard rows on both sides of the views to detect stray writes.
+    a = torch.ones(m + 16, 32, device="xpu", dtype=torch.bfloat16)
+    out = a.new_full((m + 16, 8), -1)
+    b = torch.arange(1, e + 1, device="xpu", dtype=torch.int8)
+    b = (b * 17).view(e, 1, 1).expand(e, 8, 16).contiguous()
+    rows = torch.tensor(counts, device="xpu", dtype=torch.int32)
+    torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+        a[8:-8], None, b, a.new_ones((e, 8, 1)), None, out[8:-8], rows, 8,
+        32, e)
+    assert out.cpu().tolist() == [[v] * 8
+                                  for v in [-1] * 8 + expected + [-1] * 8]
+
+
+def test_int4_xe3_fused_moe():
+    from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
+
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    torch.manual_seed(92)
+    dtype = torch.bfloat16
+    experts, hidden, inter = 4, 256, 128
+
+    def checkpoint(n, k):
+        q = torch.randint(0, 16, (experts, n, k), dtype=torch.uint8)
+        packed = q[..., ::2] | (q[..., 1::2] << 4)
+        scales = torch.rand(experts, n, k // 32, dtype=dtype) / 32
+        ref = (q.float() - 8) * scales.float().repeat_interleave(32, -1)
+        return packed.xpu(), scales.xpu(), ref
+
+    w13, s13, ref13 = checkpoint(2 * inter, hidden)
+    w2, s2, ref2 = checkpoint(hidden, inter)
+    moe = XpuFusedMoe(w13, s13, None, w2, s2, None, 2, "silu", experts)
+    moe.prepack_weights()
+    assert not moe._use_ref and not moe._uses_xe2
+    assert w13.dtype == w2.dtype == torch.int8
+
+    # Skewed top-2 routing with one empty expert.
+    ids = torch.tensor([[0, 2], [3, 0], [0, 3]] * 3, dtype=torch.int32)
+    weights = torch.tensor([[0.75, 0.25]] * len(ids))
+    x = torch.randn(len(ids), hidden, dtype=dtype)
+    out = torch.empty_like(x, device="xpu")
+    moe.apply(out, x.xpu(), weights.xpu(), ids.xpu())
+
+    ref = torch.zeros_like(x, dtype=torch.float32)
+    for i, pair in enumerate(ids.tolist()):
+        for j, expert in enumerate(pair):
+            proj = (ref13[expert] @ x[i].float()).to(dtype)
+            gate, up = proj.float().chunk(2)
+            act = (torch.nn.functional.silu(gate) * up).to(dtype)
+            down = (ref2[expert] @ act.float()).to(dtype)
+            ref[i] += weights[i, j] * down.float()
+    torch.testing.assert_close(out.cpu().float(), ref, rtol=0.02, atol=0.01)

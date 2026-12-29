@@ -27,7 +27,8 @@ void launch(
   auto& queue = c10::xpu::getCurrentXPUStream(a.get_device()).queue();
   // At most one partial tile per expert. Keep the grid independent of
   // device-resident counts for graph capture.
-  const int64_t tiles = (a.size(0) + (Tile - 1) * experts) / Tile;
+  const int64_t m = a.size(0);
+  const int64_t tiles = (m + (Tile - 1) * experts) / Tile;
   queue.parallel_for(
       sycl::nd_range<1>(tiles * n * 16, 128),
       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
@@ -40,6 +41,7 @@ void launch(
         int valid = 0;
         for (; e < experts; ++e) {
           const int count = rows[e];
+          if (count < 0) return;
           const int64_t blocks = (int64_t(count) + Tile - 1) / Tile;
           if (tile < blocks) {
             row += tile * Tile;
@@ -49,7 +51,9 @@ void launch(
           row += count;
           tile -= blocks;
         }
-        if (e == experts) return;
+        // Bound both A and D on device. EP may leave trailing rows unused.
+        if (e == experts || row >= m) return;
+        valid = sycl::min(int64_t(valid), m - row);
         const int64_t col = idx % n;
         const int64_t channel = e * n + col;
         float acc[Tile] = {};
