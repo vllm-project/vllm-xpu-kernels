@@ -402,6 +402,15 @@ def _replaced_indices(*named) -> list:
     return [(n, t) for n, t in named if t is not None and not _is_int32(t)]
 
 
+def _writable_rows(t: torch.Tensor, T: int, H: int, K: int) -> bool:
+    """Whether the ops can write ``[1, T, H, K]`` output rows into ``t``:
+    dense heads and non-overlapping tokens, as ``_check_gate_and_out``
+    requires of ``out``."""
+    s = t.stride()
+    return (len(s) == 4 and s[3] == 1 and (H == 1 or s[2] == K)
+            and (T <= 1 or s[1] >= H * K))
+
+
 def _empty_out(v: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(v, memory_format=torch.contiguous_format)
 
@@ -484,6 +493,9 @@ def chunk_kda_with_fused_gate(
 
     Returns ``(out, final_state)``; ``final_state`` is a new float32
     ``[num_seqs, H, V, K]`` tensor when ``output_final_state``, else None.
+    Without ``out`` the output is written into ``v`` and ``v`` is returned,
+    like the Triton function, whenever ``v`` has dense heads (any token
+    stride); otherwise, e.g. for a broadcast ``v``, into a new tensor.
     ``checkpoint_state`` rows are written at ``checkpoint_offsets``. The
     Triton function ignores a ``checkpoint_state`` given without offsets, so
     that raises ``KDAUnsupportedError``; offsets without a
@@ -552,6 +564,9 @@ def chunk_kda_with_fused_gate(
     except AttributeError as e:
         raise _not_a_tensor(op, e) from e
 
+    # Like Triton, write the output into v when its layout allows.
+    if out is None and _writable_rows(v, T, H, K):
+        out = v
     replaced = _replaced_activations(K, raw_beta, A_log, g_bias, q=q, k=k,
                                      v=v, raw_g=raw_g)
     replaced += _replaced_indices(("cu_seqlens", cu_seqlens),

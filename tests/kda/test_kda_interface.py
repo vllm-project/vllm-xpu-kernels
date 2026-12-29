@@ -570,6 +570,7 @@ def test_chunk_kda_with_fused_gate(ref, case, lower_bound, state_dtype,
     initial_before = initial.clone()
     checkpoint_offsets = torch.tensor(offsets, device="xpu")
     checkpoint_state = torch.full((N, H, D, D), SENTINEL, device="xpu")
+    v_in = v.clone()
 
     out, final = kda.chunk_kda_with_fused_gate(
         q, k, v, raw_g, raw_beta, A_log, dt_bias,
@@ -582,12 +583,15 @@ def test_chunk_kda_with_fused_gate(ref, case, lower_bound, state_dtype,
         checkpoint_offsets=checkpoint_offsets,
     )  # yapf: disable
 
-    ref_out, ref_final, ref_ckpt = ref.ref_prefill(q, k, v, raw_g, raw_beta,
-                                                   A_log, dt_bias, D**-0.5,
-                                                   lower_bound, True, cu,
-                                                   initial, checkpoint_offsets)
+    ref_out, ref_final, ref_ckpt = ref.ref_prefill(q, k, v_in, raw_g,
+                                                   raw_beta, A_log, dt_bias,
+                                                   D**-0.5, lower_bound, True,
+                                                   cu, initial,
+                                                   checkpoint_offsets)
     tol = max(ref._tol(dtype), ref._tol(state_dtype))
-    assert out.shape == v.shape and out.dtype == dtype
+    # Without `out`, the output goes into `v` (a token-strided view of the
+    # packed projection here), as in Triton.
+    assert out is v
     assert final.dtype == torch.float32 and final.shape == (N, H, D, D)
     torch.testing.assert_close(out[0].float(), ref_out, atol=tol, rtol=tol)
     torch.testing.assert_close(final, ref_final, atol=tol, rtol=tol)
@@ -626,6 +630,34 @@ def test_chunk_kda_optional_arguments(ref):
     ref_out, _, _ = ref.ref_prefill(q, k, v, raw_g, raw_beta, A_log, None, 0.3,
                                     None, False, cu, None, None)
     torch.testing.assert_close(out[0].float(), ref_out, atol=6e-2, rtol=6e-2)
+
+
+@torch.inference_mode()
+def test_chunk_kda_without_out_writes_v(ref):
+    """Without `out` the output is written into a dense-headed `v`, which is
+    returned (Triton's `o = v`); a broadcast `v` gets a new output tensor."""
+    H, D, dtype = 2, 64, torch.bfloat16
+    lens = (40, 25)
+    T = sum(lens)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = ref._make(T, H, D, dtype)
+    cu = ref._cu(lens)
+    v_in = v.clone()
+    expected = torch.empty_like(v)
+    kda.chunk_kda_with_fused_gate(q, k, v_in.clone(), raw_g, raw_beta,
+                                  A_log, dt_bias, cu_seqlens=cu,
+                                  use_qk_l2norm_in_kernel=True, out=expected)
+    out, _ = kda.chunk_kda_with_fused_gate(q, k, v, raw_g, raw_beta, A_log,
+                                           dt_bias, cu_seqlens=cu,
+                                           use_qk_l2norm_in_kernel=True)
+    assert out is v
+    torch.testing.assert_close(v, expected, atol=0, rtol=0)
+
+    broadcast = v_in[:, :1].expand(1, T, H, D)
+    out, _ = kda.chunk_kda_with_fused_gate(q, k, broadcast, raw_g, raw_beta,
+                                           A_log, dt_bias, cu_seqlens=cu,
+                                           use_qk_l2norm_in_kernel=True)
+    assert out is not broadcast and out.data_ptr() != v_in.data_ptr()
+    assert torch.equal(v_in[:, :1], broadcast[:, :1])
 
 
 @pytest.mark.parametrize("mode", ["decode", "spec"])
