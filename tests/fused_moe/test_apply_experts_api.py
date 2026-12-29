@@ -571,7 +571,8 @@ def test_apply_experts_rejects_mismatched_prepacked_recipe():
         moe.apply_experts(out, x_fp8, rows, num_tokens=2, a1q_scale=a1_scale)
 
 
-@pytest.mark.parametrize("m,tiles", [(15, 15), (16, 5)])
+@pytest.mark.parametrize("m,tiles",
+                         [(3, 3), (4, 4), (15, 6), (16, 4), (32, 5)])
 def test_int4_shares_tile_plan_between_projections(monkeypatch, m, tiles):
     moe = _make_moe(recipe="int4", num_experts=4)
     first, second = MagicMock(), MagicMock()

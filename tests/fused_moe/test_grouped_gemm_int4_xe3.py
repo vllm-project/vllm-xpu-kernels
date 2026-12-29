@@ -140,13 +140,15 @@ def test_int4_xe3_fused_moe():
     torch.testing.assert_close(out.cpu().float(), ref, rtol=0.02, atol=0.01)
 
 
-@pytest.mark.parametrize("m,tiles", [(4, 4), (16, 5)])
-def test_int4_xe3_shared_plan(m, tiles):
+@pytest.mark.parametrize("m,tiles",
+                         [(3, 3), (4, 4), (15, 6), (16, 4), (32, 5)])
+@pytest.mark.parametrize("k", [32, 64, 128])
+def test_int4_xe3_shared_plan(m, tiles, k):
     if not torch.ops._xpu_C.is_xe3p_arch():
         pytest.skip("requires Xe3P")
-    a = torch.ones(m, 32, device="xpu", dtype=torch.bfloat16)
+    a = torch.ones(m, k, device="xpu", dtype=torch.bfloat16)
     b = torch.arange(1, 5, device="xpu", dtype=torch.int8)
-    b = (b * 17).view(4, 1, 1).expand(4, 8, 16).contiguous()
+    b = (b * 17).view(4, 1, 1).expand(4, 8, k // 2).contiguous()
     scales = a.new_ones((4, 8, 1))
     plan = torch.empty((tiles, 3), device="xpu", dtype=torch.int64)
     first = a.new_empty((m, 8))
@@ -157,18 +159,53 @@ def test_int4_xe3_shared_plan(m, tiles):
         first.fill_(-1)
         second.fill_(-1)
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
-            a, None, b, scales, None, first, rows, 8, 32, 4, expert_plan=plan)
+            a, None, b, scales, None, first, rows, 8, k, 4, expert_plan=plan)
         torch.ops._xpu_C.cutlass_grouped_gemm_w2_interface(
-            a, None, b, scales, None, second, rows, 8, 32, 4,
+            a, None, b, scales, None, second, rows, 8, k, 4,
             expert_plan=plan, expert_plan_ready=True)
 
     run()
-    expected = [[32] * 8] * (m - 1) + [[128] * 8]
+    expected = [[k] * 8] * (m - 1) + [[4 * k] * 8]
     assert first.cpu().tolist() == second.cpu().tolist() == expected
 
     # Reusing the allocation must invalidate tiles left over from the last run.
     rows.copy_(rows.new_tensor([0, 0, 1, 0]))
     run()
-    expected = [[96] * 8] + [[-1] * 8] * (m - 1)
+    expected = [[3 * k] * 8] + [[-1] * 8] * (m - 1)
     assert first.cpu().tolist() == second.cpu().tolist() == expected
     assert plan[1:, 0].cpu().tolist() == [-1] * (tiles - 1)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("n,k,group_size", [
+    (48, 96, 32),
+    (1408, 2816, 32),
+    (2816, 704, 32),
+    (128, 256, 64),
+    (128, 512, 128),
+])
+def test_int4_xe3_prefill(dtype, n, k, group_size):
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    torch.manual_seed(42)
+    # Include full and partial DPAS tiles, an empty expert and unused EP rows.
+    counts = [1, 0, 18, 35]
+    rows = torch.tensor(counts, dtype=torch.int32, device="xpu")
+    m = sum(counts)
+    a = torch.randn(m + 2, k, dtype=dtype)
+    q = torch.randint(-8, 8, (4, n, k), dtype=torch.int8)
+    packed = (q[..., ::2] & 15) | (q[..., 1::2] << 4)
+    scales = torch.rand(4, n, k // group_size, dtype=dtype)
+    bias = torch.randn(4, n, dtype=dtype)
+    out = torch.full((m + 2, n), -1, dtype=dtype, device="xpu")
+    torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+        a.xpu(), None, packed.xpu(), scales.xpu(), bias.xpu(), out, rows,
+        n, k, 4)
+    weights = q.float() * scales.float().repeat_interleave(group_size, -1)
+    ref = torch.cat([
+        x.float() @ weights[e].T + bias[e].float()
+        for e, x in enumerate(a[:m].split(counts))
+    ])
+    actual = out.cpu().float()
+    torch.testing.assert_close(actual[:m], ref, rtol=0.005, atol=0.002)
+    assert (actual[m:] == -1).all()

@@ -1,12 +1,99 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../grouped_gemm_xe3.h"
 #include <c10/xpu/XPUStream.h>
+#include <cute/tensor.hpp>
+#include <cute/arch/mma_xe.hpp>
 
 namespace gpu::cutlass_kernel::grouped_gemm {
 namespace {
+// One subgroup produces 16 rows by 16 columns.
+template <typename T, bool GroupSize32>
+void prefill(
+    sycl::queue& queue,
+    const T* x,
+    const int8_t* w,
+    const T* scales,
+    const T* bias,
+    T* y,
+    const int64_t* records,
+    int64_t tiles,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    int64_t experts,
+    int64_t scale_group_size) {
+  const int64_t group_size = GroupSize32 ? 32 : scale_group_size;
+  using Element = std::conditional_t<
+      std::is_same_v<T, sycl::half>,
+      cute::half_t,
+      cute::bfloat16_t>;
+  using Mma = cute::XE_DPAS_TT<8, float, Element>;
+  using Operand = std::remove_cvref_t<decltype(typename Mma::AVector{}[0])>;
+  queue.parallel_for(
+      sycl::nd_range<1>(tiles * n, n % 128 == 0 ? 128 : 16),
+      [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        const auto sg = item.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int64_t idx =
+            item.get_group_linear_id() * item.get_local_range(0) +
+            sg.get_group_linear_id() * 16 + lane;
+        const auto* record = records + 3 * (idx / n);
+        const int64_t e = record[0], row = record[1];
+        if (e < 0 || e >= experts || row < 0 || row >= m) return;
+        const int64_t valid = sycl::min(record[2], m - row);
+        const int64_t col = idx % n;
+        const int64_t channel = e * n + col;
+        typename Mma::DVector acc[2] = {};
+        for (int64_t g = 0; g < k / group_size; ++g) {
+          typename Mma::DVector dot[2] = {};
+          for (int64_t offset = 0; offset < group_size; offset += 16) {
+            const int64_t p = g * group_size + offset;
+            typename Mma::BVector b;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              // DPAS interleaves the two K values of each VNNI pair
+              // across adjacent lanes, with eight columns per half.
+              const int64_t src = channel - lane + lane / 2 + 8 * h;
+              int8_t packed[8];
+              __builtin_memcpy(packed, w + (src * k + p) / 2, sizeof(packed));
+#pragma unroll
+              for (int j = 0; j < 8; ++j) {
+                const int byte = packed[j];
+                const int q = (lane & 1) ? byte >> 4 : ((byte & 15) ^ 8) - 8;
+                b[2 * j + h] = sycl::bit_cast<Operand>(T(float(q)));
+              }
+            }
+#pragma unroll
+            for (int block = 0; block < 2; ++block) {
+              typename Mma::AVector a = {};
+#pragma unroll
+              for (int i = 0; i < 8; ++i) {
+                const int r = block * 8 + i;
+                // Redirect inactive rows to the first valid row. Stores
+                // stay masked, and all lanes execute the same DPAS.
+                const int64_t src_row = row + (r < valid ? r : 0);
+                a[i] = sycl::bit_cast<Operand>(x[src_row * k + p + lane]);
+              }
+              Mma::fma(dot[block], a, b, dot[block]);
+            }
+          }
+          // Scale the FP32 dot product to avoid rounding dequantized weights.
+          const float scale = scales[channel * (k / group_size) + g];
+#pragma unroll
+          for (int block = 0; block < 2; ++block)
+            acc[block] += dot[block] * scale;
+        }
+#pragma unroll
+        for (int r = 0; r < 16; ++r)
+          if (r < valid)
+            y[(row + r) * n + col] =
+                T(acc[r / 8][r % 8] + (bias ? float(bias[channel]) : 0.f));
+      });
+}
+
 // Each subgroup computes one column for Tile rows. Consecutive lanes load
 // consecutive packed bytes, sharing the same scale for each 32-element group.
-template <typename T, int Tile>
+template <typename T, int Tile, bool GroupSize32>
 void launch(
     const at::Tensor& a,
     const at::Tensor& b,
@@ -25,7 +112,8 @@ void launch(
   auto* add = bias ? static_cast<const T*>(bias->data_ptr()) : nullptr;
   auto* y = static_cast<T*>(d.data_ptr());
   auto* rows = counts.data_ptr<int32_t>();
-  const int64_t group_size = k / scales.size(2);
+  // A 16-lane subgroup consumes exactly 32 weights in one pass.
+  const int64_t group_size = GroupSize32 ? 32 : k / scales.size(2);
   auto& queue = c10::xpu::getCurrentXPUStream(a.get_device()).queue();
   // At most one partial tile per expert. Keep the grid independent of
   // device-resident counts for graph capture.
@@ -63,6 +151,11 @@ void launch(
       record[0] = -1;
       record[1] = record[2] = 0;
     });
+  }
+  if constexpr (Tile == 16) {
+    if (n % 16 == 0)
+      return prefill<T, GroupSize32>(
+          queue, x, w, s, add, y, records, tiles, m, n, k, experts, group_size);
   }
   queue.parallel_for(
       sycl::nd_range<1>(tiles * n * 16, 128),
@@ -160,9 +253,11 @@ at::Tensor run_w4a16(
   check(scales, type, {experts, n, scales.size(2)});
   if (bias) check(*bias, type, {experts, n});
   if (!d.numel()) return d;
-  auto run = [&]<typename T>() {
-    if (a.size(0) >= 4 * experts)
-      launch<T, 8>(
+  // Match the INT4 plan allocation in XpuFusedMoe.apply_experts. Keep
+  // sparse decode at one row and reuse weights as routing gets denser.
+  auto run = [&]<typename T, bool GroupSize32>() {
+    auto submit = [&]<int Tile>() {
+      launch<T, Tile, GroupSize32>(
           a,
           b,
           scales,
@@ -174,24 +269,24 @@ at::Tensor run_w4a16(
           experts,
           expert_plan,
           expert_plan_ready);
+    };
+    if (a.size(0) < experts)
+      submit.template operator()<1>();
+    else if (a.size(0) < 4 * experts)
+      submit.template operator()<4>();
     else
-      launch<T, 1>(
-          a,
-          b,
-          scales,
-          bias,
-          d,
-          counts,
-          n,
-          k,
-          experts,
-          expert_plan,
-          expert_plan_ready);
+      submit.template operator()<16>();
+  };
+  auto dispatch = [&]<typename T>() {
+    if (k / scales.size(2) == 32)
+      run.template operator()<T, true>();
+    else
+      run.template operator()<T, false>();
   };
   if (type == at::kHalf)
-    run.template operator()<sycl::half>();
+    dispatch.template operator()<sycl::half>();
   else
-    run.template operator()<sycl::ext::oneapi::bfloat16>();
+    dispatch.template operator()<sycl::ext::oneapi::bfloat16>();
   return d;
 }
 }  // namespace gpu::cutlass_kernel::grouped_gemm

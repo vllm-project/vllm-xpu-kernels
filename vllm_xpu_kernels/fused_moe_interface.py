@@ -1049,7 +1049,12 @@ class XpuFusedMoe:
         # projections have the same routed rows and tile height.
         share_int4_plan = recipe == "int4" and not self._uses_xe2
         if share_int4_plan:
-            tile = 8 if num_moe_inputs >= 4 * self.num_experts else 1
+            if num_moe_inputs < self.num_experts:
+                tile = 1
+            elif num_moe_inputs < 4 * self.num_experts:
+                tile = 4
+            else:
+                tile = 16
             tiles = (num_moe_inputs + (tile - 1) * self.num_experts) // tile
             expert_plan = torch.empty((tiles, 3), dtype=torch.int64,
                                       device=remapped_hidden_states.device)
