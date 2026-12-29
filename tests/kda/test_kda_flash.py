@@ -708,6 +708,35 @@ def test_flash_softplus_near_max_state(_require_flash_build):
     _assert_rel("final", t["final"], ref_final)
 
 
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@torch.inference_mode()
+def test_flash_scratch_budget_at_many_heads(_require_flash_build):
+    """At 640 heads a 64-tile segment would need ~540 MiB of scratch; the
+    512 MiB budget is a hard cap, so segments shrink below 64 tiles (60
+    here) and the call stays within it."""
+    from tests.kda.test_kda import ref_prefill
+    t = _build(dict(lens=(1024, ), H=640, offsets=None), 0)
+    torch.xpu.synchronize()
+    torch.xpu.reset_peak_memory_stats()
+    base = torch.xpu.memory_allocated()
+    names = _kernels(lambda: _call(t))
+    peak = torch.xpu.max_memory_allocated() - base
+    assert any(FLASH_KERNEL in n for n in names)
+    assert peak <= (512 + 8) << 20, f"scratch peak {peak >> 20} MiB"
+    ref_out, ref_final, _ = ref_prefill(t["q"], t["k"], t["v"], t["raw_g"],
+                                        t["raw_beta"], t["A_log"],
+                                        t["dt_bias"], t["scale"], t["lb"],
+                                        True, t["cu"], t["initial"], None)
+    _assert_case("many_heads", {
+        "out": t["out"].float().cpu(),
+        "final": t["final"].cpu()
+    }, {
+        "out": ref_out.unsqueeze(0).cpu(),
+        "final": ref_final.cpu()
+    })
+
+
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
 def test_unknown_backend_is_rejected(tmp_path):
     env = dict(os.environ)

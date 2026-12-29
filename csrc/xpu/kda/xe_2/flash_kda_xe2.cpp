@@ -32,8 +32,10 @@ using namespace kda_flash_xe2;
 // batch. Larger segments were faster on B70 all the way to a single pass
 // (fewer launches, more sequences in flight in K2), so the budget only bounds
 // the scratch memory: 512 MiB is a single pass up to ~25K tokens at 24 heads.
+// It is a hard cap: at very many heads segments shrink below 64 tiles, and a
+// call whose single tile of all heads exceeds it runs token-serially
+// (`flash_kda_xe2_segment_tiles` returns 0, checked before any write).
 constexpr int64_t segment_budget_bytes = int64_t{512} << 20;
-constexpr int64_t segment_min_tiles = 64;
 constexpr int64_t plane_alignment = 256;
 
 int64_t align_up(int64_t value) {
@@ -52,6 +54,21 @@ bool checked_gate(float lower_bound) {
   return !kda_gate::use_lower_bound(lower_bound) ||
          lower_bound < flash_kda_xe2_min_lower_bound;
 }
+
+}  // namespace
+
+int64_t flash_kda_xe2_segment_tiles(
+    int64_t tile_bound,
+    int64_t num_heads,
+    int64_t head_dim,
+    float lower_bound) {
+  const int64_t per_tile =
+      num_heads * tile_head_bytes(head_dim, checked_gate(lower_bound));
+  return per_tile > 0 ? std::min(tile_bound, segment_budget_bytes / per_tile)
+                      : tile_bound;
+}
+
+namespace {
 
 static_assert(
     factorized_range_log2 == chunk * -flash_kda_xe2_min_lower_bound * log2e,
@@ -202,9 +219,13 @@ void flash_kda_xe2(
   // The tiles of all sequences sum to at most floor((T + 15 N) / 16).
   const int64_t tile_bound = (num_tokens + (chunk - 1) * num_seqs) / chunk;
   const bool checked = checked_gate(lower_bound);
-  const int64_t per_tile = num_heads * tile_head_bytes(head_dim, checked);
-  const int64_t segment_tiles = std::min(
-      tile_bound, std::max(segment_min_tiles, segment_budget_bytes / per_tile));
+  const int64_t segment_tiles =
+      flash_kda_xe2_segment_tiles(tile_bound, num_heads, head_dim, lower_bound);
+  TORCH_CHECK(
+      segment_tiles > 0,
+      "flash_kda_xe2: one tile of ",
+      num_heads,
+      " heads exceeds the scratch budget");
 
   const int64_t pairs = segment_tiles * num_heads;
   int64_t offset = 0;

@@ -83,8 +83,16 @@ inline bool flash_checked_gate(float lower_bound) {
 // -5) or the inverse of (I + L), which grows like (beta |k|^2)^16 over a
 // tile. Those prefills stay token-serial.
 inline bool flash_prefill_supported(
-    const torch::Tensor& q, const Shape& shape, bool use_qk_l2norm) {
+    const torch::Tensor& q,
+    const Shape& shape,
+    float lower_bound,
+    bool use_qk_l2norm) {
   if (!use_qk_l2norm) {
+    return false;
+  }
+  // Its scratch budget must hold at least one tile of all heads.
+  if (flash_kda_xe2_segment_tiles(1, shape.heads, shape.dim, lower_bound) ==
+      0) {
     return false;
   }
   // A contiguous copy can fix a pitch, but neither reduce the 24-bit
@@ -125,7 +133,8 @@ inline bool use_flash_prefill(
   (void)use_qk_l2norm;
   return false;
 #else
-  const bool supported = flash_prefill_supported(q, shape, use_qk_l2norm);
+  const bool supported =
+      flash_prefill_supported(q, shape, lower_bound, use_qk_l2norm);
   TORCH_CHECK(
       backend != PrefillBackend::Flash || supported,
       "VLLM_XPU_KDA_PREFILL_BACKEND=flash needs bfloat16 activations, "

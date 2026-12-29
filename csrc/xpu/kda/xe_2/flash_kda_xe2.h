@@ -46,3 +46,9 @@ constexpr float flash_kda_xe2_min_lower_bound = -5.0f;
 
 // True when the pipeline supports this head dimension.
 bool flash_kda_xe2_supported(int64_t head_dim);
+
+// Tiles per segment for a call of at most `tile_bound` tiles: as many as fit
+// the 512 MiB scratch budget (up to all of them), 0 when not even one tile
+// of all heads does. Host-only arithmetic.
+int64_t flash_kda_xe2_segment_tiles(
+    int64_t tile_bound, int64_t num_heads, int64_t head_dim, float lower_bound);
