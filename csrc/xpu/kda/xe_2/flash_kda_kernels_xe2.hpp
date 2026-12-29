@@ -583,15 +583,18 @@ inline float fast_softplus(float x) {
 // Log2-domain gate step of channel 16 e + lane. Bounds in [-5, 0):
 // lb2 * sigmoid(a * (x + b)) = lb2 / (1 + 2^z), z = -a * log2(e) * (x + b).
 // For exp(A_log) above FLT_MAX / log2(e) (A_log > ~88.4) that coefficient
-// overflows, and a zero logit would make z = inf * 0 = NaN. It is clamped to
-// -FLT_MAX instead: for |x + b| > 1e-37 the sigmoid is saturated to fp32
-// precision either way, and a zero logit gives lb / 2. A per-head constant,
-// so other heads keep their bits and nothing changes per element.
+// overflows (a zero logit would give z = inf * 0 = NaN, and clamping it
+// changes unsaturated gates of tiny logits), so k1_kernel runs those heads
+// with the nats-first form of the checked gates below instead.
 // The checked gates (`Floor`) evaluate lb * sigmoid(a * (x + b)) or
 // -a * softplus(x + b) in nats, apply `unbounded_step_floor`, and only then
 // convert to log2, so neither a finite exp(A_log) nor a finite bound
 // overflows on the way. The floor is a select that lets NaN through, like
 // the token-serial kernel.
+// The largest exp(A_log) whose log2-domain coefficient exp(A_log) * log2(e)
+// is finite. Compared against directly: fast math folds isinf() to false.
+constexpr float max_log2_coef_a = std::numeric_limits<float>::max() / log2e;
+
 template <int V, bool Softplus, bool Floor>
 struct GateStep {
   static_assert(Floor || !Softplus, "the softplus gate is unbounded");
@@ -603,11 +606,7 @@ struct GateStep {
 
   GateStep(const Params& p, int head, int lane) {
     a = sycl::exp(p.a_log[head]);
-    // A comparison rather than isinf(-a * log2e), which fast math folds to
-    // false (and it may reassociate a later product back into the overflow).
-    coef = a > std::numeric_limits<float>::max() / log2e
-               ? -std::numeric_limits<float>::max()
-               : -a * log2e;
+    coef = -a * log2e;
     lb2 = p.lower_bound_log2;
     lb = p.lower_bound;
 #pragma unroll
@@ -680,18 +679,17 @@ inline void store_inverse(
 // `Softplus` selects the gate; `Checked` (every gate but bounds in [-5, 0))
 // flags the (tile, head) pairs whose decay leaves the factorized range in
 // `exact_tiles` and leaves their INV' | M to `exact_kernel`.
-template <int D, bool Softplus, bool Checked>
-inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
-  static_assert(Checked || !Softplus, "the softplus gate is unbounded");
+template <int D, bool Softplus, bool Checked, class Gate>
+inline void k1_tile(
+    const Params& p,
+    uint16_t* kh,
+    sycl::sub_group sg,
+    const TileRef& t,
+    const Gate& gate_step) {
   constexpr int V = K1Shape<D>::lane_channels;
   constexpr int pitch = K1Shape<D>::kh_pitch;
   using Row = vec<uint16_t, V>;
-  auto sg = item.get_sub_group();
   const int lane = static_cast<int>(sg.get_local_linear_id());
-  TileRef t;
-  if (!resolve_tile(p, item, t)) {
-    return;
-  }
   const int t0 = t.t0;
   const int valid = t.valid;
   const int64_t ws = t.ws;
@@ -699,7 +697,6 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
   auto row_of = [&](const uint16_t* base, int64_t stride, int r) {
     return base + static_cast<int64_t>(t0 + r) * stride + head_off;
   };
-  const GateStep<V, Softplus, Checked> gate_step(p, t.head, lane);
 
   // Every row of the tile is read twice (gate pass and main pass), so the
   // whole tile is prefetched first and only its first load waits for memory.
@@ -902,6 +899,30 @@ inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
     m_col[i] = i >= lane ? c2v : 0.0f;
   }
   store_inverse(p, ws, l_col, m_col, beta_lane, lane);
+}
+
+template <int D, bool Softplus, bool Checked>
+inline void k1_kernel(const Params& p, uint16_t* kh, sycl::nd_item<1> item) {
+  static_assert(Checked || !Softplus, "the softplus gate is unbounded");
+  constexpr int V = K1Shape<D>::lane_channels;
+  auto sg = item.get_sub_group();
+  const int lane = static_cast<int>(sg.get_local_linear_id());
+  TileRef t;
+  if (!resolve_tile(p, item, t)) {
+    return;
+  }
+  if constexpr (!Checked) {
+    // Heads whose exp(A_log) * log2(e) overflows form the gate in nats
+    // first, as the checked gates do (see GateStep); a uniform branch per
+    // sub-group, so the other heads keep their code and bits.
+    if (sycl::exp(p.a_log[t.head]) > max_log2_coef_a) {
+      k1_tile<D, Softplus, Checked>(
+          p, kh, sg, t, GateStep<V, false, true>(p, t.head, lane));
+      return;
+    }
+  }
+  k1_tile<D, Softplus, Checked>(
+      p, kh, sg, t, GateStep<V, Softplus, Checked>(p, t.head, lane));
 }
 
 // ---------------------------------------------------------------------------

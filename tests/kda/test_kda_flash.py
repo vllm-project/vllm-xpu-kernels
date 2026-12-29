@@ -636,6 +636,31 @@ def test_flash_bounded_gate_with_huge_a_log(_require_flash_build):
 @requires_flash
 @pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
 @torch.inference_mode()
+def test_flash_bounded_gate_with_huge_a_log_and_tiny_logit(
+        _require_flash_build):
+    """The same exp(A_log) with a logit of -1.5e-38 (a tiny dt_bias): the
+    logit a * x = -4.08 leaves the sigmoid unsaturated, so the gate is
+    -5 * sigmoid(-4.08) = -0.083 nats per token (decay 0.9206), which a
+    clamped log2-domain coefficient would get wrong. Zero keys and a state
+    of ones make the final state the decay itself (0.9206^16 = 0.266)."""
+    T, H, D = 16, 2, 128
+    t = _edge_inputs(T, H, D, k=0.0, raw_g=0.0, a_log=88.5,
+                     initial=torch.ones(1, H, D, D, device=DEVICE))
+    t["lb"] = LOWER_BOUND
+    t["dt_bias"] = torch.full((H * D, ), -1.5e-38, device=DEVICE)
+    names = _kernels(lambda: _call(t))
+    assert any(FLASH_KERNEL in n for n in names)
+    ref_out, ref_final = _ref(t)
+    torch.testing.assert_close(ref_final,
+                               torch.full_like(ref_final, 0.2661),
+                               atol=1e-3, rtol=0)
+    _assert_rel("out", t["out"][0], ref_out)
+    _assert_rel("final", t["final"], ref_final)
+
+
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@torch.inference_mode()
 def test_flash_softplus_propagates_nan_gates(_require_flash_build):
     """A NaN gate poisons its head from its tile on, as in the token-serial
     kernel, instead of being floored to a finite decay."""
