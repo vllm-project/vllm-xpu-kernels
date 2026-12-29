@@ -474,6 +474,11 @@ def chunk_kda_with_fused_gate(
     Triton function ignores a ``checkpoint_state`` given without offsets, so
     that raises ``KDAUnsupportedError``; offsets without a
     ``checkpoint_state`` are invalid there as well and raise ``ValueError``.
+
+    Only finite inputs have a defined result: a NaN or inf in an activation,
+    gate or state may also reach the other tokens of its 16-token tile
+    (FlashKDA's unit of work), and everything after it in its sequence and
+    head, as in Triton's chunked kernels.
     """
     op = "chunk_kda_with_fused_gate"
     if kwargs:
@@ -624,6 +629,14 @@ def fused_recurrent_kda(
     """Recurrent (decode / spec decode) KDA, updating the ``initial_state``
     pool in place. 1D ``ssm_state_indices`` select one slot per sequence; 2D
     ones one slot per spec token, resumed from ``num_accepted_tokens``.
+    Slots at or below 0 or past the pool, spec columns past the row and
+    negative ``num_accepted_tokens`` are padding: nothing is read or written
+    for that sequence but a zero first output token.
+
+    The slots must be distinct across sequences and spec columns (padding
+    may repeat): sequences run concurrently, so a slot shared between them
+    is a data race. Like Triton, this is the caller's invariant and is not
+    checked.
 
     Returns ``(out, initial_state)``.
     """
@@ -687,6 +700,8 @@ def fused_recurrent_kda_packed_decode(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One-token decode straight from packed post-conv ``[B, 2*H*K + H*V]``
     QKV, updating the ``initial_state`` pool in place at ``state_indices``.
+    As in ``fused_recurrent_kda``, the slots must be distinct across the
+    batch (padding slots at or below 0 may repeat); this is not checked.
 
     Returns ``(out [1, B, H, V], initial_state)``.
     """
