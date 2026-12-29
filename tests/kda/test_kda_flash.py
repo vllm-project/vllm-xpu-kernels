@@ -32,8 +32,8 @@ CASES = {
                             offsets=(256, 64, 0, 100)),
     "d64": dict(lens=(100, 333, 16), D=64, offsets=(64, 320, 0)),
     "d64_no_checkpoints": dict(lens=(77, 200), D=64),
-    "no_l2norm_no_state": dict(lens=(200, 37), l2norm=False, scale=0.3,
-                               dt_bias=False, state=None, qk_scale=0.2),
+    "no_state_no_dt_bias": dict(lens=(200, 37), scale=0.3, dt_bias=False,
+                                state=None, qk_scale=0.2),
     # Every channel decays by exactly lower_bound per token, so a tile's
     # cumulative decay reaches 16 * -5 nats (2^-115).
     "saturated": dict(lens=(2049, 77), gate_shift=20.0, offsets=(1024, 64)),
@@ -59,11 +59,6 @@ CASES = {
     # pitch_bytes=128 < skew(16) + 128 = 144, so block-2D needs a dense copy.
     "narrow_skewed_pitch": dict(lens=(48, 32), H=1, D=64, layout="dense_skew16",
                                 offsets=(0, 0)),
-    # No L2 norm with saturated -5 gate: exercises kr = kn * 2^(Gamma-G)
-    # without intermediate overflow while keeping (I + L) well-conditioned.
-    "no_l2norm_saturated": dict(lens=(64, 32), l2norm=False, scale=0.3,
-                                gate_shift=20.0, qk_scale=0.2,
-                                state="float32", offsets=(0, 0)),
     # The softplus gate (lb=None). Mild decays keep every tile factorized.
     "softplus_mild": dict(lens=(1, 15, 16, 17, 64, 65, 1000, 0), lb=None,
                           offsets=(0, 0, 0, 64, 64, 64, 960, 0)),
@@ -540,35 +535,41 @@ def _assert_rel(name, act, ref, tol=2e-2):
     assert err < tol, f"{name}: relative error {err}"
 
 
-def _large_key_inputs():
-    """Unnormalized keys of 16384 in one channel with a softplus decay of
-    ~79.6 nats per 16-token tile, inside the factorized range: k * 2^-G would
-    overflow bf16. A tiny beta keeps the recurrence itself finite."""
+def _large_key_inputs(lb):
+    """Unnormalized keys of 16384 in one channel with a decay of ~80 nats per
+    16-token tile (softplus logit 4.97, or the saturated bound of -5), inside
+    the factorized range: k * 2^-G would overflow bf16. A tiny beta keeps the
+    recurrence itself finite."""
     T, H, D = 64, 2, 128
     k = torch.zeros(1, T, H, D)
     k[..., 0] = 16384.0
-    return _edge_inputs(T, H, D, k=k, raw_g=4.97, raw_beta=-30.0,
-                        l2norm=False)
+    t = _edge_inputs(T, H, D, k=k, raw_g=4.97 if lb is None else 20.0,
+                     raw_beta=-30.0, l2norm=False)
+    t["lb"] = lb
+    return t
 
 
-def _flat_key_inputs():
-    """Unnormalized keys of 4 in every channel, gate logit 0 and beta 0.5:
-    beta |k|^2 = 1024, so (I + L)^-1 grows like 1024^15 over a tile. v and the
-    state are zero, so the exact result is zero."""
+def _flat_key_inputs(lb):
+    """Unnormalized keys of 4 in every channel, a nearly flat gate (logit -10)
+    and beta 0.5: beta |k|^2 = 1024, so (I + L)^-1 grows like 1024^15 over a
+    tile. v and the state are zero, so the exact result is zero."""
     T, H, D = 32, 2, 128
-    return _edge_inputs(T, H, D, k=4.0, v=0.0, l2norm=False)
+    t = _edge_inputs(T, H, D, k=4.0, v=0.0, raw_g=-10.0, l2norm=False)
+    t["lb"] = lb
+    return t
 
 
 @requires_flash
 @pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@pytest.mark.parametrize("lower_bound", [None, LOWER_BOUND])
 @pytest.mark.parametrize("build", [_large_key_inputs, _flat_key_inputs])
 @torch.inference_mode()
-def test_unbounded_gate_without_l2norm_runs_serially(_require_flash_build,
-                                                     build):
-    """Without L2-normalized keys, FlashKDA's checked path can overflow (the
-    factorized operand k * 2^-G, or the tile's inverse), so `auto` keeps those
-    prefills token-serial and forcing `flash` is rejected."""
-    t = build()
+def test_without_l2norm_runs_serially(_require_flash_build, build,
+                                      lower_bound):
+    """Without L2-normalized keys FlashKDA can overflow for every gate (the
+    factorized operand k * 2^-G, or the tile's inverse), so `auto` keeps
+    those prefills token-serial."""
+    t = build(lower_bound)
     names = _kernels(lambda: _call(t))
     assert not any(FLASH_KERNEL in n for n in names)
     ref_out, ref_final = _ref(t)

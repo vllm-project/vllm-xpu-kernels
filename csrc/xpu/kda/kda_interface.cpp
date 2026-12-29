@@ -27,10 +27,11 @@
 // `sigmoid(raw_beta)` are applied in-kernel in fp32 (kda_gate.hpp).
 //
 // `kda_prefill` runs either the 16-token FlashKDA XMX pipeline
-// (xe_2/flash_kda_xe2.h: BMG, bf16, head_dim 64 or 128, long enough sequences,
-// any gate) or the token-serial kernel. No call synchronizes with the host.
-// `VLLM_XPU_KDA_PREFILL_BACKEND=auto|flash|serial` overrides the choice for
-// debugging and tests; forcing `flash` where it cannot run is an error.
+// (xe_2/flash_kda_xe2.h: BMG, bf16, head_dim 64 or 128, use_qk_l2norm, long
+// enough sequences, any gate) or the token-serial kernel. No call synchronizes
+// with the host. `VLLM_XPU_KDA_PREFILL_BACKEND=auto|flash|serial` overrides the
+// choice for debugging and tests; forcing `flash` where it cannot run is an
+// error.
 //
 // Index tensors (`cu_seqlens`, `ssm_state_indices`, `num_accepted_tokens`,
 // `checkpoint_offsets`) are int32, as vLLM builds them. Their contents are
