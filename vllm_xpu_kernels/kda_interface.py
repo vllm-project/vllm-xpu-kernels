@@ -509,7 +509,11 @@ def chunk_kda_with_fused_gate(
     magnitude: FlashKDA reads the fp32 state through bf16 matrix operands,
     so larger finite values may overflow there (to inf, or NaN against a
     zero key). Saturating them in the kernel would make the prefill up to
-    1.3x (softplus) and 3.8x (bounded gates) slower on B70.
+    1.3x (softplus) and 3.8x (bounded gates) slower on B70. Like Triton's
+    chunked kernels, which also materialize a chunk's total decay and the
+    decayed queries in fp32/bf16, a state near that limit under a very
+    strong decay may lose residuals below the fp32 range that a token by
+    token recurrence would keep.
     """
     op = "chunk_kda_with_fused_gate"
     if kwargs:
