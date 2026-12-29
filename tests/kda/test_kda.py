@@ -705,12 +705,15 @@ def test_kda_rejects_invalid_lower_bound(bad_lb, empty):
     if not empty:
         cu[1] = T
     out = torch.empty_like(q)
-    with pytest.raises(RuntimeError, match="lower_bound"):
+    # The op itself must reject the bound, not argument binding (whose error
+    # quotes the schema, which names lower_bound too).
+    with pytest.raises(RuntimeError, match="lower_bound must be"):
         torch.ops._xpu_C.kda_prefill(out, q, k, v, raw_g, raw_beta, A_log,
-                                     dt_bias, D**-0.5, bad_lb, True, cu)
+                                     dt_bias, D**-0.5, bad_lb, True, cu, None,
+                                     None)
     state = torch.zeros(2, H, D, D, device=DEVICE)
     indices = torch.zeros(0 if empty else 1, dtype=torch.int32, device=DEVICE)
-    with pytest.raises(RuntimeError, match="lower_bound"):
+    with pytest.raises(RuntimeError, match="lower_bound must be"):
         torch.ops._xpu_C.kda_recurrent(out, q, k, v, raw_g, raw_beta, A_log,
                                        dt_bias, D**-0.5, bad_lb, True, state,
                                        cu, indices)
