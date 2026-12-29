@@ -94,9 +94,11 @@ void launch_k2(sycl::queue& queue, const Params& p, int64_t num_seqs) {
   });
 }
 
-void launch_layout(sycl::queue& queue, const Params& p, int* cnt) {
+void launch_layout(sycl::queue& queue, const Params& p, int* cnt, int* ties) {
   int* tiles = const_cast<int*>(p.tiles);
   int* off = const_cast<int*>(p.tile_offset);
+  int* rank = const_cast<int*>(p.seq_rank);
+  int* ranked = const_cast<int*>(p.ranked_seq);
   const int* cu = p.cu_seqlens;
   const int n = p.num_seqs;
   const int max_tiles = p.max_tiles;
@@ -104,7 +106,8 @@ void launch_layout(sycl::queue& queue, const Params& p, int* cnt) {
     cgh.parallel_for<FlashKdaXe2LayoutKernel>(
         sycl::nd_range<1>(layout_work_group_size, layout_work_group_size),
         [=](sycl::nd_item<1> item) {
-          layout_kernel(tiles, cnt, off, cu, n, max_tiles, item);
+          layout_kernel(
+              tiles, cnt, off, rank, ranked, ties, cu, n, max_tiles, item);
         });
   });
 }
@@ -243,7 +246,10 @@ void flash_kda_xe2(
   // Every sequence has at most ceil(T / 16) tiles.
   const int64_t max_tiles = (num_tokens + chunk - 1) / chunk;
   const int64_t tiles_at = take(num_seqs * 4);
+  const int64_t rank_at = take(num_seqs * 4);
+  const int64_t ranked_at = take(num_seqs * 4);
   const int64_t cnt_at = take(max_tiles * 4);
+  const int64_t ties_at = take(max_tiles * 4);
   const int64_t off_at = take((max_tiles + 1) * 4);
   torch::Tensor workspace =
       torch::empty({offset}, torch::dtype(torch::kUInt8).device(q.device()));
@@ -270,6 +276,8 @@ void flash_kda_xe2(
   p.cu_seqlens = reinterpret_cast<const int*>(cu_seqlens.data_ptr());
   p.tiles = reinterpret_cast<int*>(base + tiles_at);
   p.tile_offset = reinterpret_cast<int*>(base + off_at);
+  p.seq_rank = reinterpret_cast<int*>(base + rank_at);
+  p.ranked_seq = reinterpret_cast<int*>(base + ranked_at);
   p.max_tiles = static_cast<int>(max_tiles);
   p.num_seqs = static_cast<int>(num_seqs);
   p.num_heads = static_cast<int>(num_heads);
@@ -285,7 +293,11 @@ void flash_kda_xe2(
   p.gm = reinterpret_cast<float*>(base + gm_at);
   p.exact_tiles = checked ? reinterpret_cast<int*>(base + exact_at) : nullptr;
 
-  launch_layout(queue, p, reinterpret_cast<int*>(base + cnt_at));
+  launch_layout(
+      queue,
+      p,
+      reinterpret_cast<int*>(base + cnt_at),
+      reinterpret_cast<int*>(base + ties_at));
   if (head_dim == 128) {
     launch_gate<128>(
         queue, p, lower_bound, num_seqs, tile_bound, segment_tiles);
