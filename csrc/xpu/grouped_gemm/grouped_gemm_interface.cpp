@@ -7,6 +7,7 @@
 #endif
 #ifdef VLLM_XPU_ENABLE_XE3P
   #include "xe_3/grouped_gemm_xe3.h"
+  #include "xe_3/int4_grouped_gemm.h"
 #endif
 
 static torch::Tensor grouped_gemm_dispatch(
@@ -28,6 +29,21 @@ static torch::Tensor grouped_gemm_dispatch(
     bool expert_plan_ready) {
 #ifdef VLLM_XPU_ENABLE_XE3P
   if (vllm::xpu::is_xe3p_arch()) {
+    if (ptr_B.scalar_type() == at::kChar) {
+      TORCH_CHECK(
+          ptr_B_scale && !ptr_A_scale && !b_prepacked,
+          "W4A16 requires weight scales and plain activations and weights");
+      return grouped_gemm_w4a16_xe3(
+          ptr_A,
+          ptr_B,
+          *ptr_B_scale,
+          ptr_bias,
+          ptr_D,
+          rows_per_expert,
+          N,
+          K,
+          num_experts);
+    }
     // Xe3P consumes block-scaled activations (MXFP8 / MXFP4 / block-FP8)
     // natively, so ptr_A_scale is forwarded to the device kernel.
     return cutlass_grouped_gemm_xe3(

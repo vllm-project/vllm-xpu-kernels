@@ -245,8 +245,8 @@ def _to_xe3_layout(weight, scales):
     return weight, scales
 
 
-# Xe3 grouped GEMM kernel dtype of each recipe (see _infer_recipe); int4 has no
-# Xe3 kernel.
+# Xe3 grouped GEMM kernel dtype of each recipe (see _infer_recipe); int4 bypasses
+# DPAS prepacking.
 _XE3_RECIPE_DTYPES = {
     "fp8": "fp8_tensor",
     "fp8block": "fp8_block",
@@ -261,6 +261,8 @@ def xe3_grouped_gemm_dtype(input_A, input_A_scale, input_B) -> str:
     xe3_grouped_gemm_b_prepack_group takes it. Mirrors the dispatch in
     csrc/xpu/grouped_gemm/xe_3/grouped_gemm.hpp."""
     a_dtype = input_A.dtype
+    if input_B.dtype == torch.int8:
+        return "int4"
     if a_dtype == torch.bfloat16:
         return "bf16"
     if a_dtype == torch.float16:

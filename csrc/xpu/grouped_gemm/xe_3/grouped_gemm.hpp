@@ -56,10 +56,11 @@ inline int32_t* acquire_tile_counter(
 
 // K atoms per prepack group the Xe3 kernel expects for a weight dtype, 0 when
 // it reads the weights unpacked. dtype is one of bf16, fp16, mxfp8, mxfp4,
-// w4a8, fp8_tensor or fp8_block.
+// w4a8, fp8_tensor, int4 or fp8_block.
 inline int64_t grouped_gemm_b_prepack_group(const std::string& dtype) {
   using grouped_gemm::greedy_b_prepack_group;
   using grouped_gemm::GreedyDtype;
+  if (dtype == "int4") return 0;  // Signed pairs stay packed along K.
   if (dtype == "bf16") return greedy_b_prepack_group(GreedyDtype::BF16);
   if (dtype == "fp16") return greedy_b_prepack_group(GreedyDtype::FP16);
   if (dtype == "mxfp8") return greedy_b_prepack_group(GreedyDtype::MXFP8);
@@ -73,7 +74,8 @@ inline int64_t grouped_gemm_b_prepack_group(const std::string& dtype) {
       false,
       "unknown grouped GEMM dtype \"",
       dtype,
-      "\"; expected bf16, fp16, mxfp8, mxfp4, w4a8, fp8_tensor or fp8_block");
+      "\"; expected int4, bf16, fp16, mxfp8, mxfp4, w4a8, fp8_tensor or "
+      "fp8_block");
 }
 
 /* gemm2(group_A, w2, output, offset) */
