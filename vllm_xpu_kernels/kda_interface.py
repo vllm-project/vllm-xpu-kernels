@@ -406,14 +406,20 @@ def _empty_out(v: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(v, memory_format=torch.contiguous_format)
 
 
-# `torch.arange(n)` for the packed decode's `cu_seqlens`, per stream and size.
-# An entry is filled on its stream ahead of every call on that stream that
-# reads it; other streams get their own entry, since they would not wait for
-# that fill. Entries are only read by the ops and live as long as the process,
-# so graphs may capture them: `torch.xpu.graph` synchronizes the device before
-# capturing, which completes every existing entry, and none is created while a
-# graph is being captured (it would only be filled on replay).
+# `torch.arange(n)` for the packed decode's `cu_seqlens`: a view of a shared,
+# immutable `arange` buffer per stream and power-of-two capacity (at least
+# 64), so all batch sizes up to 8192 take 16K int32 elements per stream
+# instead of one buffer per size. A buffer is filled on its stream ahead of
+# every call on that stream that reads it; other streams get their own,
+# since they would not wait for that fill. Buffers are only read by the ops
+# and never freed or replaced, so the views graphs capture stay valid:
+# `torch.xpu.graph` synchronizes the device before capturing, which completes
+# every existing buffer, and none is cached while a graph is being captured
+# (it would only be filled on replay). The views are cached too, so a call
+# only does a dict lookup.
+_ARANGE_BUFFERS: dict[tuple[object, int], torch.Tensor] = {}
 _ARANGES: dict[tuple[object, int], torch.Tensor] = {}
+_ARANGE_MIN_CAPACITY = 64
 _is_capturing = getattr(torch.xpu, "is_current_stream_capturing",
                         lambda: False)
 # (stream id, device index, device type) of the current stream, far cheaper
@@ -430,15 +436,23 @@ def _arange_int32(n: int, device: torch.device) -> torch.Tensor:
         stream_key = None
     key = (stream_key, n)
     t = _ARANGES.get(key)
-    if t is None:
-        t = torch.arange(n, dtype=_I32, device=device)
-        if device.type == "xpu":
-            with torch.xpu.device(device):
-                capturing = _is_capturing()
-        else:
+    if t is not None:
+        return t
+    capacity = max(_ARANGE_MIN_CAPACITY, 1 << max(n - 1, 0).bit_length())
+    buffer = _ARANGE_BUFFERS.get((stream_key, capacity))
+    if buffer is not None:
+        t = _ARANGES[key] = buffer[:n]
+        return t
+    buffer = torch.arange(capacity, dtype=_I32, device=device)
+    if device.type == "xpu":
+        with torch.xpu.device(device):
             capturing = _is_capturing()
-        if not capturing:
-            _ARANGES[key] = t
+    else:
+        capturing = _is_capturing()
+    t = buffer[:n]
+    if not capturing:
+        _ARANGE_BUFFERS[(stream_key, capacity)] = buffer
+        _ARANGES[key] = t
     return t
 
 

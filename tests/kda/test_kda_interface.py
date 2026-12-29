@@ -375,23 +375,38 @@ def test_invalid_inputs(launches, case):
 
 
 def test_packed_cu_seqlens_cache(monkeypatch):
-    """The packed decode reuses one ``arange`` per stream and size, but never
-    keeps one made while a graph is captured (it is only filled on
+    """The packed decode reads ``arange(n)`` as a view of one shared buffer
+    per stream and power-of-two capacity, never replaced once made, and
+    keeps no buffer made while a graph is captured (it is only filled on
     replay)."""
     stream = ["a"]
     monkeypatch.setattr(kda, "_ARANGES", {})
+    monkeypatch.setattr(kda, "_ARANGE_BUFFERS", {})
     monkeypatch.setattr(kda, "_is_capturing", lambda: False)
     monkeypatch.setattr(kda, "_current_stream", lambda index: stream[0])
     cpu = torch.device("cpu")
     first = kda._arange_int32(5, cpu)
     assert kda._arange_int32(5, cpu) is first
     assert first.tolist() == list(range(5))
+    # Every size up to 64 shares one buffer; 65..128 the next one.
+    shared = kda._arange_int32(64, cpu)
+    assert shared.data_ptr() == first.data_ptr()
+    assert shared.tolist() == list(range(64))
+    larger = kda._arange_int32(100, cpu)
+    assert larger.tolist() == list(range(100))
+    assert larger.data_ptr() != first.data_ptr()
+    assert kda._arange_int32(65, cpu).data_ptr() == larger.data_ptr()
     stream[0] = "b"
     other = kda._arange_int32(5, cpu)
-    assert other is not first and other.tolist() == list(range(5))
+    assert other.data_ptr() != first.data_ptr()
+    assert other.tolist() == list(range(5))
     monkeypatch.setattr(kda, "_is_capturing", lambda: True)
-    assert kda._arange_int32(7, cpu) is not kda._arange_int32(7, cpu)
-    assert sorted(kda._ARANGES) == [("a", 5), ("b", 5)]
+    captured = kda._arange_int32(300, cpu)
+    assert captured.tolist() == list(range(300))
+    assert kda._arange_int32(300, cpu).data_ptr() != captured.data_ptr()
+    assert sorted(kda._ARANGE_BUFFERS) == [("a", 64), ("a", 128), ("b", 64)]
+    # The buffers in use were not replaced.
+    assert kda._ARANGE_BUFFERS[("a", 64)].data_ptr() == first.data_ptr()
 
 
 # Malformed arguments only the ops reject: they validate everything before
@@ -846,12 +861,14 @@ def test_packed_decode_in_a_graph(ref, monkeypatch, cached):
     """Captured with bounds made during the capture or cached before it."""
     from tests.utils import run_with_xpu_graph
     monkeypatch.setattr(kda, "_ARANGES", {})
+    monkeypatch.setattr(kda, "_ARANGE_BUFFERS", {})
     B = 5
     args, ref_out, ref_state = _packed_decode_case(ref, B, seed=3)
 
     def run(mixed_qkv, raw_g, raw_beta, indices):
         if not cached and torch.xpu.is_current_stream_capturing():
             kda._ARANGES.clear()
+            kda._ARANGE_BUFFERS.clear()
         return kda.fused_recurrent_kda_packed_decode(mixed_qkv, raw_g,
                                                      raw_beta, *args[3:6],
                                                      state, indices)[0]
@@ -860,6 +877,7 @@ def test_packed_decode_in_a_graph(ref, monkeypatch, cached):
     out = run_with_xpu_graph(run, [args[0], args[1], args[2], args[7]],
                              restore=[state])
     assert bool(kda._ARANGES) == cached
+    assert bool(kda._ARANGE_BUFFERS) == cached
     torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
     torch.testing.assert_close(state, ref_state, atol=6e-2, rtol=6e-2)
 
