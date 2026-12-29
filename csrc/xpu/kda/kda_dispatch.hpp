@@ -87,9 +87,11 @@ inline bool flash_prefill_supported(
   if (!use_qk_l2norm) {
     return false;
   }
-  // A contiguous copy can fix pitch, but cannot reduce the 24-bit
-  // block-2D surface height (encoded as tokens - 1).
-  if (shape.tokens > (int64_t{1} << 24)) {
+  // A contiguous copy can fix a pitch, but neither reduce the 24-bit
+  // block-2D surface height (encoded as tokens - 1) nor bring its own pitch,
+  // heads * dim bf16 values, under the 24-bit limit.
+  if (shape.tokens > (int64_t{1} << 24) ||
+      shape.heads * shape.dim * 2 > (int64_t{1} << 24)) {
     return false;
   }
   static thread_local std::unordered_map<int, bool> bmg;
