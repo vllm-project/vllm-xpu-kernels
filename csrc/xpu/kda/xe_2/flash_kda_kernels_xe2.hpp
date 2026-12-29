@@ -7,6 +7,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -581,6 +582,11 @@ inline float fast_softplus(float x) {
 
 // Log2-domain gate step of channel 16 e + lane. Bounds in [-5, 0):
 // lb2 * sigmoid(a * (x + b)) = lb2 / (1 + 2^z), z = -a * log2(e) * (x + b).
+// For exp(A_log) above FLT_MAX / log2(e) (A_log > ~88.4) that coefficient
+// overflows, and a zero logit would make z = inf * 0 = NaN. It is clamped to
+// -FLT_MAX instead: for |x + b| > 1e-37 the sigmoid is saturated to fp32
+// precision either way, and a zero logit gives lb / 2. A per-head constant,
+// so other heads keep their bits and nothing changes per element.
 // The checked gates (`Floor`) evaluate lb * sigmoid(a * (x + b)) or
 // -a * softplus(x + b) in nats, apply `unbounded_step_floor`, and only then
 // convert to log2, so neither a finite exp(A_log) nor a finite bound
@@ -597,7 +603,11 @@ struct GateStep {
 
   GateStep(const Params& p, int head, int lane) {
     a = sycl::exp(p.a_log[head]);
-    coef = -a * log2e;
+    // A comparison rather than isinf(-a * log2e), which fast math folds to
+    // false (and it may reassociate a later product back into the overflow).
+    coef = a > std::numeric_limits<float>::max() / log2e
+               ? -std::numeric_limits<float>::max()
+               : -a * log2e;
     lb2 = p.lower_bound_log2;
     lb = p.lower_bound;
 #pragma unroll
