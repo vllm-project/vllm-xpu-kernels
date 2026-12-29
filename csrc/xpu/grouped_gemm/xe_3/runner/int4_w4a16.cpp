@@ -16,7 +16,9 @@ void launch(
     const at::Tensor& counts,
     int64_t n,
     int64_t k,
-    int64_t experts) {
+    int64_t experts,
+    const std::optional<at::Tensor>& expert_plan,
+    bool expert_plan_ready) {
   auto* x = static_cast<const T*>(a.data_ptr());
   auto* w = b.data_ptr<int8_t>();
   auto* s = static_cast<const T*>(scales.data_ptr());
@@ -29,6 +31,39 @@ void launch(
   // device-resident counts for graph capture.
   const int64_t m = a.size(0);
   const int64_t tiles = (m + (Tile - 1) * experts) / Tile;
+  // Each tile has one (expert, first row, valid rows) record shared by
+  // all N columns. A standalone GEMM builds its own plan on this stream.
+  const auto plan =
+      expert_plan ? *expert_plan
+                  : at::empty({tiles, 3}, counts.options().dtype(at::kLong));
+  TORCH_CHECK(
+      plan.device() == a.device() && plan.scalar_type() == at::kLong &&
+          plan.is_contiguous() && plan.dim() == 2 && plan.size(0) == tiles &&
+          plan.size(1) == 3,
+      "W4A16 expert_plan must be contiguous int64 [tiles, 3] on A's device");
+  auto* records = plan.data_ptr<int64_t>();
+  if (!expert_plan || !expert_plan_ready) {
+    queue.parallel_for(sycl::range<1>(tiles), [=](sycl::id<1> id) {
+      auto* record = records + 3 * id[0];
+      int64_t tile = id[0], row = 0;
+      for (int64_t e = 0; e < experts && row < m; ++e) {
+        const int64_t count = rows[e];
+        if (count < 0) break;
+        const int64_t blocks = (count + Tile - 1) / Tile;
+        if (tile < blocks) {
+          record[0] = e;
+          record[1] = row + tile * Tile;
+          record[2] = sycl::min(int64_t(Tile), count - tile * Tile);
+          return;
+        }
+        row += count;
+        tile -= blocks;
+      }
+      // Overwrite unused tiles too, including on graph replay.
+      record[0] = -1;
+      record[1] = record[2] = 0;
+    });
+  }
   queue.parallel_for(
       sycl::nd_range<1>(tiles * n * 16, 128),
       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
@@ -36,24 +71,11 @@ void launch(
         const int lane = sg.get_local_linear_id();
         const int64_t idx =
             item.get_group_linear_id() * 8 + sg.get_group_linear_id();
-        int64_t tile = idx / n;
-        int64_t row = 0, e = 0;
-        int valid = 0;
-        for (; e < experts; ++e) {
-          const int count = rows[e];
-          if (count < 0) return;
-          const int64_t blocks = (int64_t(count) + Tile - 1) / Tile;
-          if (tile < blocks) {
-            row += tile * Tile;
-            valid = sycl::min(int64_t(Tile), count - tile * Tile);
-            break;
-          }
-          row += count;
-          tile -= blocks;
-        }
-        // Bound both A and D on device. EP may leave trailing rows unused.
-        if (e == experts || row >= m) return;
-        valid = sycl::min(int64_t(valid), m - row);
+        const auto* record = records + 3 * (idx / n);
+        const int64_t e = record[0], row = record[1];
+        // Bound A, B and D even when a caller supplies a malformed plan.
+        if (e < 0 || e >= experts || row < 0 || row >= m) return;
+        const int64_t valid = sycl::min(record[2], m - row);
         const int64_t col = idx % n;
         const int64_t channel = e * n + col;
         float acc[Tile] = {};
@@ -98,7 +120,9 @@ at::Tensor run_w4a16(
     const at::Tensor& counts,
     int64_t n,
     int64_t k,
-    int64_t experts) {
+    int64_t experts,
+    const std::optional<at::Tensor>& expert_plan,
+    bool expert_plan_ready) {
   TORCH_CHECK(
       a.is_xpu() &&
           (a.scalar_type() == at::kBFloat16 || a.scalar_type() == at::kHalf),
@@ -138,9 +162,31 @@ at::Tensor run_w4a16(
   if (!d.numel()) return d;
   auto run = [&]<typename T>() {
     if (a.size(0) >= 4 * experts)
-      launch<T, 8>(a, b, scales, bias, d, counts, n, k, experts);
+      launch<T, 8>(
+          a,
+          b,
+          scales,
+          bias,
+          d,
+          counts,
+          n,
+          k,
+          experts,
+          expert_plan,
+          expert_plan_ready);
     else
-      launch<T, 1>(a, b, scales, bias, d, counts, n, k, experts);
+      launch<T, 1>(
+          a,
+          b,
+          scales,
+          bias,
+          d,
+          counts,
+          n,
+          k,
+          experts,
+          expert_plan,
+          expert_plan_ready);
   };
   if (type == at::kHalf)
     run.template operator()<sycl::half>();

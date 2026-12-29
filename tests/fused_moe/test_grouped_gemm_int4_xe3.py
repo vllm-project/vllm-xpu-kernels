@@ -138,3 +138,37 @@ def test_int4_xe3_fused_moe():
             down = (ref2[expert] @ act.float()).to(dtype)
             ref[i] += weights[i, j] * down.float()
     torch.testing.assert_close(out.cpu().float(), ref, rtol=0.02, atol=0.01)
+
+
+@pytest.mark.parametrize("m,tiles", [(4, 4), (16, 5)])
+def test_int4_xe3_shared_plan(m, tiles):
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    a = torch.ones(m, 32, device="xpu", dtype=torch.bfloat16)
+    b = torch.arange(1, 5, device="xpu", dtype=torch.int8)
+    b = (b * 17).view(4, 1, 1).expand(4, 8, 16).contiguous()
+    scales = a.new_ones((4, 8, 1))
+    plan = torch.empty((tiles, 3), device="xpu", dtype=torch.int64)
+    first = a.new_empty((m, 8))
+    second = torch.empty_like(first)
+    rows = torch.tensor([m - 1, 0, 0, 1], device="xpu", dtype=torch.int32)
+
+    def run():
+        first.fill_(-1)
+        second.fill_(-1)
+        torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+            a, None, b, scales, None, first, rows, 8, 32, 4, expert_plan=plan)
+        torch.ops._xpu_C.cutlass_grouped_gemm_w2_interface(
+            a, None, b, scales, None, second, rows, 8, 32, 4,
+            expert_plan=plan, expert_plan_ready=True)
+
+    run()
+    expected = [[32] * 8] * (m - 1) + [[128] * 8]
+    assert first.cpu().tolist() == second.cpu().tolist() == expected
+
+    # Reusing the allocation must invalidate tiles left over from the last run.
+    rows.copy_(rows.new_tensor([0, 0, 1, 0]))
+    run()
+    expected = [[96] * 8] + [[-1] * 8] * (m - 1)
+    assert first.cpu().tolist() == second.cpu().tolist() == expected
+    assert plan[1:, 0].cpu().tolist() == [-1] * (tiles - 1)

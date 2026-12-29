@@ -71,7 +71,9 @@ torch::Tensor cutlass_grouped_gemm_xe3(
         rows_per_expert,
         N,
         K,
-        num_experts);
+        num_experts,
+        expert_plan,
+        expert_plan_ready);
   }
   auto ptr_bias_ = ptr_bias;
   if (ptr_bias.has_value()) {

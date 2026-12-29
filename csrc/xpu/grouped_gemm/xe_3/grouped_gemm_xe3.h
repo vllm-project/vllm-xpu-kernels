@@ -57,5 +57,7 @@ at::Tensor run_w4a16(
     const at::Tensor& counts,
     int64_t n,
     int64_t k,
-    int64_t experts);
+    int64_t experts,
+    const std::optional<at::Tensor>& expert_plan,
+    bool expert_plan_ready);
 }  // namespace gpu::cutlass_kernel::grouped_gemm

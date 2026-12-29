@@ -961,6 +961,7 @@ class XpuFusedMoe:
         num_tokens,
         gemm2_act_scale=None,
         expert_plan=None,
+        expert_plan_ready=False,
     ):
         gemm_hidden_size = output.shape[-1]
         torch.ops._xpu_C.cutlass_grouped_gemm_w2_interface(
@@ -977,7 +978,8 @@ class XpuFusedMoe:
             scheduler=self.scheduler,
             num_tokens=num_tokens,
             b_prepacked=self.b_prepacked,
-            expert_plan=expert_plan)
+            expert_plan=expert_plan,
+            expert_plan_ready=expert_plan_ready)
 
     def apply_experts(
         self,
@@ -1042,6 +1044,16 @@ class XpuFusedMoe:
             expert_plan = torch.empty((4 * (self.num_experts + 1), ),
                                       dtype=torch.int32,
                                       device=remapped_hidden_states.device)
+
+        # INT4 uses a tile map distinct from the MXFP4 decode plan. Both
+        # projections have the same routed rows and tile height.
+        share_int4_plan = recipe == "int4" and not self._uses_xe2
+        if share_int4_plan:
+            tile = 8 if num_moe_inputs >= 4 * self.num_experts else 1
+            tiles = (num_moe_inputs + (tile - 1) * self.num_experts) // tile
+            expert_plan = torch.empty((tiles, 3), dtype=torch.int64,
+                                      device=remapped_hidden_states.device)
+            plan_from_remap = False
 
         # The grouped-GEMM writes ptr_D as its policy ElementOutput, so the
         # scratch buffers must match that dtype rather than the caller's
@@ -1212,6 +1224,7 @@ class XpuFusedMoe:
             num_tokens=num_tokens,
             gemm2_act_scale=gemm2_act_scale,
             expert_plan=expert_plan,
+            expert_plan_ready=share_int4_plan,
         )
 
         if output_hook is not None:

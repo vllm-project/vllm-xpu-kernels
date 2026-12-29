@@ -569,3 +569,21 @@ def test_apply_experts_rejects_mismatched_prepacked_recipe():
     rows = torch.tensor([2, 2], dtype=torch.int32)
     with pytest.raises(ValueError, match="prepacked for mxfp4"):
         moe.apply_experts(out, x_fp8, rows, num_tokens=2, a1q_scale=a1_scale)
+
+
+@pytest.mark.parametrize("m,tiles", [(15, 15), (16, 5)])
+def test_int4_shares_tile_plan_between_projections(monkeypatch, m, tiles):
+    moe = _make_moe(recipe="int4", num_experts=4)
+    first, second = MagicMock(), MagicMock()
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_interface",
+                        first, raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_w2_interface",
+                        second, raising=False)
+    x = torch.ones(m, 32, dtype=torch.bfloat16)
+    rows = torch.tensor([0, m, 0, 0], dtype=torch.int32)
+    moe.apply_experts(torch.empty_like(x), x, rows, num_tokens=m)
+    plan = first.call_args.kwargs["expert_plan"]
+    assert plan.shape == (tiles, 3) and plan.dtype == torch.int64
+    assert first.call_args.kwargs["expert_plan_ready"] is False
+    assert second.call_args.kwargs["expert_plan"] is plan
+    assert second.call_args.kwargs["expert_plan_ready"] is True
