@@ -58,6 +58,19 @@ inline PrefillBackend prefill_backend() {
 constexpr int64_t flash_min_avg_seqlen = 8;
 constexpr int64_t flash_checked_min_avg_seqlen = 12;
 
+// A step that mixes prompts with decodes reaches the prefill as one call,
+// its decodes as 1-token sequences, so the average can sit far below the
+// thresholds above while a prompt keeps the token-serial kernel walking
+// hundreds of tokens in a row. Such a call still takes FlashKDA when it
+// carries at least 64 tokens beyond one per sequence and averages 3 tokens
+// per sequence. On B70 that is up to 4x faster with a prompt in the call, for
+// every gate. It costs up to 15 % where the state traffic both backends share
+// dominates, and up to 60 us on calls of short sequences only. Below 3 the
+// call is mostly decodes and short tails, whose 16-token tiles FlashKDA would
+// leave nearly empty.
+constexpr int64_t flash_mixed_min_extra_tokens = 64;
+constexpr int64_t flash_mixed_min_avg_seqlen = 3;
+
 // Gates other than a bound in [-5, 0) go through FlashKDA's range check,
 // exact intra-tile kernel and precise state products.
 inline bool flash_checked_gate(float lower_bound) {
@@ -123,10 +136,13 @@ inline bool use_flash_prefill(
   if (backend == PrefillBackend::Serial || !supported) {
     return false;
   }
+  // Host values only: per-sequence lengths would need a device sync.
+  const int64_t avg = shape.tokens / num_seqs;
   return backend == PrefillBackend::Flash ||
-         shape.tokens / num_seqs >= (flash_checked_gate(lower_bound)
-                                         ? flash_checked_min_avg_seqlen
-                                         : flash_min_avg_seqlen);
+         avg >= (flash_checked_gate(lower_bound) ? flash_checked_min_avg_seqlen
+                                                 : flash_min_avg_seqlen) ||
+         (shape.tokens - num_seqs >= flash_mixed_min_extra_tokens &&
+          avg >= flash_mixed_min_avg_seqlen);
 #endif
 }
 

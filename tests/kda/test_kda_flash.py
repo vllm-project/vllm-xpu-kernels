@@ -91,6 +91,12 @@ CASES = {
     "steep_bound": dict(lens=(300, 77), lb=-5.5, gate_shift=20.0,
                         offsets=(256, 64)),
     "steep_bound_mild": dict(lens=(200, 37), lb=-40.0, offsets=(128, 0)),
+    # A vLLM step mixing a prompt with decodes: one call, 1-token decodes.
+    "prompt_and_decodes": dict(lens=(1, ) * 40 + (800, ) + (1, ) * 40,
+                               offsets=(0, ) * 40 + (768, ) + (0, ) * 40),
+    "softplus_prompt_and_decodes": dict(
+        lens=(1, ) * 40 + (800, ) + (1, ) * 40, lb=None,
+        offsets=(0, ) * 40 + (768, ) + (0, ) * 40),
 }
 
 # Long enough to span two workspace segments (512 MiB, 808 tiles at 48 heads
@@ -354,6 +360,40 @@ def test_auto_backend_selection(_require_flash_build, lower_bound):
     t = _build(dict(lens=(300, 200), offsets=(256, 64)), 0)
     names = _kernels(lambda: _call(t, lower_bound))
     assert any(FLASH_KERNEL in n for n in names)
+    ref_out, ref_final, _ = ref_prefill(t["q"], t["k"], t["v"], t["raw_g"],
+                                        t["raw_beta"], t["A_log"],
+                                        t["dt_bias"], t["scale"], lower_bound,
+                                        True, t["cu"], t["initial"], None)
+    torch.testing.assert_close(t["out"][0].float(), ref_out, atol=6e-2,
+                               rtol=6e-2)
+    torch.testing.assert_close(t["final"].float(), ref_final, atol=6e-2,
+                               rtol=6e-2)
+
+
+@requires_flash
+@pytest.mark.skipif(not _auto_backend(), reason="needs the auto backend")
+@pytest.mark.parametrize("lower_bound", [-5.0, None])
+@pytest.mark.parametrize(
+    "lens, flash",
+    [
+        # A prompt among decodes averages below the thresholds.
+        ((1, ) * 40 + (800, ) + (1, ) * 40, True),
+        # Fewer than 64 tokens beyond one per sequence.
+        ((1, ) * 64 + (60, ), False),
+        # Mostly decodes: below 3 tokens per sequence.
+        ((1, ) * 200 + (300, ), False),
+        ((2, ) * 64, False),
+    ])
+@torch.inference_mode()
+def test_auto_backend_selection_mixed(_require_flash_build, lens, flash,
+                                      lower_bound):
+    """Steps mixing prompts with decodes take FlashKDA from 64 tokens beyond
+    one per sequence and 3 tokens per sequence on average."""
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+    from tests.kda.test_kda import ref_prefill
+    t = _build(dict(lens=lens), 0)
+    names = _kernels(lambda: _call(t, lower_bound))
+    assert any(FLASH_KERNEL in n for n in names) == flash
     ref_out, ref_final, _ = ref_prefill(t["q"], t["k"], t["v"], t["raw_g"],
                                         t["raw_beta"], t["A_log"],
                                         t["dt_bias"], t["scale"], lower_bound,
