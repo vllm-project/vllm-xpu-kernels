@@ -442,6 +442,77 @@ def test_index_dtype_is_checked(ref):
     _assert_untouched(args)
 
 
+def _non_dense_q_in_out(a):
+    """q with transposed heads (densified by the wrapper) inside out."""
+    T = a["out"].shape[1]
+    a["q"] = a["out"].view(1, T, D, H).transpose(2, 3)
+
+
+def _initial_in_checkpoint(a):
+    """A transposed (densified) initial state inside checkpoint_state."""
+    a["checkpoint_state"] = torch.full((1, H, D, D), SENTINEL, device="xpu")
+    a["checkpoint_offsets"] = torch.zeros(1, dtype=torch.int32, device="xpu")
+    a["initial_state"] = a["checkpoint_state"].transpose(-1, -2)
+
+
+def _int64_cu_seqlens_in_out(a):
+    """int64 cu_seqlens (narrowed to int32 by the wrapper) inside out."""
+    cu = a["out"].view(-1)[:8].view(torch.int64)
+    cu.copy_(a["cu_seqlens"])
+    a["cu_seqlens"] = cu
+
+
+def _mixed_qkv_in_out(a):
+    """Packed rows with an element stride of 2 (densified) around out."""
+    B, width = a["mixed_qkv"].shape
+    buf = torch.full((B * width * 2, ), SENTINEL, dtype=a["out"].dtype,
+                     device="xpu")
+    a["mixed_qkv"] = buf.view(B, width * 2)[:, ::2]
+    a["out"] = buf[:a["out"].numel()].view(a["out"].shape)
+
+
+# Inputs the wrapper converts (dtype or layout) that overlap a written
+# tensor: the copy would hide the overlap from the op, so the wrapper rejects
+# them with the op's error before converting or writing anything.
+HIDDEN_ALIASES = {
+    "g_bias_in_out": ("chunk_kda_with_fused_gate", "out must not overlap "
+                      "dt_bias", lambda a: a.update(
+                          g_bias=a["out"].view(-1)[:H * D])),
+    "q_in_out": ("chunk_kda_with_fused_gate", "out must not overlap q",
+                 _non_dense_q_in_out),
+    "cu_seqlens_in_out": ("chunk_kda_with_fused_gate", "out must not overlap "
+                          "cu_seqlens", _int64_cu_seqlens_in_out),
+    "initial_in_checkpoint": ("chunk_kda_with_fused_gate",
+                              "checkpoint_state must not overlap "
+                              "initial_state", _initial_in_checkpoint),
+    "A_log_in_state": ("fused_recurrent_kda", "state must not overlap A_log",
+                       lambda a: a.update(A_log=a["initial_state"].view(-1)
+                                          [:2 * H:2])),
+    "indices_in_state": ("fused_recurrent_kda", "state must not overlap "
+                         "ssm_state_indices", lambda a: a.update(
+                             ssm_state_indices=a["initial_state"].view(-1)
+                             [:6].view(torch.int64))),
+    "beta_in_out": ("fused_recurrent_kda", "out must not overlap q",
+                    lambda a: a.update(raw_beta=a["out"][..., 0])),
+    "mixed_qkv_in_out": ("fused_recurrent_kda_packed_decode",
+                         "out must not overlap q", _mixed_qkv_in_out),
+}
+
+
+@pytest.mark.parametrize("case", list(HIDDEN_ALIASES))
+def test_converted_inputs_keep_overlap_checks(ref, case):
+    name, message, edit = HIDDEN_ALIASES[case]
+    args = ENTRIES[name](device="xpu")
+    edit(args)
+    before = {n: t.clone() for n, t in args.items()
+              if isinstance(t, torch.Tensor)}
+    with pytest.raises(RuntimeError, match=message) as e:
+        getattr(kda, name)(**args)
+    assert not isinstance(e.value, KDAUnsupportedError)
+    for n, t in before.items():
+        assert torch.equal(args[n], t), f"{n} was written"
+
+
 # ---------------------------------------------------------------------------
 # Numerics and in-place updates on the device
 # ---------------------------------------------------------------------------

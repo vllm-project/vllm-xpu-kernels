@@ -11,7 +11,10 @@ Inputs those functions accept but the SYCL ops do not cover raise
 caller can hand the unchanged arguments to another implementation. These
 checks only classify inputs, plus a few cheap guards that raise ``ValueError``
 or ``TypeError``; the ops validate shapes, devices, strides and aliasing
-themselves before writing anything and raise ``RuntimeError`` otherwise.
+themselves before writing anything and raise ``RuntimeError`` otherwise. An
+input this module replaces by a converted copy (dtype, contiguity) is checked
+for overlap with the written tensors here first, with the ops' rules, so the
+copy cannot hide an aliasing the ops would reject.
 Everything here runs per call on the host, so it only reads tensor metadata
 and skips conversions that would be no-ops. Nothing synchronizes with the
 host.
@@ -256,23 +259,37 @@ def _not_a_tensor(op: str, e: AttributeError) -> TypeError:
 # ---------------------------------------------------------------------------
 
 
+def _heads_dense(x: torch.Tensor, D: int) -> bool:
+    s = x.stride()
+    return len(s) < 2 or (s[-1] == 1 and (x.shape[-2] == 1 or s[-2] == D))
+
+
 def _dense_heads(x: torch.Tensor, D: int) -> torch.Tensor:
     """Keep token-strided views; densify anything else."""
-    s = x.stride()
-    return (x if len(s) < 2 or (s[-1] == 1 and (x.shape[-2] == 1 or s[-2] == D))
-            else x.contiguous())
+    return x if _heads_dense(x, D) else x.contiguous()
+
+
+def _beta_dense(raw_beta: torch.Tensor) -> bool:
+    return (raw_beta.ndim < 1 or raw_beta.shape[-1] == 1
+            or raw_beta.stride(-1) == 1)
 
 
 def _dense_beta(raw_beta: torch.Tensor) -> torch.Tensor:
-    if raw_beta.ndim < 1 or raw_beta.shape[-1] == 1 or raw_beta.stride(-1) == 1:
-        return raw_beta
-    return raw_beta.contiguous()
+    return raw_beta if _beta_dense(raw_beta) else raw_beta.contiguous()
+
+
+def _is_f32(t: torch.Tensor) -> bool:
+    return t.dtype == _F32 and t.is_contiguous()
 
 
 def _f32(t: torch.Tensor) -> torch.Tensor:
     if t.dtype != _F32:
         t = t.to(_F32)
     return t if t.is_contiguous() else t.contiguous()
+
+
+def _is_int32(t: torch.Tensor) -> bool:
+    return t.dtype == _I32 and t.is_contiguous()
 
 
 def _int32(name: str, t: torch.Tensor) -> torch.Tensor:
@@ -284,6 +301,105 @@ def _int32(name: str, t: torch.Tensor) -> torch.Tensor:
         # index stays out of range and the ops treat it as padding.
         t = t.clamp(_I32_MIN, _I32_MAX).to(_I32)
     return t if t.is_contiguous() else t.contiguous()
+
+
+# The ops reject a written tensor that overlaps a read one, but only see the
+# tensors they are given: an input replaced by a converted copy here would
+# hide its overlap. So before converting anything, the originals of replaced
+# inputs are checked against the written tensors with the ops' own rules
+# (kda_validation.hpp) and messages, and nothing is written on a violation.
+# Inputs passed through unchanged are left to the ops.
+
+
+def _byte_span(t: torch.Tensor, skip_dim: int = -1) -> tuple[int, int]:
+    low = high = 0
+    for d, (n, st) in enumerate(zip(t.shape, t.stride())):
+        if d == skip_dim:
+            continue
+        extent = (n - 1) * st
+        if extent < 0:
+            low += extent
+        else:
+            high += extent
+    base, size = t.data_ptr(), t.element_size()
+    return base + low * size, base + (high + 1) * size
+
+
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    a0, a1 = _byte_span(a)
+    b0, b1 = _byte_span(b)
+    return a0 < b1 and b0 < a1
+
+
+def _rows_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """``_overlaps``, but token-major ``[1, T, ...]`` views sharing one byte
+    row stride are compared row by row (``rows_overlap`` in C++)."""
+    if not _overlaps(a, b):
+        return False
+    if (a.dim() < 2 or b.dim() < 2 or a.shape[0] != 1 or b.shape[0] != 1
+            or a.shape[1] != b.shape[1] or a.shape[1] < 2):
+        return True
+    stride = a.stride(1) * a.element_size()
+    if stride <= 0 or stride != b.stride(1) * b.element_size():
+        return True
+    a0, a1 = _byte_span(a, 1)
+    b0, b1 = _byte_span(b, 1)
+    len_a, len_b = a1 - a0, b1 - b0
+    if len_a > stride or len_b > stride:
+        return True
+    shift, last = b0 - a0, a.shape[1] - 1
+    for m in range((-shift - len_b) // stride, (len_a - shift) // stride + 1):
+        offset = shift + m * stride
+        if -last <= m <= last and -len_b < offset < len_a:
+            return True
+    return False
+
+
+def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return (a.data_ptr() == b.data_ptr() and a.dtype == b.dtype
+            and a.shape == b.shape and a.stride() == b.stride())
+
+
+_OUT_ROWS = ("q", "k", "v", "raw_g", "raw_beta")
+
+
+def _check_replaced(replaced: list, out: Optional[torch.Tensor],
+                    written: tuple) -> None:
+    """``replaced`` holds ``(name, original)`` of the inputs about to be
+    converted, ``out`` the caller's output (None when allocated here) and
+    ``written`` ``(name, tensor)`` of the other written tensors."""
+    for name, t in replaced:
+        if out is not None:
+            if name in _OUT_ROWS:
+                if (_rows_overlap(out, t)
+                        and not (name == "v" and _same_view(out, t))):
+                    raise RuntimeError(
+                        "out must not overlap q, k, raw_g or raw_beta, and "
+                        "may only alias v exactly")
+            elif _overlaps(out, t):
+                raise RuntimeError(f"out must not overlap {name}")
+        for wname, w in written:
+            if w is not None and _overlaps(w, t):
+                raise RuntimeError(f"{wname} must not overlap {name}")
+
+
+def _replaced_activations(K: int, raw_beta: torch.Tensor,
+                          A_log: torch.Tensor, dt_bias: Optional[torch.Tensor],
+                          **heads: torch.Tensor) -> list:
+    replaced = [(n, x) for n, x in heads.items() if not _heads_dense(x, K)]
+    if not _beta_dense(raw_beta):
+        replaced.append(("raw_beta", raw_beta))
+    if not _is_f32(A_log):
+        replaced.append(("A_log", A_log))
+    if dt_bias is not None and not _is_f32(dt_bias):
+        replaced.append(("dt_bias", dt_bias))
+    return replaced
+
+
+def _replaced_indices(*named) -> list:
+    return [(n, t) for n, t in named if t is not None and not _is_int32(t)]
 
 
 def _empty_out(v: torch.Tensor) -> torch.Tensor:
@@ -412,6 +528,16 @@ def chunk_kda_with_fused_gate(
     except AttributeError as e:
         raise _not_a_tensor(op, e) from e
 
+    replaced = _replaced_activations(K, raw_beta, A_log, g_bias, q=q, k=k,
+                                     v=v, raw_g=raw_g)
+    replaced += _replaced_indices(("cu_seqlens", cu_seqlens),
+                                  ("checkpoint_offsets", checkpoint_offsets))
+    if not initial_dense:
+        replaced.append(("initial_state", initial_state))
+    if replaced:
+        _check_replaced(replaced, out,
+                        (("checkpoint_state", checkpoint_state), ))
+
     cu_seqlens = _int32("cu_seqlens", cu_seqlens)
     if checkpoint_offsets is not None:
         checkpoint_offsets = _int32("checkpoint_offsets", checkpoint_offsets)
@@ -526,6 +652,14 @@ def fused_recurrent_kda(
     except AttributeError as e:
         raise _not_a_tensor(op, e) from e
 
+    replaced = _replaced_activations(K, raw_beta, A_log, dt_bias, q=q, k=k,
+                                     v=v, raw_g=raw_g)
+    replaced += _replaced_indices(("cu_seqlens", cu_seqlens),
+                                  ("ssm_state_indices", ssm_state_indices),
+                                  ("num_accepted_tokens", num_accepted_tokens))
+    if replaced:
+        _check_replaced(replaced, out, (("state", initial_state), ))
+
     cu_seqlens = _int32("cu_seqlens", cu_seqlens)
     ssm_state_indices = _int32("ssm_state_indices", ssm_state_indices)
     if num_accepted_tokens is not None:
@@ -585,6 +719,17 @@ def fused_recurrent_kda_packed_decode(
         _check_xpu(op, mixed_qkv)
     except AttributeError as e:
         raise _not_a_tensor(op, e) from e
+
+    # The token-strided q/k/v views of the packed rows are never densified,
+    # so only the packed rows themselves can be replaced.
+    replaced = _replaced_activations(K, raw_beta, A_log, dt_bias,
+                                     raw_g=raw_g)
+    replaced += _replaced_indices(("ssm_state_indices", state_indices))
+    if mixed_qkv.stride(-1) != 1:
+        replaced += zip(("q", "k", "v"),
+                        mixed_qkv.unflatten(1, (3, H, K))[None].unbind(2))
+    if replaced:
+        _check_replaced(replaced, out, (("state", initial_state), ))
 
     state_indices = _int32("state_indices", state_indices)
     if mixed_qkv.stride(-1) != 1:
