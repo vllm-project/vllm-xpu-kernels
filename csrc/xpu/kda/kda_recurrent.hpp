@@ -185,7 +185,12 @@ struct recurrent_kda_kernel {
     if constexpr (Mode != state_mode_prefill) {
       int column = 0;
       if (Mode == state_mode_spec && args.num_accepted_tokens != nullptr) {
-        column = sycl::max(args.num_accepted_tokens[seq], 1) - 1;
+        // A negative count marks padding, like a column past the row (the
+        // slot then reads as 0). vLLM never passes 0, which Triton would
+        // read from the column before the row; it resumes from column 0.
+        const int accepted = args.num_accepted_tokens[seq];
+        column =
+            accepted < 0 ? args.state_indices_cols : sycl::max(accepted, 1) - 1;
       }
       state_row =
           column < args.state_indices_cols

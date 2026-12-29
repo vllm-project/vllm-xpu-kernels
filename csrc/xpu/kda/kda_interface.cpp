@@ -36,8 +36,9 @@
 // Index tensors (`cu_seqlens`, `ssm_state_indices`, `num_accepted_tokens`,
 // `checkpoint_offsets`) are int32, as vLLM builds them. Their contents are
 // checked on the device, never on the host: sequence bounds are clamped to the
-// activations and made non-decreasing, and slots outside
-// the state pool or spec columns outside `ssm_state_indices` act as padding.
+// activations and made non-decreasing, and slots outside the state pool, spec
+// columns outside `ssm_state_indices` and negative `num_accepted_tokens` act
+// as padding (a count of 0 resumes from column 0, like 1).
 // Writable outputs must not overlap each other or any other argument, except
 // that `out` may be `v` itself and `final_state` may be `initial_state` itself.
 //

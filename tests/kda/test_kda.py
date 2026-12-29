@@ -91,8 +91,11 @@ def ref_recurrent(out, q, k, v, raw_g, raw_beta, A_log, dt_bias, scale,
             continue
         column = 0
         if num_accepted_tokens is not None:
-            column = max(int(num_accepted_tokens[n]) - 1, 0)
-        slot = int(indices[n, column] if spec else indices[n])
+            accepted = int(num_accepted_tokens[n])
+            # Negative counts are padding; 0 resumes from column 0.
+            column = max(accepted - 1, 0) if accepted >= 0 else None
+        slot = (0 if column is None else
+                int(indices[n, column] if spec else indices[n]))
         if slot <= 0:
             out[0, start] = 0
             continue
@@ -533,6 +536,36 @@ def test_kda_recurrent_ignores_out_of_range_metadata():
     torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
     torch.testing.assert_close(pool, ref_state, atol=6e-2, rtol=6e-2)
     torch.testing.assert_close(buffer[num_slots:], beyond, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_kda_recurrent_negative_accepted_tokens_are_padding():
+    """A negative `num_accepted_tokens` marks a padding sequence: its slots
+    are neither read nor written and its first output token is zero, like a
+    padding slot. 0 resumes from column 0, as 1 does."""
+    H, D, num_slots = 2, 64, 10
+    T = 9
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = _make(T, H, D,
+                                                     torch.bfloat16)
+    cu = torch.tensor([0, 3, 6, 9], dtype=torch.int32, device=DEVICE)
+    indices = torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]],
+                           dtype=torch.int32,
+                           device=DEVICE)
+    accepted = torch.tensor([2, -1, 0], dtype=torch.int32, device=DEVICE)
+    pool = torch.randn(num_slots, H, D, D, device=DEVICE) * 0.1
+    out = torch.full((1, T, H, D), 7.0, dtype=torch.bfloat16, device=DEVICE)
+    ref_state, ref_out = pool.clone(), out.clone()
+    torch.ops._xpu_C.kda_recurrent(out, q, k, v, raw_g, raw_beta, A_log,
+                                   dt_bias, D**-0.5, -5.0, True, pool, cu,
+                                   indices, accepted)
+    ref_recurrent(ref_out, q, k, v, raw_g, raw_beta, A_log, dt_bias, D**-0.5,
+                  -5.0, True, ref_state, cu.cpu(), indices.cpu(),
+                  accepted.cpu())
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(pool, ref_state, atol=6e-2, rtol=6e-2)
+    # The padding sequence left its slots alone and wrote only a zero row.
+    assert torch.equal(pool[4:7], ref_state[4:7])
+    assert (out[0, 3] == 0).all() and (out[0, 4:6] == 7.0).all()
 
 
 @pytest.mark.parametrize("cu", [
