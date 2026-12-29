@@ -274,6 +274,32 @@ def test_rms_norm_gated_in_place(operand):
     torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
 
 
+@pytest.mark.parametrize("operand", ["input", "gate"])
+@torch.inference_mode()
+def test_rms_norm_gated_in_place_on_strided_slice(operand):
+    """vLLM normalizes head-split slices of a row-strided projection in place
+    (`out` is exactly `input`, or `gate`): a non-contiguous `out` is written
+    through a dense temporary, and the rest of the projection row is left
+    alone."""
+    torch.manual_seed(0)
+    num_tokens, num_heads, head_dim = 33, 4, 128
+    hidden = num_heads * head_dim
+    fused = torch.randn(num_tokens, 3 * hidden, dtype=torch.bfloat16,
+                        device="xpu")
+    x = fused[:, :hidden].view(num_tokens, num_heads, head_dim)
+    gate = fused[:, hidden:2 * hidden].view(num_tokens, num_heads, head_dim)
+    weight = torch.randn(head_dim, dtype=torch.bfloat16, device="xpu")
+    expected = torch.empty(x.shape, dtype=x.dtype, device="xpu")
+    torch.ops._C.fused_rms_norm_gated(expected, x.clone(), gate.clone(),
+                                      weight, 1e-5, "sigmoid")
+    rest = fused[:, 2 * hidden:].clone()
+    out = x if operand == "input" else gate
+    assert not out.is_contiguous()
+    torch.ops._C.fused_rms_norm_gated(out, x, gate, weight, 1e-5, "sigmoid")
+    torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
+    assert torch.equal(fused[:, 2 * hidden:], rest)
+
+
 @torch.inference_mode()
 def test_rms_norm_gated_overlapping_out_is_copied_first():
     """A strided operand that overlaps `out` without being `out` is read from

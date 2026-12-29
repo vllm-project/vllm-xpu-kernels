@@ -470,8 +470,6 @@ void fused_rms_norm_gated(
       gate.scalar_type() == input.scalar_type() &&
           out.scalar_type() == input.scalar_type(),
       "fused_rms_norm_gated: input, gate and out must share a dtype");
-  TORCH_CHECK(
-      out.is_contiguous(), "fused_rms_norm_gated: out must be contiguous");
 
   vllm::GateActivation act;
   if (activation == "sigmoid") {
@@ -508,18 +506,24 @@ void fused_rms_norm_gated(
         if (input.numel() == 0) {
           return;
         }
+        // The kernel writes dense rows. Any other `out` (e.g. normalizing a
+        // row-strided projection slice in place, out = input) is written
+        // through a dense temporary that is copied back.
+        torch::Tensor dst = out.is_contiguous()
+                                ? out
+                                : torch::empty(out.sizes(), out.options());
         // `input` and `gate` are read in place as long as their last
         // dimension is dense and their rows fit a two-level `RowLayout`, which
         // covers the row-strided views vLLM slices out of its projections.
         // Anything else is materialized first. An operand whose bytes overlap
-        // `out` is only read in place when it is exactly `out` (each element
+        // `dst` is only read in place when it is exactly `dst` (each element
         // is read before the same work-item overwrites it, so `out` may be
         // normalized in place); any other overlap would race between rows and
         // is copied first.
-        auto as_rows = [&out](const torch::Tensor& t) {
+        auto as_rows = [&dst](const torch::Tensor& t) {
           const bool exact_alias =
-              t.data_ptr() == out.data_ptr() && t.strides() == out.strides();
-          if (!exact_alias && vllm::may_overlap(t, out)) {
+              t.data_ptr() == dst.data_ptr() && t.strides() == dst.strides();
+          if (!exact_alias && vllm::may_overlap(t, dst)) {
             return std::make_pair(
                 t.clone(at::MemoryFormat::Contiguous),
                 vllm::RowLayout{1, static_cast<int64_t>(t.size(-1)), 0});
@@ -539,10 +543,10 @@ void fused_rms_norm_gated(
         const vllm::RowLayout input_rows = input_view.second;
         const torch::Tensor& gate_c = gate_view.first;
         const vllm::RowLayout gate_rows = gate_view.second;
-        // Every row reads the whole weight, so a weight overlapping `out`
+        // Every row reads the whole weight, so a weight overlapping `dst`
         // could be overwritten by another row first; read it from a copy.
         if (has_weight && weight->numel() > 0 &&
-            vllm::may_overlap(*weight, out)) {
+            vllm::may_overlap(*weight, dst)) {
           weight = weight->clone();
         }
         const scalar_t* weight_ptr =
@@ -553,7 +557,7 @@ void fused_rms_norm_gated(
               scalar_t,
               decltype(weight_tag)::value,
               decltype(act_tag)::value>(
-              out, input_c, input_rows, gate_c, gate_rows, weight_ptr, epsilon);
+              dst, input_c, input_rows, gate_c, gate_rows, weight_ptr, epsilon);
         };
         auto dispatch_weight = [&](auto act_tag) {
           if (has_weight) {
@@ -566,6 +570,9 @@ void fused_rms_norm_gated(
           dispatch_weight(std::integral_constant<Act, Act::Sigmoid>{});
         } else {
           dispatch_weight(std::integral_constant<Act, Act::Swish>{});
+        }
+        if (!dst.is_same(out)) {
+          out.copy_(dst);
         }
       });
 }
