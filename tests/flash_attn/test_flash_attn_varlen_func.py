@@ -3746,6 +3746,52 @@ def test_sink_tokens_ignored_without_window(
     assert calls == [1]
 
 
+@pytest.mark.parametrize("query_lens", [[1, 5, 129], [1, 1, 1], [8, 8, 8]],
+                         ids=["prefill", "decode", "uniform_q8"])
+@pytest.mark.parametrize("block_size,page_stride", [(64, 80), (576, 12240)])
+@pytest.mark.parametrize("kv_heads", [1, 2])
+@pytest.mark.parametrize("causal", [False, True])
+@torch.inference_mode()
+def test_xe3p_interleaved_page_stride(query_lens, block_size, page_stride,
+                                      kv_heads, causal, monkeypatch):
+    import vllm_xpu_kernels.flash_attn_interface as fai
+
+    if not _is_xe3p():
+        pytest.skip("requires Xe3P attention")
+
+    def _no_fallback(*args, **kwargs):
+        raise AssertionError("unexpected fallback to PyTorch reference")
+
+    monkeypatch.setattr(fai, "_fallback_varlen_attn", _no_fallback)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(7)
+    kv_lens = [523, 37, 2011]
+    head_size = 128
+    dtype = torch.bfloat16
+    pages = (max(kv_lens) + block_size - 1) // block_size
+    count = len(kv_lens) * pages
+    table = torch.arange(count, 0, -1, dtype=torch.int32).view(-1, pages)
+    pool = torch.randn(count + 1, page_stride, kv_heads, 2 * head_size,
+                       dtype=dtype)
+    key, value = pool[:, :block_size].split(head_size, dim=-1)
+    query = torch.randn(sum(query_lens), 4 * kv_heads, head_size, dtype=dtype)
+    offsets = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        dim=0, dtype=torch.int32)
+    scale = head_size**-0.5
+    output = flash_attn_varlen_func(query, key, value, max(query_lens), offsets,
+                                    max(kv_lens), block_table=table,
+                                    seqused_k=torch.tensor(kv_lens,
+                                                          dtype=torch.int32),
+                                    softmax_scale=scale, causal=causal,
+                                    window_size=(-1, -1), s_aux=None)
+    expected = ref_paged_attn(query, key.contiguous(), value.contiguous(),
+                              query_lens, kv_lens, table, scale,
+                              window_size_left=-1, window_size_right=-1,
+                              casual=causal, dtype=dtype)
+    torch.testing.assert_close(output, expected, atol=2e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("block_size", NON_POW2_PAGE_SIZES)
 @pytest.mark.parametrize("is_casual,window_size", NON_POW2_PAGE_MASKS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16],
