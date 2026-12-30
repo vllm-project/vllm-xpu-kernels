@@ -58,9 +58,7 @@ torch::Tensor cutlass_grouped_gemm_xe3(
   // TODO(W8A16): Dispatch on the explicit weight format from both GEMM ops.
   // Reserve this path for packed INT4 and validate each format separately.
   if (ptr_B.scalar_type() == at::kChar) {
-    TORCH_CHECK(
-        ptr_B_scale && !b_prepacked,
-        "INT4 requires weight scales and no DPAS prepack");
+    TORCH_CHECK(ptr_B_scale, "INT4 requires weight scales");
     TORCH_CHECK(
         ptr_A_scale.has_value() == (ptr_A.scalar_type() == at::kFloat8_e4m3fn),
         "INT4 expects activation scales only for E4M3 inputs");
@@ -76,7 +74,8 @@ torch::Tensor cutlass_grouped_gemm_xe3(
         K,
         num_experts,
         expert_plan,
-        expert_plan_ready);
+        expert_plan_ready,
+        b_prepacked);
   }
   auto ptr_bias_ = ptr_bias;
   if (ptr_bias.has_value()) {

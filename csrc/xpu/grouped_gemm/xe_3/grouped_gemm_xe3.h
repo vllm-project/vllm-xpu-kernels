@@ -60,5 +60,6 @@ at::Tensor run_int4(
     int64_t k,
     int64_t experts,
     const std::optional<at::Tensor>& expert_plan,
-    bool expert_plan_ready);
+    bool expert_plan_ready,
+    bool b_prepacked);
 }  // namespace gpu::cutlass_kernel::grouped_gemm

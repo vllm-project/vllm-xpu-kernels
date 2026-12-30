@@ -70,6 +70,7 @@ def test_int4_xe3_rejects_invalid_recipe(invalid):
     scales = None if invalid == "no_scales" else a.view(1, 32, 1)
     a_scale = a.new_ones(1) if invalid == "quantized_a" else None
     error = ("activation scales" if invalid == "quantized_a" else
+             "INT4 prepack" if invalid == "prepacked" else
              "INT4 requires weight scales")
     with pytest.raises(RuntimeError, match=error):
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
@@ -106,7 +107,7 @@ def test_int4_xe3_count_bounds(counts, expected, fp8):
                                   for v in [-1] * 8 + expected + [-1] * 8]
 
 
-@pytest.mark.parametrize("tokens", [1, 3, 9])
+@pytest.mark.parametrize("tokens", [1, 3, 9, 16])
 def test_int4_xe3_fused_moe(tokens):
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
@@ -127,11 +128,15 @@ def test_int4_xe3_fused_moe(tokens):
     w2, s2, ref2 = checkpoint(hidden, inter)
     moe = XpuFusedMoe(w13, s13, None, w2, s2, None, 2, "silu", experts)
     moe.prepack_weights()
-    assert not moe._use_ref and not moe._uses_xe2
+    assert not moe._use_ref and not moe._uses_xe2 and moe.b_prepacked
     assert w13.dtype == w2.dtype == torch.int8
+    # A second wrapper must reuse both the packed weights and their scales.
+    moe = XpuFusedMoe(w13, s13, None, w2, s2, None, 2, "silu", experts)
+    assert moe.b_prepacked
+    moe.prepack_weights()
 
     # Skewed top-2 routing with one empty expert.
-    ids = torch.tensor([[0, 2], [3, 0], [0, 3]] * 3, dtype=torch.int32)[:tokens]
+    ids = torch.tensor([[0, 2], [3, 0], [0, 3]] * 6, dtype=torch.int32)[:tokens]
     weights = torch.tensor([[0.75, 0.25]] * len(ids))
     x = torch.randn(len(ids), hidden, dtype=dtype)
     out = torch.empty_like(x, device="xpu")
@@ -197,6 +202,8 @@ def test_int4_xe3_shared_plan(m, tiles, k):
 @pytest.mark.parametrize("n,k,group_size", [
     (8, 160, 32),
     (24, 256, 64),
+    (40, 256, 32),
+    (56, 256, 128),
     (48, 96, 32),
     (1408, 2816, 32),
     (2816, 704, 32),
@@ -209,15 +216,21 @@ def test_int4_xe3_tiles(dtype, n, k, group_size, fp8):
         pytest.skip("requires Xe3P")
     torch.manual_seed(42)
     # Include full and partial DPAS tiles, an empty expert and unused EP rows.
-    counts = {8: [0, 0, 1, 0], 24: [1, 0, 5, 2]}.get(n, [1, 0, 18, 35])
+    counts = {
+        8: [0, 0, 1, 0],
+        24: [1, 0, 5, 2],
+        40: [1, 0, 8, 9],
+        56: [0, 1, 8, 1],
+    }.get(n, [1, 0, 18, 35])
     rows = torch.tensor(counts, dtype=torch.int32, device="xpu")
     m = sum(counts)
-    a = torch.randn(m + 2, k, dtype=dtype)
+    capacity = m if m == 1 else m + 2
+    a = torch.randn(capacity, k, dtype=dtype)
     q = torch.randint(-8, 8, (4, n, k), dtype=torch.int8)
     packed = (q[..., ::2] & 15) | (q[..., 1::2] << 4)
     scales = torch.rand(4, n, k // group_size, dtype=dtype)
     bias = torch.randn(4, n, dtype=dtype)
-    out = torch.full((m + 2, n), -1, dtype=dtype, device="xpu")
+    out = torch.full((capacity, n), -1, dtype=dtype, device="xpu")
     x, sx = a.xpu(), None
     if fp8:
         from vllm_xpu_kernels.fused_moe_interface import (
@@ -270,3 +283,34 @@ def test_int4_fp8_rejects_invalid_input(invalid):
     with pytest.raises(RuntimeError, match="INT4"):
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
             a, s, b, out.new_ones((1, 16, 1)), None, out, rows, 16, 32, 1)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+@pytest.mark.parametrize("m", [1, 7, 26])
+def test_int4_fp8_prepack_matches_original(dtype, group_size, m):
+    from vllm_xpu_kernels.fused_moe_interface import (
+        _prepack_int4_fp8, _quant_int4_fp8_activation, implement_zp)
+
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    torch.manual_seed(92)
+    e, n, k = 4, 48, 384
+    checkpoint = torch.randint(256, (e, n, k // 2), dtype=torch.uint8,
+                               device="xpu")
+    scales = torch.rand(e, n, k // group_size, dtype=dtype, device="xpu")
+    bias = torch.randn(e, n, dtype=dtype, device="xpu")
+    a, sx = _quant_int4_fp8_activation(
+        torch.randn(m, k, dtype=dtype, device="xpu"))
+    counts = torch.tensor([m // 3, 0, m - m // 3, 0], dtype=torch.int32,
+                          device="xpu")
+    original = implement_zp(checkpoint).view(torch.int8)
+    packed, sw = _prepack_int4_fp8(checkpoint, scales)
+
+    def run(b, s, prepacked):
+        out = torch.empty(m, n, device="xpu", dtype=dtype)
+        torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+            a, sx, b, s, bias, out, counts, n, k, e, b_prepacked=prepacked)
+        return out
+
+    assert torch.equal(run(original, scales, False), run(packed, sw, True))

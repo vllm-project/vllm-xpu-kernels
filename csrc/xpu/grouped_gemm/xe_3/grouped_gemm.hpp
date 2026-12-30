@@ -60,7 +60,7 @@ inline int32_t* acquire_tile_counter(
 inline int64_t grouped_gemm_b_prepack_group(const std::string& dtype) {
   using grouped_gemm::greedy_b_prepack_group;
   using grouped_gemm::GreedyDtype;
-  // Signed pairs stay packed along K for either activation format.
+  // INT4 interleaves weights and scales in a separate prepack step.
   if (dtype == "int4" || dtype == "int4_fp8") return 0;
   if (dtype == "bf16") return greedy_b_prepack_group(GreedyDtype::BF16);
   if (dtype == "fp16") return greedy_b_prepack_group(GreedyDtype::FP16);
@@ -75,8 +75,8 @@ inline int64_t grouped_gemm_b_prepack_group(const std::string& dtype) {
       false,
       "unknown grouped GEMM dtype \"",
       dtype,
-      "\"; expected int4, int4_fp8, bf16, fp16, mxfp8, mxfp4, w4a8, fp8_tensor or "
-      "fp8_block");
+      "\"; expected int4, int4_fp8, bf16, fp16, mxfp8, mxfp4, w4a8, fp8_tensor "
+      "or fp8_block");
 }
 
 /* gemm2(group_A, w2, output, offset) */

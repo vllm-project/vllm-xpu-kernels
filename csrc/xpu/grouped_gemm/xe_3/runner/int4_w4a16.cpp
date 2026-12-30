@@ -14,7 +14,7 @@ inline uint8_t int4_to_e4m3(unsigned nibble) {
   return static_cast<uint8_t>(table >> (8 * (nibble & 7)));
 }
 
-template <typename T, int Tile, bool GroupSize32, bool SplitK>
+template <typename T, int Tile, bool GroupSize32, bool SplitK, bool Prepacked>
 void int4_fp8(
     sycl::queue& queue,
     const uint8_t* x,
@@ -39,7 +39,9 @@ void int4_fp8(
   // Split short row tiles across four subgroups. Each subgroup writes
   // its partial sums once, with the first subgroup reducing in registers.
   constexpr int parts = SplitK ? 4 : 1;
-  const int local = SplitK ? parts * 16 : (stride % 128 == 0 ? 128 : 16);
+  // Two subgroups per workgroup for dense, interleaved INT4 tiles.
+  constexpr int width = Prepacked ? 32 : 128;
+  const int local = SplitK ? parts * 16 : (stride % width == 0 ? width : 16);
   auto submit = [&](sycl::handler& cgh, auto partial) {
     cgh.parallel_for(
         sycl::nd_range<1>(tiles * stride * parts, local),
@@ -55,71 +57,87 @@ void int4_fp8(
           const int64_t valid = sycl::min(record[2], m - row);
           const int64_t col = idx % stride;
           const int64_t channel = e * n + sycl::min(col, n - 1);
-          float acc[Tile] = {};
-          for (int64_t g = part; g < groups; g += parts) {
-            typename Mma::BVector b;
-        // Permute K inside each 32-value group for both operands.
-        // VNNI lane l owns a contiguous eight-weight slice (l % 4).
+          auto compute = [&]<int Height>() {
+            float acc[Height] = {};
+            for (int64_t g = part; g < groups; g += parts) {
+              typename Mma::BVector b;
+          // Permute K inside each 32-value group for both operands.
+          // VNNI lane l owns a contiguous eight-weight slice (l % 4).
 #pragma unroll
-            for (int h = 0; h < 4; ++h) {
-              const int64_t src =
-                  e * n + sycl::min(col - lane + lane / 4 + 4 * h, n - 1);
-              uint32_t packed;
-              __builtin_memcpy(
-                  &packed,
-                  w + src * (k / 2) + g * 16 + (lane % 4) * 4,
-                  sizeof(packed));
+              for (int h = 0; h < 4; ++h) {
+                int64_t offset;
+                if constexpr (Prepacked) {
+                  // [E, N/16, K/32, 16, 16 bytes]. Each h reads 64 adjacent
+                  // bytes.
+                  offset = ((channel - lane) * groups + g * 16 + h * 4) * 16 +
+                           lane * 4;
+                } else {
+                  const int64_t src =
+                      e * n + sycl::min(col - lane + lane / 4 + 4 * h, n - 1);
+                  offset = src * (k / 2) + g * 16 + (lane % 4) * 4;
+                }
+                uint32_t packed;
+                __builtin_memcpy(&packed, w + offset, sizeof(packed));
 #pragma unroll
-              for (int j = 0; j < 8; ++j) {
-                const auto bits = int4_to_e4m3((packed >> (j * 4)) & 15);
-                b[4 * j + h] = sycl::bit_cast<Operand>(bits);
+                for (int j = 0; j < 8; ++j) {
+                  const auto bits = int4_to_e4m3((packed >> (j * 4)) & 15);
+                  b[4 * j + h] = sycl::bit_cast<Operand>(bits);
+                }
+              }
+              const int64_t wg = GroupSize32 ? g : g / groups_per_scale;
+              const float sw = scales
+                  [Prepacked
+                       ? ((channel - lane) * weight_groups + wg * 16 + lane)
+                       : channel * weight_groups + wg];
+              const float row_scale = activation_scales
+                  [(row + (lane < valid ? lane : 0)) * groups + g];
+#pragma unroll
+              for (int block = 0; block < Height / Rows; ++block) {
+                typename Mma::AVector a;
+#pragma unroll
+                for (int i = 0; i < Rows; ++i) {
+                  const int r = block * Rows + i;
+                  const int64_t offset = (row + (r < valid ? r : 0)) * k +
+                                         g * 32 + (lane % 4) * 8 + lane / 4;
+                  a[2 * i] = sycl::bit_cast<Operand>(x[offset]);
+                  a[2 * i + 1] = sycl::bit_cast<Operand>(x[offset + 4]);
+                }
+                typename Mma::DVector dot;
+                Mma::fma(dot, a, b);
+#pragma unroll
+                for (int i = 0; i < Rows; ++i) {
+                  const int r = block * Rows + i;
+                  const float sx = sycl::group_broadcast(sg, row_scale, r);
+                  acc[r] += dot[i] * (sx * sw);
+                }
               }
             }
-            const float sw = scales
-                [channel * weight_groups +
-                 (GroupSize32 ? g : g / groups_per_scale)];
-            const float row_scale = activation_scales
-                [(row + (lane < valid ? lane : 0)) * groups + g];
+            if constexpr (SplitK) {
+              if (part != 0) {
 #pragma unroll
-            for (int block = 0; block < Tile / Rows; ++block) {
-              typename Mma::AVector a;
-#pragma unroll
-              for (int i = 0; i < Rows; ++i) {
-                const int r = block * Rows + i;
-                const int64_t offset = (row + (r < valid ? r : 0)) * k +
-                                       g * 32 + (lane % 4) * 8 + lane / 4;
-                a[2 * i] = sycl::bit_cast<Operand>(x[offset]);
-                a[2 * i + 1] = sycl::bit_cast<Operand>(x[offset + 4]);
+                for (int r = 0; r < Height; ++r)
+                  partial[((part - 1) * Height + r) * 16 + lane] = acc[r];
               }
-              typename Mma::DVector dot;
-              Mma::fma(dot, a, b);
+              sycl::group_barrier(item.get_group());
+              if (part != 0) return;
+              for (int p = 0; p < parts - 1; ++p)
 #pragma unroll
-              for (int i = 0; i < Rows; ++i) {
-                const int r = block * Rows + i;
-                const float sx = sycl::group_broadcast(sg, row_scale, r);
-                acc[r] += dot[i] * (sx * sw);
-              }
+                for (int r = 0; r < Height; ++r)
+                  acc[r] += partial[(p * Height + r) * 16 + lane];
             }
+            if (col >= n) return;
+#pragma unroll
+            for (int r = 0; r < Height; ++r)
+              if (r < valid)
+                y[(row + r) * n + col] =
+                    T(acc[r] + (bias ? float(bias[channel]) : 0.f));
+          };
+          if constexpr (Tile == 16) {
+            // Decide per record on device. Hot experts retain 16-row weight
+            // reuse while short tails need only one 8-row DPAS block.
+            if (valid <= 8) return compute.template operator()<8>();
           }
-          if constexpr (SplitK) {
-            if (part != 0) {
-#pragma unroll
-              for (int r = 0; r < Tile; ++r)
-                partial[((part - 1) * Tile + r) * 16 + lane] = acc[r];
-            }
-            sycl::group_barrier(item.get_group());
-            if (part != 0) return;
-            for (int p = 0; p < parts - 1; ++p)
-#pragma unroll
-              for (int r = 0; r < Tile; ++r)
-                acc[r] += partial[(p * Tile + r) * 16 + lane];
-          }
-          if (col >= n) return;
-#pragma unroll
-          for (int r = 0; r < Tile; ++r)
-            if (r < valid)
-              y[(row + r) * n + col] =
-                  T(acc[r] + (bias ? float(bias[channel]) : 0.f));
+          compute.template operator()<Tile>();
         });
   };
   queue.submit([&](sycl::handler& cgh) {
@@ -232,7 +250,8 @@ void launch(
     int64_t k,
     int64_t experts,
     const std::optional<at::Tensor>& expert_plan,
-    bool expert_plan_ready) {
+    bool expert_plan_ready,
+    bool b_prepacked) {
   const auto* x = static_cast<const T*>(a.data_ptr());
   auto* w = b.data_ptr<int8_t>();
   auto* s = static_cast<const T*>(scales.data_ptr());
@@ -281,7 +300,9 @@ void launch(
   }
   if (a_scale) {
     auto run = [&]<bool SplitK>() {
-      int4_fp8<T, Tile, GroupSize32, SplitK>(
+      auto kernel = b_prepacked ? int4_fp8<T, Tile, GroupSize32, SplitK, true>
+                                : int4_fp8<T, Tile, GroupSize32, SplitK, false>;
+      kernel(
           queue,
           static_cast<const uint8_t*>(a.data_ptr()),
           a_scale->data_ptr<float>(),
@@ -297,7 +318,7 @@ void launch(
           experts,
           scales.size(2));
     };
-    if constexpr (Tile != 16)
+    if constexpr (Tile <= 4)
       if (k >= 128) return run.template operator()<true>();
     return run.template operator()<false>();
   }
@@ -365,7 +386,8 @@ at::Tensor run_int4(
     int64_t k,
     int64_t experts,
     const std::optional<at::Tensor>& expert_plan,
-    bool expert_plan_ready) {
+    bool expert_plan_ready,
+    bool b_prepacked) {
   const bool fp8 = a.scalar_type() == at::kFloat8_e4m3fn;
   const auto type = fp8 ? d.scalar_type() : a.scalar_type();
   TORCH_CHECK(
@@ -392,6 +414,9 @@ at::Tensor run_int4(
           a.dim() == 2,
       "INT4 requires 2D A, positive experts, N divisible by 8 and K divisible "
       "by 32");
+  TORCH_CHECK(
+      !b_prepacked || (fp8 && n % 16 == 0),
+      "INT4 prepack requires E4M3 activations and N divisible by 16");
   if (fp8) {
     TORCH_CHECK(a_scale, "INT4+FP8 requires activation scales");
     check(*a_scale, at::kFloat, {a.size(0), k / 32});
@@ -423,11 +448,15 @@ at::Tensor run_int4(
           k,
           experts,
           expert_plan,
-          expert_plan_ready);
+          expert_plan_ready,
+          b_prepacked);
     };
-    if (a.size(0) < experts)
+    // FP8 benefits from weight reuse even at half a row per expert.
+    // Use one 8-row DPAS block before switching to two for dense tiles.
+    const int64_t m = a.size(0);
+    if (m < (fp8 ? (experts + 1) / 2 : experts))
       submit.template operator()<1>();
-    else if (a.size(0) < 4 * experts)
+    else if (m < (fp8 ? 3 : 4) * experts)
       submit.template operator()<4>();
     else
       submit.template operator()<16>();

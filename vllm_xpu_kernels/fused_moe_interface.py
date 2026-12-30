@@ -255,6 +255,18 @@ _XE3_RECIPE_DTYPES = {
 }
 
 
+def _prepack_int4_fp8(weight, scales):
+    """Interleave 16 output channels per K group for Xe3 FP8 DPAS."""
+    e, n, half_k = weight.shape
+    # Each 32-weight slice occupies 16 bytes. Flipping the sign bit of
+    # both nibbles subtracts the checkpoint zero point (8) modulo 16.
+    blocks = weight.reshape(e, n // 16, 16, half_k // 16, 16).transpose(2, 3)
+    packed = torch.empty(blocks.shape, device=weight.device, dtype=torch.uint8)
+    torch.bitwise_xor(blocks, 0x88, out=packed)
+    sw = scales.reshape(e, n // 16, 16, -1).transpose(2, 3).contiguous()
+    return packed.view(torch.int8).view_as(weight), sw.view_as(scales)
+
+
 def _quant_int4_fp8_activation(x):
     """Quantize routed rows to E4M3 with one FP32 scale per 32 elements."""
     x = x.contiguous()
@@ -315,7 +327,8 @@ def _place_e2m1_for_e4m3(packed):
 
 def xe3_grouped_gemm_b_prepack_group(dtype: str) -> int:
     """K atoms per prepack group the Xe3 grouped GEMM expects for `dtype`'s
-    weights, 0 when it reads them unpacked."""
+    weights, 0 when no generic B register image is needed. Xe3 INT4 uses
+    a separate joint weight and scale layout in _prepack_int4_fp8."""
     return int(torch.ops._xpu_C.xe3_grouped_gemm_b_prepack_group(dtype))
 
 
@@ -655,7 +668,18 @@ class XpuFusedMoe:
         directly, so this is a no-op when ``self._use_ref`` is True.
         """
         if not self._use_ref and not hasattr(self.w13, "xpu_fused_moe"):
-            if self.recipe == "int4":
+            if (self.recipe == "int4" and not self._uses_xe2
+                    and self.w13.dtype == self.w2.dtype == torch.uint8
+                    and self.w13.shape[-1] % 16 == 0
+                    and self.inter_size % 32 == 0
+                    and self.w2.shape[-2] % 16 == 0):
+                # Pack the scales together with their corresponding weights.
+                self.w13.data, self.gemm1_wei_scales.data = _prepack_int4_fp8(
+                    self.w13, self.gemm1_wei_scales)
+                self.w2.data, self.gemm2_wei_scales.data = _prepack_int4_fp8(
+                    self.w2, self.gemm2_wei_scales)
+                self.w13.xpu_b_prepacked = True
+            elif self.recipe == "int4":
                 # change u4 to s4 to avoid zero point in gemm kernel
                 # The buffer must be int8: the grouped GEMM detects packed
                 # int4 weights via `B_dtype == at::kChar` (see
@@ -1061,18 +1085,6 @@ class XpuFusedMoe:
         # INT4 uses a tile map distinct from the MXFP4 decode plan. Both
         # projections have the same routed rows and tile height.
         share_int4_plan = recipe == "int4" and not self._uses_xe2
-        if share_int4_plan:
-            if num_moe_inputs < self.num_experts:
-                tile = 1
-            elif num_moe_inputs < 4 * self.num_experts:
-                tile = 4
-            else:
-                tile = 16
-            tiles = (num_moe_inputs + (tile - 1) * self.num_experts) // tile
-            expert_plan = torch.empty((tiles, 3), dtype=torch.int64,
-                                      device=remapped_hidden_states.device)
-            plan_from_remap = False
-
         # Keep the checkpoint recipe and high-precision activation function.
         # Quantize both GEMM inputs for decode and prefill.
         int4_fp8 = (share_int4_plan and not act_quant
@@ -1080,6 +1092,22 @@ class XpuFusedMoe:
                     and self.inter_size % 32 == 0
                     and remapped_hidden_states.dtype in (torch.bfloat16,
                                                          torch.float16))
+
+        if share_int4_plan:
+            # Match run_int4 for both projections, including supplied FP8 A.
+            fp8 = (int4_fp8 or
+                   remapped_hidden_states.dtype == torch.float8_e4m3fn)
+            experts = self.num_experts
+            if num_moe_inputs < ((experts + 1) // 2 if fp8 else experts):
+                tile = 1
+            elif num_moe_inputs < (3 if fp8 else 4) * experts:
+                tile = 4
+            else:
+                tile = 16
+            tiles = (num_moe_inputs + (tile - 1) * self.num_experts) // tile
+            expert_plan = torch.empty((tiles, 3), dtype=torch.int64,
+                                      device=remapped_hidden_states.device)
+            plan_from_remap = False
 
         # The grouped-GEMM writes ptr_D as its policy ElementOutput, so the
         # scratch buffers must match that dtype rather than the caller's
