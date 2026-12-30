@@ -580,6 +580,9 @@ def test_int4_shares_tile_plan_between_projections(monkeypatch, m, tiles):
                         first, raising=False)
     monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_w2_interface",
                         second, raising=False)
+    quant = MagicMock()
+    monkeypatch.setattr(torch.ops._C, "per_token_group_fp8_quant", quant,
+                        raising=False)
     x = torch.ones(m, 32, dtype=torch.bfloat16)
     rows = torch.tensor([0, m, 0, 0], dtype=torch.int32)
     moe.apply_experts(torch.empty_like(x), x, rows, num_tokens=m)
@@ -588,3 +591,9 @@ def test_int4_shares_tile_plan_between_projections(monkeypatch, m, tiles):
     assert first.call_args.kwargs["expert_plan_ready"] is False
     assert second.call_args.kwargs["expert_plan"] is plan
     assert second.call_args.kwargs["expert_plan_ready"] is True
+    assert quant.call_count == 2
+    for gemm in (first, second):
+        kw = gemm.call_args.kwargs
+        assert kw["ptr_A"].dtype == torch.float8_e4m3fn
+        assert kw["ptr_A_scale"].dtype == torch.float32
+        assert kw["ptr_A_scale"].shape == (m, kw["K"] // 32)

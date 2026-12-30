@@ -48,8 +48,9 @@ std::string cutlass_grouped_gemm_gate_up_supported();
 
 namespace gpu::cutlass_kernel::grouped_gemm {
 // Signed INT4 pairs along K. Bias and scales retain their expert dimension.
-at::Tensor run_w4a16(
+at::Tensor run_int4(
     const at::Tensor& a,
+    const std::optional<at::Tensor>& a_scale,
     const at::Tensor& b,
     const at::Tensor& scales,
     const std::optional<at::Tensor>& bias,

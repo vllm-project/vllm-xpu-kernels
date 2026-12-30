@@ -37,7 +37,7 @@ def test_int4_xe3_rejects_unpacked_weight():
     a = torch.ones(1, 32, dtype=torch.bfloat16, device="xpu")
     counts = torch.ones(1, dtype=torch.int32, device="xpu")
     b = torch.zeros(1, 32, 32, dtype=torch.int8, device="xpu")
-    with pytest.raises(RuntimeError, match="W4A16 expected contiguous"):
+    with pytest.raises(RuntimeError, match="INT4 expected contiguous"):
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
             a, None, b, a.view(1, 32, 1), None, torch.empty_like(a), counts,
             32, 32, 1)
@@ -69,7 +69,9 @@ def test_int4_xe3_rejects_invalid_recipe(invalid):
     b = torch.zeros(1, 32, 16, dtype=torch.int8, device="xpu")
     scales = None if invalid == "no_scales" else a.view(1, 32, 1)
     a_scale = a.new_ones(1) if invalid == "quantized_a" else None
-    with pytest.raises(RuntimeError, match="W4A16 requires weight scales"):
+    error = ("activation scales" if invalid == "quantized_a" else
+             "INT4 requires weight scales")
+    with pytest.raises(RuntimeError, match=error):
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
             a, a_scale, b, scales, None, torch.empty_like(a), counts, 32, 32,
             1, b_prepacked=invalid == "prepacked")
@@ -82,7 +84,8 @@ def test_int4_xe3_rejects_invalid_recipe(invalid):
     ([-1, 3], [-1] * 3),
     ([2, -1, 3], [32, 32, -1, -1]),
 ])
-def test_int4_xe3_count_bounds(counts, expected):
+@pytest.mark.parametrize("fp8", [False, True])
+def test_int4_xe3_count_bounds(counts, expected, fp8):
     if not torch.ops._xpu_C.is_xe3p_arch():
         pytest.skip("requires Xe3P")
     m, e = len(expected), len(counts)
@@ -92,14 +95,19 @@ def test_int4_xe3_count_bounds(counts, expected):
     b = torch.arange(1, e + 1, device="xpu", dtype=torch.int8)
     b = (b * 17).view(e, 1, 1).expand(e, 8, 16).contiguous()
     rows = torch.tensor(counts, device="xpu", dtype=torch.int32)
+    x, sx = a[8:-8], None
+    if fp8:
+        x = x.to(torch.float8_e4m3fn)
+        sx = torch.ones(m, 1, device="xpu")
     torch.ops._xpu_C.cutlass_grouped_gemm_interface(
-        a[8:-8], None, b, a.new_ones((e, 8, 1)), None, out[8:-8], rows, 8,
+        x, sx, b, a.new_ones((e, 8, 1)), None, out[8:-8], rows, 8,
         32, e)
     assert out.cpu().tolist() == [[v] * 8
                                   for v in [-1] * 8 + expected + [-1] * 8]
 
 
-def test_int4_xe3_fused_moe():
+@pytest.mark.parametrize("tokens", [1, 3, 9])
+def test_int4_xe3_fused_moe(tokens):
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
     if not torch.ops._xpu_C.is_xe3p_arch():
@@ -123,21 +131,30 @@ def test_int4_xe3_fused_moe():
     assert w13.dtype == w2.dtype == torch.int8
 
     # Skewed top-2 routing with one empty expert.
-    ids = torch.tensor([[0, 2], [3, 0], [0, 3]] * 3, dtype=torch.int32)
+    ids = torch.tensor([[0, 2], [3, 0], [0, 3]] * 3, dtype=torch.int32)[:tokens]
     weights = torch.tensor([[0.75, 0.25]] * len(ids))
     x = torch.randn(len(ids), hidden, dtype=dtype)
     out = torch.empty_like(x, device="xpu")
     moe.apply(out, x.xpu(), weights.xpu(), ids.xpu())
 
+    def activation(v):
+        groups = v.float().reshape(-1, 32)
+        scales = groups.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448.
+        q = (groups / scales).clamp(-448, 448).to(torch.float8_e4m3fn)
+        return (q.float() * scales).reshape_as(v)
+
     ref = torch.zeros_like(x, dtype=torch.float32)
     for i, pair in enumerate(ids.tolist()):
         for j, expert in enumerate(pair):
-            proj = (ref13[expert] @ x[i].float()).to(dtype)
+            proj = (ref13[expert] @ activation(x[i])).to(dtype)
             gate, up = proj.float().chunk(2)
             act = (torch.nn.functional.silu(gate) * up).to(dtype)
-            down = (ref2[expert] @ act.float()).to(dtype)
+            down = (ref2[expert] @ activation(act)).to(dtype)
             ref[i] += weights[i, j] * down.float()
-    torch.testing.assert_close(out.cpu().float(), ref, rtol=0.02, atol=0.01)
+    actual = out.cpu().float()
+    # CPU and XPU can round a group differently near an E4M3 midpoint.
+    # Check the combined error here and each GEMM elementwise below.
+    assert (actual - ref).norm() < 0.02 * ref.norm()
 
 
 @pytest.mark.parametrize("m,tiles",
@@ -178,18 +195,21 @@ def test_int4_xe3_shared_plan(m, tiles, k):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("n,k,group_size", [
+    (8, 160, 32),
+    (24, 256, 64),
     (48, 96, 32),
     (1408, 2816, 32),
     (2816, 704, 32),
     (128, 256, 64),
     (128, 512, 128),
 ])
-def test_int4_xe3_prefill(dtype, n, k, group_size):
+@pytest.mark.parametrize("fp8", [False, True])
+def test_int4_xe3_tiles(dtype, n, k, group_size, fp8):
     if not torch.ops._xpu_C.is_xe3p_arch():
         pytest.skip("requires Xe3P")
     torch.manual_seed(42)
     # Include full and partial DPAS tiles, an empty expert and unused EP rows.
-    counts = [1, 0, 18, 35]
+    counts = {8: [0, 0, 1, 0], 24: [1, 0, 5, 2]}.get(n, [1, 0, 18, 35])
     rows = torch.tensor(counts, dtype=torch.int32, device="xpu")
     m = sum(counts)
     a = torch.randn(m + 2, k, dtype=dtype)
@@ -198,8 +218,14 @@ def test_int4_xe3_prefill(dtype, n, k, group_size):
     scales = torch.rand(4, n, k // group_size, dtype=dtype)
     bias = torch.randn(4, n, dtype=dtype)
     out = torch.full((m + 2, n), -1, dtype=dtype, device="xpu")
+    x, sx = a.xpu(), None
+    if fp8:
+        from vllm_xpu_kernels.fused_moe_interface import (
+            _quant_int4_fp8_activation)
+        x, sx = _quant_int4_fp8_activation(x)
+        a = x.cpu().float() * sx.cpu().repeat_interleave(32, -1)
     torch.ops._xpu_C.cutlass_grouped_gemm_interface(
-        a.xpu(), None, packed.xpu(), scales.xpu(), bias.xpu(), out, rows,
+        x, sx, packed.xpu(), scales.xpu(), bias.xpu(), out, rows,
         n, k, 4)
     weights = q.float() * scales.float().repeat_interleave(group_size, -1)
     ref = torch.cat([
@@ -209,3 +235,38 @@ def test_int4_xe3_prefill(dtype, n, k, group_size):
     actual = out.cpu().float()
     torch.testing.assert_close(actual[:m], ref, rtol=0.005, atol=0.002)
     assert (actual[m:] == -1).all()
+
+
+def test_int4_fp8_empty():
+    from vllm_xpu_kernels.fused_moe_interface import _quant_int4_fp8_activation
+
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    out = torch.empty(0, 32, dtype=torch.bfloat16, device="xpu")
+    x, sx = _quant_int4_fp8_activation(out)
+    assert x.shape == out.shape and sx.shape == (0, 1)
+    b = torch.empty(1, 32, 16, dtype=torch.int8, device="xpu")
+    rows = torch.zeros(1, dtype=torch.int32, device="xpu")
+    torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+        x, sx, b, out.new_ones((1, 32, 1)), None, out, rows, 32, 32, 1)
+
+
+@pytest.mark.parametrize("invalid", ["missing", "dtype", "shape"])
+def test_int4_fp8_rejects_invalid_input(invalid):
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    m = 3
+    a = torch.empty(m, 32, dtype=torch.float8_e4m3fn, device="xpu")
+    s = torch.ones(m, 1, dtype=torch.float32, device="xpu")
+    if invalid == "missing":
+        s = None
+    elif invalid == "dtype":
+        s = s.bfloat16()
+    elif invalid == "shape":
+        s = s.T
+    b = torch.zeros(1, 16, 16, dtype=torch.int8, device="xpu")
+    out = torch.empty(m, 16, dtype=torch.bfloat16, device="xpu")
+    rows = torch.tensor([m], dtype=torch.int32, device="xpu")
+    with pytest.raises(RuntimeError, match="INT4"):
+        torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+            a, s, b, out.new_ones((1, 16, 1)), None, out, rows, 16, 32, 1)

@@ -255,6 +255,19 @@ _XE3_RECIPE_DTYPES = {
 }
 
 
+def _quant_int4_fp8_activation(x):
+    """Quantize routed rows to E4M3 with one FP32 scale per 32 elements."""
+    x = x.contiguous()
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((x.shape[0], x.shape[1] // 32),
+                         dtype=torch.float32, device=x.device)
+    if not x.numel():
+        return q, scales
+    torch.ops._C.per_token_group_fp8_quant(
+        x, q, scales, 32, 1e-10, -448., 448., False, False, False)
+    return q, scales
+
+
 def xe3_grouped_gemm_dtype(input_A, input_A_scale, input_B) -> str:
     """The Xe3 grouped GEMM kernel a call runs, named as
     xe3_grouped_gemm_b_prepack_group takes it. Mirrors the dispatch in
@@ -265,7 +278,7 @@ def xe3_grouped_gemm_dtype(input_A, input_A_scale, input_B) -> str:
     # _infer_recipe, this helper and both GEMM ops. Packed INT4 and native
     # INT8 share a storage dtype, and their shapes can overlap across layouts.
     if input_B.dtype == torch.int8:
-        return "int4"
+        return "int4_fp8" if a_dtype == torch.float8_e4m3fn else "int4"
     if a_dtype == torch.bfloat16:
         return "bf16"
     if a_dtype == torch.float16:
@@ -1060,6 +1073,14 @@ class XpuFusedMoe:
                                       device=remapped_hidden_states.device)
             plan_from_remap = False
 
+        # Keep the checkpoint recipe and high-precision activation function.
+        # Quantize both GEMM inputs for decode and prefill.
+        int4_fp8 = (share_int4_plan and not act_quant
+                    and gemm_hidden_size % 32 == 0
+                    and self.inter_size % 32 == 0
+                    and remapped_hidden_states.dtype in (torch.bfloat16,
+                                                         torch.float16))
+
         # The grouped-GEMM writes ptr_D as its policy ElementOutput, so the
         # scratch buffers must match that dtype rather than the caller's
         # output dtype. Every policy emits bf16 except the fp16 one (see
@@ -1194,6 +1215,9 @@ class XpuFusedMoe:
             gemm1_output = torch.empty((num_moe_inputs, 2 * self.inter_size),
                                        dtype=gemm_output_dtype,
                                        device=output.device)
+            if int4_fp8:
+                remapped_hidden_states, gemm1_act_scale = (
+                    _quant_int4_fp8_activation(remapped_hidden_states))
             self.forward_gemm_l1(
                 gemm1_output=gemm1_output,
                 remapped_hidden_states=remapped_hidden_states,
@@ -1222,9 +1246,13 @@ class XpuFusedMoe:
                         torch.empty((num_moe_inputs, gemm_hidden_size),
                                     dtype=gemm_output_dtype,
                                     device=output.device))
+        gemm2_input = act_output
+        if int4_fp8:
+            gemm2_input, gemm2_act_scale = _quant_int4_fp8_activation(
+                act_output)
         self.forward_gemm_l2(
             output=gemm2_output,
-            act_output=act_output,
+            act_output=gemm2_input,
             rows_per_expert=rows_per_expert,
             num_tokens=num_tokens,
             gemm2_act_scale=gemm2_act_scale,

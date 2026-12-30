@@ -59,11 +59,14 @@ torch::Tensor cutlass_grouped_gemm_xe3(
   // Reserve this path for packed INT4 and validate each format separately.
   if (ptr_B.scalar_type() == at::kChar) {
     TORCH_CHECK(
-        ptr_B_scale && !ptr_A_scale && !b_prepacked,
-        "W4A16 requires weight scales, unquantized activations and no DPAS "
-        "prepack");
-    return gpu::cutlass_kernel::grouped_gemm::run_w4a16(
+        ptr_B_scale && !b_prepacked,
+        "INT4 requires weight scales and no DPAS prepack");
+    TORCH_CHECK(
+        ptr_A_scale.has_value() == (ptr_A.scalar_type() == at::kFloat8_e4m3fn),
+        "INT4 expects activation scales only for E4M3 inputs");
+    return gpu::cutlass_kernel::grouped_gemm::run_int4(
         ptr_A,
+        ptr_A_scale,
         ptr_B,
         *ptr_B_scale,
         ptr_bias,

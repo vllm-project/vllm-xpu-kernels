@@ -6,6 +6,132 @@
 
 namespace gpu::cutlass_kernel::grouped_gemm {
 namespace {
+// Signed INT4 codes 0..7, -8..-1 are all exact E4M3 values.
+inline uint8_t int4_to_e4m3(unsigned nibble) {
+  // Pack the lookup table into two immediate values for register shifts.
+  const uint64_t table =
+      nibble < 8 ? 0x4e4c4a4844403800ULL : 0xb8c0c4c8caccced0ULL;
+  return static_cast<uint8_t>(table >> (8 * (nibble & 7)));
+}
+
+template <typename T, int Tile, bool GroupSize32, bool SplitK>
+void int4_fp8(
+    sycl::queue& queue,
+    const uint8_t* x,
+    const float* activation_scales,
+    const int8_t* w,
+    const T* scales,
+    const T* bias,
+    T* y,
+    const int64_t* records,
+    int64_t tiles,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    int64_t experts,
+    int64_t weight_groups) {
+  constexpr int Rows = Tile < 8 ? Tile : 8;
+  using Mma = cute::XE_DPAS_TT<Rows, float, cute::float_e4m3_t>;
+  using Operand = std::remove_cvref_t<decltype(typename Mma::AVector{}[0])>;
+  const int64_t groups = k / 32;
+  const int64_t groups_per_scale = groups / weight_groups;
+  const int64_t stride = (n + 15) / 16 * 16;
+  // Split short row tiles across four subgroups. Each subgroup writes
+  // its partial sums once, with the first subgroup reducing in registers.
+  constexpr int parts = SplitK ? 4 : 1;
+  const int local = SplitK ? parts * 16 : (stride % 128 == 0 ? 128 : 16);
+  auto submit = [&](sycl::handler& cgh, auto partial) {
+    cgh.parallel_for(
+        sycl::nd_range<1>(tiles * stride * parts, local),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const auto sg = item.get_sub_group();
+          const int lane = sg.get_local_linear_id();
+          const int part = SplitK ? sg.get_group_linear_id() : 0;
+          const int64_t idx = SplitK ? item.get_group_linear_id() * 16 + lane
+                                     : item.get_global_linear_id();
+          const auto* record = records + 3 * (idx / stride);
+          const int64_t e = record[0], row = record[1];
+          if (e < 0 || e >= experts || row < 0 || row >= m) return;
+          const int64_t valid = sycl::min(record[2], m - row);
+          const int64_t col = idx % stride;
+          const int64_t channel = e * n + sycl::min(col, n - 1);
+          float acc[Tile] = {};
+          for (int64_t g = part; g < groups; g += parts) {
+            typename Mma::BVector b;
+        // Permute K inside each 32-value group for both operands.
+        // VNNI lane l owns a contiguous eight-weight slice (l % 4).
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+              const int64_t src =
+                  e * n + sycl::min(col - lane + lane / 4 + 4 * h, n - 1);
+              uint32_t packed;
+              __builtin_memcpy(
+                  &packed,
+                  w + src * (k / 2) + g * 16 + (lane % 4) * 4,
+                  sizeof(packed));
+#pragma unroll
+              for (int j = 0; j < 8; ++j) {
+                const auto bits = int4_to_e4m3((packed >> (j * 4)) & 15);
+                b[4 * j + h] = sycl::bit_cast<Operand>(bits);
+              }
+            }
+            const float sw = scales
+                [channel * weight_groups +
+                 (GroupSize32 ? g : g / groups_per_scale)];
+            const float row_scale = activation_scales
+                [(row + (lane < valid ? lane : 0)) * groups + g];
+#pragma unroll
+            for (int block = 0; block < Tile / Rows; ++block) {
+              typename Mma::AVector a;
+#pragma unroll
+              for (int i = 0; i < Rows; ++i) {
+                const int r = block * Rows + i;
+                const int64_t offset = (row + (r < valid ? r : 0)) * k +
+                                       g * 32 + (lane % 4) * 8 + lane / 4;
+                a[2 * i] = sycl::bit_cast<Operand>(x[offset]);
+                a[2 * i + 1] = sycl::bit_cast<Operand>(x[offset + 4]);
+              }
+              typename Mma::DVector dot;
+              Mma::fma(dot, a, b);
+#pragma unroll
+              for (int i = 0; i < Rows; ++i) {
+                const int r = block * Rows + i;
+                const float sx = sycl::group_broadcast(sg, row_scale, r);
+                acc[r] += dot[i] * (sx * sw);
+              }
+            }
+          }
+          if constexpr (SplitK) {
+            if (part != 0) {
+#pragma unroll
+              for (int r = 0; r < Tile; ++r)
+                partial[((part - 1) * Tile + r) * 16 + lane] = acc[r];
+            }
+            sycl::group_barrier(item.get_group());
+            if (part != 0) return;
+            for (int p = 0; p < parts - 1; ++p)
+#pragma unroll
+              for (int r = 0; r < Tile; ++r)
+                acc[r] += partial[(p * Tile + r) * 16 + lane];
+          }
+          if (col >= n) return;
+#pragma unroll
+          for (int r = 0; r < Tile; ++r)
+            if (r < valid)
+              y[(row + r) * n + col] =
+                  T(acc[r] + (bias ? float(bias[channel]) : 0.f));
+        });
+  };
+  queue.submit([&](sycl::handler& cgh) {
+    if constexpr (SplitK) {
+      sycl::local_accessor<float, 1> partial((parts - 1) * Tile * 16, cgh);
+      submit(cgh, partial);
+    } else {
+      submit(cgh, nullptr);
+    }
+  });
+}
+
 // One subgroup produces 16 rows by 16 columns.
 template <typename T, bool GroupSize32>
 void prefill(
@@ -96,6 +222,7 @@ void prefill(
 template <typename T, int Tile, bool GroupSize32>
 void launch(
     const at::Tensor& a,
+    const std::optional<at::Tensor>& a_scale,
     const at::Tensor& b,
     const at::Tensor& scales,
     const std::optional<at::Tensor>& bias,
@@ -106,7 +233,7 @@ void launch(
     int64_t experts,
     const std::optional<at::Tensor>& expert_plan,
     bool expert_plan_ready) {
-  auto* x = static_cast<const T*>(a.data_ptr());
+  const auto* x = static_cast<const T*>(a.data_ptr());
   auto* w = b.data_ptr<int8_t>();
   auto* s = static_cast<const T*>(scales.data_ptr());
   auto* add = bias ? static_cast<const T*>(bias->data_ptr()) : nullptr;
@@ -128,7 +255,7 @@ void launch(
       plan.device() == a.device() && plan.scalar_type() == at::kLong &&
           plan.is_contiguous() && plan.dim() == 2 && plan.size(0) == tiles &&
           plan.size(1) == 3,
-      "W4A16 expert_plan must be contiguous int64 [tiles, 3] on A's device");
+      "INT4 expert_plan must be contiguous int64 [tiles, 3] on A's device");
   auto* records = plan.data_ptr<int64_t>();
   if (!expert_plan || !expert_plan_ready) {
     queue.parallel_for(sycl::range<1>(tiles), [=](sycl::id<1> id) {
@@ -151,6 +278,28 @@ void launch(
       record[0] = -1;
       record[1] = record[2] = 0;
     });
+  }
+  if (a_scale) {
+    auto run = [&]<bool SplitK>() {
+      int4_fp8<T, Tile, GroupSize32, SplitK>(
+          queue,
+          static_cast<const uint8_t*>(a.data_ptr()),
+          a_scale->data_ptr<float>(),
+          w,
+          s,
+          add,
+          y,
+          records,
+          tiles,
+          m,
+          n,
+          k,
+          experts,
+          scales.size(2));
+    };
+    if constexpr (Tile != 16)
+      if (k >= 128) return run.template operator()<true>();
+    return run.template operator()<false>();
   }
   if constexpr (Tile == 16) {
     if (n % 16 == 0)
@@ -204,8 +353,9 @@ void launch(
 }
 }  // namespace
 
-at::Tensor run_w4a16(
+at::Tensor run_int4(
     const at::Tensor& a,
+    const std::optional<at::Tensor>& a_scale,
     const at::Tensor& b,
     const at::Tensor& scales,
     const std::optional<at::Tensor>& bias,
@@ -216,16 +366,17 @@ at::Tensor run_w4a16(
     int64_t experts,
     const std::optional<at::Tensor>& expert_plan,
     bool expert_plan_ready) {
+  const bool fp8 = a.scalar_type() == at::kFloat8_e4m3fn;
+  const auto type = fp8 ? d.scalar_type() : a.scalar_type();
   TORCH_CHECK(
-      a.is_xpu() &&
-          (a.scalar_type() == at::kBFloat16 || a.scalar_type() == at::kHalf),
-      "W4A16 requires BF16 or FP16 XPU activations");
+      a.is_xpu() && (type == at::kBFloat16 || type == at::kHalf),
+      "INT4 requires XPU inputs and BF16 or FP16 output");
   auto check =
       [&](const at::Tensor& t, at::ScalarType type, at::IntArrayRef shape) {
         TORCH_CHECK(
             t.device() == a.device() && t.scalar_type() == type &&
                 t.is_contiguous() && t.sizes() == shape,
-            "W4A16 expected contiguous ",
+            "INT4 expected contiguous ",
             type,
             " ",
             shape,
@@ -239,17 +390,20 @@ at::Tensor run_w4a16(
   TORCH_CHECK(
       experts > 0 && n > 0 && n % 8 == 0 && k > 0 && k % 32 == 0 &&
           a.dim() == 2,
-      "W4A16 requires 2D A, positive experts, N divisible by 8 and K divisible "
+      "INT4 requires 2D A, positive experts, N divisible by 8 and K divisible "
       "by 32");
-  const auto type = a.scalar_type();
-  check(a, type, {a.size(0), k});
+  if (fp8) {
+    TORCH_CHECK(a_scale, "INT4+FP8 requires activation scales");
+    check(*a_scale, at::kFloat, {a.size(0), k / 32});
+  }
+  check(a, a.scalar_type(), {a.size(0), k});
   check(b, at::kChar, {experts, n, k / 2});
   check(counts, at::kInt, {experts});
   check(d, type, {a.size(0), n});
   TORCH_CHECK(
       scales.dim() == 3 && scales.size(2) > 0 && k % scales.size(2) == 0 &&
           (k / scales.size(2)) % 32 == 0,
-      "W4A16 group size must be a multiple of 32");
+      "INT4 group size must be a multiple of 32");
   check(scales, type, {experts, n, scales.size(2)});
   if (bias) check(*bias, type, {experts, n});
   if (!d.numel()) return d;
@@ -259,6 +413,7 @@ at::Tensor run_w4a16(
     auto submit = [&]<int Tile>() {
       launch<T, Tile, GroupSize32>(
           a,
+          a_scale,
           b,
           scales,
           bias,
