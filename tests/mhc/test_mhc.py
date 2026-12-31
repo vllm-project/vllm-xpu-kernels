@@ -5,6 +5,10 @@ import torch
 
 import vllm_xpu_kernels._xpu_C  # noqa: F401
 
+pytestmark = pytest.mark.skipif(
+    not hasattr(torch.ops._xpu_C, "mhc_pre"),
+    reason="MHC kernels not built")
+
 # Override pytest parameters when enable mini pytest
 MINI_PYTEST_PARAMS = {
     "default": {
