@@ -788,7 +788,8 @@ struct PagedDecodeConfig {
     // A K/V pool taller than one Xe 2D block-load surface needs the kernel
     // variant that splits it into sub-surfaces. The split-K reduction does not
     // read K/V, so both variants share it.
-    if (args.total_seqlen_k > cutlass::fmha::collective::kXeMaxSurfaceRows) {
+    if (args.total_seqlen_k > cutlass::fmha::collective::kXeMaxSurfaceRows ||
+        args.page_stride_elements % get<1>(TileShapeQK{}) != 0) {
       using LargeSurfaceKernel = cutlass::fmha::kernel::XeFMHAFwdSplitKVKernel<
           ProblemShapeType,
           CollectiveMainloop,

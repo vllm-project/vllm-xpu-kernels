@@ -324,7 +324,8 @@ struct FMHAConfig {
 
     // K/V taller than one 2D block-load surface needs the sub-surface variant.
     if constexpr (Paged) {
-      if (args.total_seqlen_k > cutlass::fmha::collective::kXeMaxSurfaceRows) {
+      if (args.total_seqlen_k > cutlass::fmha::collective::kXeMaxSurfaceRows ||
+          args.page_stride_elements % get<1>(TileShapeQK{}) != 0) {
         using LargeSurfaceKernel = cutlass::fmha::kernel::XeFMHAFwdKernel<
             ProblemShapeType,
             CollectiveMainloop,

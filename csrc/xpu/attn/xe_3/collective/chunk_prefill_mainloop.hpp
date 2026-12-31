@@ -101,6 +101,19 @@ using namespace cute;
 // each physical K tile to the sub-surface holding it.
 inline constexpr int kXeMaxSurfaceRows = 1 << 24;
 
+template <int TileK>
+struct PagedSurface {
+  int stride;
+
+  CUTLASS_DEVICE int rows() const {
+    return stride % TileK ? stride : kXeMaxSurfaceRows;
+  }
+
+  CUTLASS_DEVICE int tiles() const { return rows() / TileK; }
+  CUTLASS_DEVICE int index(int tile) const { return tile / tiles(); }
+  CUTLASS_DEVICE int local(int tile) const { return tile % tiles(); }
+};
+
 // Sub-surface holding physical K tile `tile`, and the tile's index within it.
 // Both are a shift/mask since tiles are a power of two in rows.
 template <int TileK>
@@ -120,10 +133,11 @@ CUTLASS_DEVICE int xe_kv_surface_tile(int tile) {
 // View of sub-surface `surf` of a 2D K or V tensor. RowMode is the token
 // mode: 0 for K (k,d), 1 for V (d,k).
 template <int RowMode, class Tensor2D>
-CUTLASS_DEVICE auto xe_kv_sub_surface(Tensor2D const& t, int surf) {
-  int64_t const row0 = int64_t(surf) * kXeMaxSurfaceRows;
+CUTLASS_DEVICE auto xe_kv_sub_surface(
+    Tensor2D const& t, int surf, int surface_rows = kXeMaxSurfaceRows) {
+  int64_t const row0 = int64_t(surf) * surface_rows;
   int64_t rows = int64_t(get<RowMode>(t.shape())) - row0;
-  rows = rows < kXeMaxSurfaceRows ? rows : kXeMaxSurfaceRows;
+  rows = rows < surface_rows ? rows : surface_rows;
   rows = rows < 1 ? 1 : rows;
   return make_tensor(
       t.data() + row0 * get<RowMode>(t.stride()),
@@ -134,10 +148,13 @@ CUTLASS_DEVICE auto xe_kv_sub_surface(Tensor2D const& t, int surf) {
 // rewriting its base address and height in place, so a sub-surface switch
 // needs no new copy atoms.
 template <int RowMode, class Tensor2D>
-CUTLASS_DEVICE void
-xe_kv_retarget_payload(int* payload, Tensor2D const& t, int surf) {
+CUTLASS_DEVICE void xe_kv_retarget_payload(
+    int* payload,
+    Tensor2D const& t,
+    int surf,
+    int surface_rows = kXeMaxSurfaceRows) {
 #ifdef __SYCL_DEVICE_ONLY__
-  auto const s = xe_kv_sub_surface<RowMode>(t, surf);
+  auto const s = xe_kv_sub_surface<RowMode>(t, surf, surface_rows);
   __builtin_IB_subgroup_setBlock2DAddressPayloadBase(
       payload, static_cast<long>((uint64_t)raw_pointer_cast(s.data())));
   __builtin_IB_subgroup_setBlock2DAddressPayloadHeight(
@@ -148,10 +165,14 @@ xe_kv_retarget_payload(int* payload, Tensor2D const& t, int surf) {
 // Re-point every payload of a prepared K/V copy at sub-surface `surf`.
 template <int RowMode, int N, class BaseT, class Tensor2D>
 CUTLASS_DEVICE void xe_kv_retarget_payloads(
-    Xe2DPreparedPayloads<N, BaseT>& prepared, Tensor2D const& t, int surf) {
+    Xe2DPreparedPayloads<N, BaseT>& prepared,
+    Tensor2D const& t,
+    int surf,
+    int surface_rows = kXeMaxSurfaceRows) {
   CUTLASS_PRAGMA_UNROLL
   for (int i = 0; i < N; ++i) {
-    xe_kv_retarget_payload<RowMode>(prepared.payloads[i], t, surf);
+    xe_kv_retarget_payload<RowMode>(
+        prepared.payloads[i], t, surf, surface_rows);
   }
 }
 
@@ -931,26 +952,28 @@ struct FMHAFwdMainloop<
     // Large-surface mode: payloads address tiles relative to their sub-surface.
     // Payload deltas move the block Y offset, which is the token mode of both
     // K (k,d) and V (d,k).
-    [[maybe_unused]] int kv_surf = 0, last_surf = 0;
+    [[maybe_unused]] PagedSurface<tile_k> surface{params.page_stride_elements};
+    [[maybe_unused]] int kv_surf = 0;
     if constexpr (has_large_surface) {
-      last_surf = xe_kv_surface<1>(get<0>(K_2D.shape()) - 1);
-      kv_surf = cute::min(xe_kv_surface<tile_k>(next_page_idx), last_surf);
+      kv_surf = surface.index(next_page_idx);
       if (kv_surf != 0) {
-        int const rows = -kv_surf * kXeMaxSurfaceRows;
+        int const rows = -kv_surf * surface.tiles() * tile_k;
         CUTLASS_PRAGMA_UNROLL
         for (int D = 0; D < DTiles; D++) {
           prepared_k[D] += k_seq_delta(rows);
-          xe_kv_retarget_payloads<0>(prepared_k[D], K_2D, kv_surf);
+          xe_kv_retarget_payloads<0>(
+              prepared_k[D], K_2D, kv_surf, surface.rows());
         }
         CUTLASS_PRAGMA_UNROLL
         for (int VV = 0; VV < VTiles; VV++) {
           prepared_v[VV] += v_seq_delta(rows);
-          xe_kv_retarget_payloads<1>(prepared_v[VV], V_2D, kv_surf);
+          xe_kv_retarget_payloads<1>(
+              prepared_v[VV], V_2D, kv_surf, surface.rows());
         }
         prepared_pk += k_seq_delta(rows);
-        xe_kv_retarget_payloads<0>(prepared_pk, K_2D, kv_surf);
+        xe_kv_retarget_payloads<0>(prepared_pk, K_2D, kv_surf, surface.rows());
         prepared_pv += v_seq_delta(rows);
-        xe_kv_retarget_payloads<1>(prepared_pv, V_2D, kv_surf);
+        xe_kv_retarget_payloads<1>(prepared_pv, V_2D, kv_surf, surface.rows());
       }
     }
 
@@ -1004,21 +1027,24 @@ struct FMHAFwdMainloop<
         next2_page_idx = page_walk.next();
         page_offset = (next_page_idx - page_idx) * kv_stride;
       } else if constexpr (PagedKV) {
-        next_page_idx = get_paged_idx(next_page_idx, idx_b);
+        next_page_idx = has_large_surface && K + 1 == blk_k1
+                            ? page_idx
+                            : get_paged_idx(next_page_idx, idx_b);
         page_offset = (next_page_idx - page_idx) * kv_stride;
       }
 
       // Large-surface mode: sub-surface relative delta; prefetches switch here.
       [[maybe_unused]] bool surf_switch = false;
       if constexpr (has_large_surface) {
-        int const surf =
-            cute::min(xe_kv_surface<tile_k>(next_page_idx), last_surf);
-        page_offset -= (surf - kv_surf) * kXeMaxSurfaceRows;
+        int const surf = surface.index(next_page_idx);
+        page_offset -= (surf - kv_surf) * surface.tiles() * tile_k;
         surf_switch = surf != kv_surf;
         kv_surf = surf;
         if (surf_switch) {
-          xe_kv_retarget_payloads<0>(prepared_pk, K_2D, kv_surf);
-          xe_kv_retarget_payloads<1>(prepared_pv, V_2D, kv_surf);
+          xe_kv_retarget_payloads<0>(
+              prepared_pk, K_2D, kv_surf, surface.rows());
+          xe_kv_retarget_payloads<1>(
+              prepared_pv, V_2D, kv_surf, surface.rows());
         }
       }
 
@@ -1190,11 +1216,13 @@ struct FMHAFwdMainloop<
         if (surf_switch) {
           CUTLASS_PRAGMA_UNROLL
           for (int D = 0; D < DTiles; D++) {
-            xe_kv_retarget_payloads<0>(prepared_k[D], K_2D, kv_surf);
+            xe_kv_retarget_payloads<0>(
+                prepared_k[D], K_2D, kv_surf, surface.rows());
           }
           CUTLASS_PRAGMA_UNROLL
           for (int VV = 0; VV < VTiles; VV++) {
-            xe_kv_retarget_payloads<1>(prepared_v[VV], V_2D, kv_surf);
+            xe_kv_retarget_payloads<1>(
+                prepared_v[VV], V_2D, kv_surf, surface.rows());
           }
         }
       }
@@ -2106,14 +2134,17 @@ struct DecodeFwdMainloop<
     constexpr int tile_k = get<1>(TileShapeQK{});
     [[maybe_unused]] int kv_surf = 0;
     [[maybe_unused]] auto route_tile = [&](int& tile) {
-      int const surf = xe_kv_surface<tile_k>(tile);
-      tile = xe_kv_surface_tile<tile_k>(tile);
+      PagedSurface<tile_k> surface{params.page_stride_elements};
+      int const surf = surface.index(tile);
+      tile = surface.local(tile);
       if (surf != kv_surf) {
         kv_surf = surf;
-        xe_kv_retarget_payload<0>(copy_k.payload, K_2D, surf);
-        xe_kv_retarget_payload<0>(prefetch_k.payload, K_2D, surf);
-        xe_kv_retarget_payload<1>(copy_v.payload, V_2D, surf);
-        xe_kv_retarget_payload<1>(prefetch_v.payload, V_2D, surf);
+        xe_kv_retarget_payload<0>(copy_k.payload, K_2D, surf, surface.rows());
+        xe_kv_retarget_payload<0>(
+            prefetch_k.payload, K_2D, surf, surface.rows());
+        xe_kv_retarget_payload<1>(copy_v.payload, V_2D, surf, surface.rows());
+        xe_kv_retarget_payload<1>(
+            prefetch_v.payload, V_2D, surf, surface.rows());
       }
     };
 
@@ -2423,6 +2454,11 @@ struct DecodeFwdMainloop<
         continue;
       }
 
+      if constexpr (has_large_surface) {
+        if (K + 1 == blk_k1) {
+          continue;
+        }
+      }
       // next tile_idx
       next_tile_idx = logical_blk(K + 1);
       if constexpr (PagedKV) {
