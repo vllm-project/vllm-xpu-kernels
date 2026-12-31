@@ -211,6 +211,18 @@ VLLM_CHUNK_PREFILL_CONFIG=chunk_prefill_full.conf VLLM_PAGED_DECODE_CONFIG=paged
 
 See [KERNEL_CONFIGURATION.md](KERNEL_CONFIGURATION.md) for detailed guidance on kernel configuration, presets, and troubleshooting missing kernels.
 
+### Xe3P INT4 MoE activation precision
+
+By default, Xe3P INT4 experts keep BF16 or FP16 activations (W4A16).
+Set `VLLM_XPU_INT4_USE_FP8=1` before loading the model to use E4M3
+activations for both expert projections (W4A8). This changes numerical
+precision. Reload the checkpoint when switching modes because the FP8
+path also prepacks weights and scales. Xe2 behavior is unchanged.
+
+Both modes require hidden and intermediate sizes divisible by 32.
+For prequantized E4M3 inputs, supply contiguous FP32 scales on the input
+device with shape `[M, K // 32]`, one per group of 32 input values.
+
 ## Testing
 
 Run the full test suite with pytest:

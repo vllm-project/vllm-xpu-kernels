@@ -358,9 +358,10 @@ def test_prepack_mxfp8_xe3_scales(monkeypatch):
 
 
 def test_prepack_int4_applies_implement_zp(monkeypatch):
+    monkeypatch.setenv("VLLM_XPU_INT4_USE_FP8", "1")
     monkeypatch.setattr(fmi, "_uses_xe2_grouped_gemm", lambda _: True)
 
-    num_experts, inter_size, hidden_size = 2, 16, 64
+    num_experts, inter_size, hidden_size = 2, 32, 64
     w13 = torch.randint(0, 256, (num_experts, 2 * inter_size, hidden_size // 2),
                         dtype=torch.uint8)
     w2 = torch.randint(0, 256, (num_experts, hidden_size, inter_size // 2),
@@ -391,6 +392,7 @@ def test_prepack_int4_applies_implement_zp(monkeypatch):
     assert moe.inter_size == inter_size
 
     moe.prepack_weights()
+    assert not moe.b_prepacked
 
     assert w13.dtype == torch.int8
     assert w2.dtype == torch.int8

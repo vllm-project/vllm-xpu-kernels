@@ -59,6 +59,7 @@ def _make_moe(
     expert_map=None,
     use_ref=False,
     uses_xe2=False,
+    int4_fp8=False,
     gemm1_clamp_limit=None,
     w13_bias=None,
     w2_bias=None,
@@ -72,6 +73,7 @@ def _make_moe(
     moe = object.__new__(fmi.XpuFusedMoe)
     moe._use_ref = use_ref
     moe._uses_xe2 = uses_xe2
+    moe._int4_fp8 = int4_fp8
     moe.b_prepacked = b_prepacked
     moe.scheduler = scheduler
     moe._gate_up_activation_id = fmi._gate_up_activation_id(activation)
@@ -569,3 +571,126 @@ def test_apply_experts_rejects_mismatched_prepacked_recipe():
     rows = torch.tensor([2, 2], dtype=torch.int32)
     with pytest.raises(ValueError, match="prepacked for mxfp4"):
         moe.apply_experts(out, x_fp8, rows, num_tokens=2, a1q_scale=a1_scale)
+
+
+@pytest.mark.parametrize("m,tiles",
+                         [(1, 1), (2, 3), (11, 5), (12, 4), (15, 4),
+                          (16, 4), (31, 5), (32, 5)])
+def test_int4_shares_tile_plan_between_projections(monkeypatch, m, tiles):
+    moe = _make_moe(recipe="int4", num_experts=4, int4_fp8=True)
+    first, second = MagicMock(), MagicMock()
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_interface",
+                        first, raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_w2_interface",
+                        second, raising=False)
+    quant = MagicMock()
+    monkeypatch.setattr(torch.ops._C, "per_token_group_fp8_quant", quant,
+                        raising=False)
+    x = torch.ones(m, 32, dtype=torch.bfloat16)
+    rows = torch.tensor([0, m, 0, 0], dtype=torch.int32)
+    moe.apply_experts(torch.empty_like(x), x, rows, num_tokens=m)
+    plan = first.call_args.kwargs["expert_plan"]
+    assert plan.shape == (tiles, 3) and plan.dtype == torch.int64
+    assert first.call_args.kwargs["expert_plan_ready"] is False
+    assert second.call_args.kwargs["expert_plan"] is plan
+    assert second.call_args.kwargs["expert_plan_ready"] is True
+    assert quant.call_count == 2
+    for gemm in (first, second):
+        kw = gemm.call_args.kwargs
+        assert kw["ptr_A"].dtype == torch.float8_e4m3fn
+        assert kw["ptr_A_scale"].dtype == torch.float32
+        assert kw["ptr_A_scale"].shape == (m, kw["K"] // 32)
+
+
+@pytest.mark.parametrize("topk", [1, 2, 8])
+def test_int4_fp8_quantizes_source_tokens_once(monkeypatch, topk):
+    moe = _make_moe(recipe="int4", num_experts=8, int4_fp8=True,
+                    n_experts_per_token=topk)
+    quant, remap, first = MagicMock(), MagicMock(), MagicMock()
+    monkeypatch.setattr(torch.ops._C, "per_token_group_fp8_quant", quant,
+                        raising=False)
+    monkeypatch.setattr(torch.ops._moe_C, "remap_hidden_states", remap,
+                        raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_interface",
+                        first, raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_w2_interface",
+                        MagicMock(), raising=False)
+    x = torch.ones(3, 32, dtype=torch.bfloat16)
+    ids = torch.zeros(3, topk, dtype=torch.int32)
+    moe._apply_kernel(torch.empty_like(x), x, torch.ones(3, topk), ids,
+                      finalize=False)
+    assert [call.args[0].shape for call in quant.call_args_list] == [
+        (3, 32), (3 * topk, 64)
+    ]
+    routed = remap.call_args.kwargs
+    if topk > 1:
+        assert routed["hidden_states"].dtype == torch.float8_e4m3fn
+        assert routed["hidden_states_scales"].shape == (3, 1)
+        assert first.call_args.kwargs["ptr_A_scale"] is routed[
+            "remapped_hidden_states_scales"]
+    else:
+        assert routed["hidden_states"] is x
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("invalid", [
+    "missing", "scalar", "vector", "dtype", "rows", "groups", "strides"
+])
+def test_int4_fp8_scale_validation(direct, invalid):
+    moe = _make_moe(recipe="int4", int4_fp8=True)
+    x = torch.zeros(2, 64, dtype=torch.float8_e4m3fn)
+    out = torch.empty(2, 64, dtype=torch.bfloat16)
+    scale = {
+        "missing": None,
+        "scalar": torch.ones(()),
+        "vector": torch.ones(1),
+        "dtype": torch.ones(2, 2, dtype=torch.bfloat16),
+        "rows": torch.ones(3, 2),
+        "groups": torch.ones(2, 1),
+        "strides": torch.ones(2, 2).t(),
+    }[invalid]
+    with pytest.raises(ValueError, match="contiguous FP32 a1q_scale"):
+        if direct:
+            moe.apply_experts(out, x, torch.tensor([2, 0, 0, 0]), 2,
+                              a1q_scale=scale)
+        else:
+            moe.apply(out, x, torch.ones(2, 2),
+                      torch.zeros(2, 2, dtype=torch.int32), a1q_scale=scale)
+
+
+def test_int4_fp8_requires_opt_in():
+    moe = _make_moe(recipe="int4")
+    x = torch.zeros(2, 32, dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="VLLM_XPU_INT4_USE_FP8=1"):
+        moe.apply_experts(torch.empty(2, 32), x, torch.tensor([2, 0, 0, 0]),
+                          2, a1q_scale=torch.ones(2, 1))
+
+
+@pytest.mark.parametrize("hidden,inter", [(48, 64), (64, 48)])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_int4_rejects_unaligned_inputs(hidden, inter, fp8):
+    moe = _make_moe(recipe="int4", inter_size=inter, hidden_size=hidden,
+                    int4_fp8=fp8)
+    x = torch.zeros(2, hidden, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="divisible by 32"):
+        moe.apply_experts(torch.empty_like(x), x, torch.tensor([2, 0, 0, 0]),
+                          2)
+
+
+def test_int4_accepts_prequantized_input(monkeypatch):
+    moe = _make_moe(recipe="int4", int4_fp8=True)
+    x = torch.zeros(2, 32, dtype=torch.float8_e4m3fn)
+    scales = torch.ones(2, 1)
+    quant, first = MagicMock(), MagicMock()
+    monkeypatch.setattr(torch.ops._C, "per_token_group_fp8_quant", quant,
+                        raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_interface",
+                        first, raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_w2_interface",
+                        MagicMock(), raising=False)
+    moe.apply_experts(torch.empty(2, 32, dtype=torch.bfloat16), x,
+                      torch.tensor([2, 0, 0, 0]), 2, a1q_scale=scales)
+    assert first.call_args.kwargs["ptr_A"] is x
+    assert first.call_args.kwargs["ptr_A_scale"] is scales
+    # Only the input of the second projection needs quantization.
+    assert quant.call_count == 1

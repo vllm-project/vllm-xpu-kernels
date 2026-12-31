@@ -22,6 +22,7 @@ from .moe_utils import (UnfinalizedMoeOutput, canonical_activation,
                         fused_act_quant_xpu, moe_activation_op,
                         mxfp_scale_padded_rows, quant_act_xpu, ref_fused_moe)
 
+INT4_USE_FP8_ENV = "VLLM_XPU_INT4_USE_FP8"
 REF_FUSED_MOE_ENV = "VLLM_XPU_FUSED_MOE_USE_REF"
 # MXFP8 / block-FP8 use the native grouped-GEMM path by default.
 NATIVE_MXFP8_ENV = "VLLM_XPU_FUSED_MOE_NATIVE_MXFP8"
@@ -245,8 +246,7 @@ def _to_xe3_layout(weight, scales):
     return weight, scales
 
 
-# Xe3 grouped GEMM kernel dtype of each recipe (see _infer_recipe); int4 has no
-# Xe3 kernel.
+# Xe3 DPAS recipes (see _infer_recipe). INT4 stays packed along K.
 _XE3_RECIPE_DTYPES = {
     "fp8": "fp8_tensor",
     "fp8block": "fp8_block",
@@ -256,11 +256,42 @@ _XE3_RECIPE_DTYPES = {
 }
 
 
+def _prepack_int4_fp8(weight, scales):
+    """Interleave 16 output channels per K group for Xe3 FP8 DPAS."""
+    e, n, half_k = weight.shape
+    # Each 32-weight slice occupies 16 bytes. Flipping the sign bit of
+    # both nibbles subtracts the checkpoint zero point (8) modulo 16.
+    blocks = weight.reshape(e, n // 16, 16, half_k // 16, 16).transpose(2, 3)
+    packed = torch.empty(blocks.shape, device=weight.device, dtype=torch.uint8)
+    torch.bitwise_xor(blocks, 0x88, out=packed)
+    sw = scales.reshape(e, n // 16, 16, -1).transpose(2, 3).contiguous()
+    return packed.view(torch.int8).view_as(weight), sw.view_as(scales)
+
+
+def _quant_int4_fp8_activation(x):
+    """Quantize routed rows to E4M3 with one FP32 scale per 32 elements."""
+    x = x.contiguous()
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((x.shape[0], x.shape[1] // 32),
+                         dtype=torch.float32, device=x.device)
+    if not x.numel():
+        return q, scales
+    torch.ops._C.per_token_group_fp8_quant(
+        x, q, scales, 32, 1e-10, -448., 448., False, False, False)
+    return q, scales
+
+
 def xe3_grouped_gemm_dtype(input_A, input_A_scale, input_B) -> str:
     """The Xe3 grouped GEMM kernel a call runs, named as
     xe3_grouped_gemm_b_prepack_group takes it. Mirrors the dispatch in
     csrc/xpu/grouped_gemm/xe_3/grouped_gemm.hpp."""
     a_dtype = input_A.dtype
+    # implement_zp packs two signed INT4 weights per int8 byte.
+    # TODO(W8A16): Pass the weight format from the quantization config to
+    # _infer_recipe, this helper and both GEMM ops. Packed INT4 and native
+    # INT8 share a storage dtype, and their shapes can overlap across layouts.
+    if input_B.dtype == torch.int8:
+        return "int4_fp8" if a_dtype == torch.float8_e4m3fn else "int4"
     if a_dtype == torch.bfloat16:
         return "bf16"
     if a_dtype == torch.float16:
@@ -297,7 +328,8 @@ def _place_e2m1_for_e4m3(packed):
 
 def xe3_grouped_gemm_b_prepack_group(dtype: str) -> int:
     """K atoms per prepack group the Xe3 grouped GEMM expects for `dtype`'s
-    weights, 0 when it reads them unpacked."""
+    weights, 0 when no generic B register image is needed. Xe3 INT4 uses
+    a separate joint weight and scale layout in _prepack_int4_fp8."""
     return int(torch.ops._xpu_C.xe3_grouped_gemm_b_prepack_group(dtype))
 
 
@@ -518,10 +550,13 @@ class XpuFusedMoe:
         # the Python side below.
         self._uses_xe2 = _uses_xe2_grouped_gemm(w13)
 
-        self.b_prepacked = getattr(w13, "xpu_b_prepacked", False)
-
+        # Decide once, before prepacking. Both projections and the routing
+        # step must agree on the activation format for this layer.
+        self._int4_fp8 = (self.recipe == "int4" and not self._uses_xe2
+                          and _is_env_enabled(INT4_USE_FP8_ENV))
         self.w13 = w13
         self.w2 = w2
+        self._update_prepack_state()
 
         if self.recipe == "bf16":
             self.gemm1_wei_scales = None
@@ -611,6 +646,13 @@ class XpuFusedMoe:
         self.local_experts_num = self.num_experts
         self.scheduler=_get_grouped_gemm_scheduler()
 
+    def _update_prepack_state(self) -> None:
+        self.b_prepacked = getattr(self.w13, "xpu_b_prepacked", False)
+        if self.recipe == "int4" and self.b_prepacked and not self._int4_fp8:
+            raise ValueError(
+                "INT4 weights prepacked for FP8 cannot run W4A16. "
+                "Reload the checkpoint after changing VLLM_XPU_INT4_USE_FP8.")
+
     def _update_inter_size(self) -> None:
         # 4bits support [E, N, K]
         # other types [E, K, N]
@@ -637,7 +679,18 @@ class XpuFusedMoe:
         directly, so this is a no-op when ``self._use_ref`` is True.
         """
         if not self._use_ref and not hasattr(self.w13, "xpu_fused_moe"):
-            if self.recipe == "int4":
+            if (self._int4_fp8
+                    and self.w13.dtype == self.w2.dtype == torch.uint8
+                    and self.w13.shape[-1] % 16 == 0
+                    and self.inter_size % 32 == 0
+                    and self.w2.shape[-2] % 16 == 0):
+                # Pack the scales together with their corresponding weights.
+                self.w13.data, self.gemm1_wei_scales.data = _prepack_int4_fp8(
+                    self.w13, self.gemm1_wei_scales)
+                self.w2.data, self.gemm2_wei_scales.data = _prepack_int4_fp8(
+                    self.w2, self.gemm2_wei_scales)
+                self.w13.xpu_b_prepacked = True
+            elif self.recipe == "int4":
                 # change u4 to s4 to avoid zero point in gemm kernel
                 # The buffer must be int8: the grouped GEMM detects packed
                 # int4 weights via `B_dtype == at::kChar` (see
@@ -681,7 +734,7 @@ class XpuFusedMoe:
 
             assert self.w13.is_contiguous() and self.w2.is_contiguous()
 
-        self.b_prepacked = getattr(self.w13, "xpu_b_prepacked", False)
+        self._update_prepack_state()
         self._update_inter_size()
 
     def apply(
@@ -745,7 +798,31 @@ class XpuFusedMoe:
         return None if finalize else result
 
     def _resolve_runtime_recipe(self, hidden_states, a1q_scale) -> str:
-        """Resolve the recipe from runtime input dtypes for MXFP4 weights."""
+        """Validate Xe3 INT4 inputs and resolve the MXFP4 activation type."""
+        if self.recipe == "int4" and not self._uses_xe2:
+            rows, k = hidden_states.shape
+            if k % 32 or self.inter_size % 32:
+                raise ValueError(
+                    "Xe3 INT4 requires hidden and intermediate sizes "
+                    "divisible by 32")
+            if hidden_states.dtype == torch.float8_e4m3fn:
+                if (a1q_scale is None or a1q_scale.dtype != torch.float32
+                        or a1q_scale.shape != (rows, k // 32)
+                        or a1q_scale.device != hidden_states.device
+                        or not a1q_scale.is_contiguous()):
+                    raise ValueError(
+                        "Xe3 INT4 E4M3 inputs require contiguous FP32 "
+                        f"a1q_scale of shape [{rows}, {k // 32}] on the "
+                        "input device (one scale per 32 values). "
+                        "Per-tensor scales are unsupported.")
+                if not self._int4_fp8:
+                    raise ValueError(
+                        "E4M3 inputs require VLLM_XPU_INT4_USE_FP8=1")
+            elif (hidden_states.dtype not in (torch.bfloat16, torch.float16)
+                  or a1q_scale is not None):
+                raise ValueError(
+                    "Xe3 INT4 expects BF16 or FP16 without activation "
+                    "scales, or E4M3 with per-group scales.")
         if (self.w13.dtype == torch.float4_e2m1fn_x2
                 and a1q_scale is not None):
             if hidden_states.dtype == torch.float8_e4m3fn:
@@ -956,6 +1033,7 @@ class XpuFusedMoe:
         num_tokens,
         gemm2_act_scale=None,
         expert_plan=None,
+        expert_plan_ready=False,
     ):
         gemm_hidden_size = output.shape[-1]
         torch.ops._xpu_C.cutlass_grouped_gemm_w2_interface(
@@ -972,7 +1050,8 @@ class XpuFusedMoe:
             scheduler=self.scheduler,
             num_tokens=num_tokens,
             b_prepacked=self.b_prepacked,
-            expert_plan=expert_plan)
+            expert_plan=expert_plan,
+            expert_plan_ready=expert_plan_ready)
 
     def apply_experts(
         self,
@@ -1037,6 +1116,23 @@ class XpuFusedMoe:
             expert_plan = torch.empty((4 * (self.num_experts + 1), ),
                                       dtype=torch.int32,
                                       device=remapped_hidden_states.device)
+
+        # INT4 uses a tile map distinct from the MXFP4 decode plan. Both
+        # projections have the same routed rows and tile height.
+        share_int4_plan = recipe == "int4" and not self._uses_xe2
+        if share_int4_plan:
+            fp8 = self._int4_fp8
+            experts = self.num_experts
+            if num_moe_inputs < ((experts + 1) // 2 if fp8 else experts):
+                tile = 1
+            elif num_moe_inputs < (3 if fp8 else 4) * experts:
+                tile = 4
+            else:
+                tile = 16
+            tiles = (num_moe_inputs + (tile - 1) * self.num_experts) // tile
+            expert_plan = torch.empty((tiles, 3), dtype=torch.int64,
+                                      device=remapped_hidden_states.device)
+            plan_from_remap = False
 
         # The grouped-GEMM writes ptr_D as its policy ElementOutput, so the
         # scratch buffers must match that dtype rather than the caller's
@@ -1172,6 +1268,10 @@ class XpuFusedMoe:
             gemm1_output = torch.empty((num_moe_inputs, 2 * self.inter_size),
                                        dtype=gemm_output_dtype,
                                        device=output.device)
+            if (self._int4_fp8
+                    and remapped_hidden_states.dtype != torch.float8_e4m3fn):
+                remapped_hidden_states, gemm1_act_scale = (
+                    _quant_int4_fp8_activation(remapped_hidden_states))
             self.forward_gemm_l1(
                 gemm1_output=gemm1_output,
                 remapped_hidden_states=remapped_hidden_states,
@@ -1188,7 +1288,7 @@ class XpuFusedMoe:
             act_output, gemm2_act_scale = self.forward_act_quant(
                 gemm1_output=gemm1_output,
                 rows_per_expert=rows_per_expert,
-                act_quant=act_quant,
+                act_quant=act_quant and not self._int4_fp8,
                 a2_scale=a2_scale,
                 expert_scale_desc=expert_scale_desc,
                 padded_scale_rows=padded_scale_rows,
@@ -1200,13 +1300,18 @@ class XpuFusedMoe:
                         torch.empty((num_moe_inputs, gemm_hidden_size),
                                     dtype=gemm_output_dtype,
                                     device=output.device))
+        gemm2_input = act_output
+        if self._int4_fp8:
+            gemm2_input, gemm2_act_scale = _quant_int4_fp8_activation(
+                act_output)
         self.forward_gemm_l2(
             output=gemm2_output,
-            act_output=act_output,
+            act_output=gemm2_input,
             rows_per_expert=rows_per_expert,
             num_tokens=num_tokens,
             gemm2_act_scale=gemm2_act_scale,
             expert_plan=expert_plan,
+            expert_plan_ready=share_int4_plan,
         )
 
         if output_hook is not None:
@@ -1230,6 +1335,13 @@ class XpuFusedMoe:
     ):
         num_rows, hidden_size = hidden_states.shape
         num_moe_inputs = self.n_experts_per_token * num_rows
+        # Quantize each source token once. Remap fans out both the E4M3
+        # values and their FP32 scales, avoiding top-k redundant reductions.
+        if (self._int4_fp8 and self.n_experts_per_token > 1
+                and a1q_scale is None
+                and hidden_states.dtype in (torch.bfloat16, torch.float16)
+                and hidden_size % 32 == 0 and self.inter_size % 32 == 0):
+            hidden_states, a1q_scale = _quant_int4_fp8_activation(hidden_states)
         act_quant = a1q_scale is not None
         # Per-tensor fp8 uses a single global scalar that is invariant under
         # the row permutation/duplication, so it is passed straight through

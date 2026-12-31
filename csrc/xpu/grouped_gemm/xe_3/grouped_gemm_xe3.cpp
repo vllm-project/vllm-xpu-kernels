@@ -53,6 +53,30 @@ torch::Tensor cutlass_grouped_gemm_xe3(
     bool w2,
     const c10::optional<at::Tensor>& expert_plan,
     bool expert_plan_ready) {
+  // INT4 consumes the original per-expert bias and packed [E, N, K/2]
+  // weights. Dispatch before expanding bias or selecting a DPAS policy.
+  // TODO(W8A16): Dispatch on the explicit weight format from both GEMM ops.
+  // Reserve this path for packed INT4 and validate each format separately.
+  if (ptr_B.scalar_type() == at::kChar) {
+    TORCH_CHECK(ptr_B_scale, "INT4 requires weight scales");
+    TORCH_CHECK(
+        ptr_A_scale.has_value() == (ptr_A.scalar_type() == at::kFloat8_e4m3fn),
+        "INT4 expects activation scales only for E4M3 inputs");
+    return gpu::cutlass_kernel::grouped_gemm::run_int4(
+        ptr_A,
+        ptr_A_scale,
+        ptr_B,
+        *ptr_B_scale,
+        ptr_bias,
+        ptr_D,
+        rows_per_expert,
+        N,
+        K,
+        num_experts,
+        expert_plan,
+        expert_plan_ready,
+        b_prepacked);
+  }
   auto ptr_bias_ = ptr_bias;
   if (ptr_bias.has_value()) {
     ptr_bias_ = expand_bias_to_rows(*ptr_bias, rows_per_expert, ptr_A.size(0));
