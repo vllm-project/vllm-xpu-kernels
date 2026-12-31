@@ -598,3 +598,32 @@ def test_int4_shares_tile_plan_between_projections(monkeypatch, m, tiles):
         assert kw["ptr_A"].dtype == torch.float8_e4m3fn
         assert kw["ptr_A_scale"].dtype == torch.float32
         assert kw["ptr_A_scale"].shape == (m, kw["K"] // 32)
+
+
+@pytest.mark.parametrize("topk", [1, 2, 8])
+def test_int4_fp8_quantizes_source_tokens_once(monkeypatch, topk):
+    moe = _make_moe(recipe="int4", num_experts=8, n_experts_per_token=topk)
+    quant, remap, first = MagicMock(), MagicMock(), MagicMock()
+    monkeypatch.setattr(torch.ops._C, "per_token_group_fp8_quant", quant,
+                        raising=False)
+    monkeypatch.setattr(torch.ops._moe_C, "remap_hidden_states", remap,
+                        raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_interface",
+                        first, raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "cutlass_grouped_gemm_w2_interface",
+                        MagicMock(), raising=False)
+    x = torch.ones(3, 32, dtype=torch.bfloat16)
+    ids = torch.zeros(3, topk, dtype=torch.int32)
+    moe._apply_kernel(torch.empty_like(x), x, torch.ones(3, topk), ids,
+                      finalize=False)
+    assert [call.args[0].shape for call in quant.call_args_list] == [
+        (3, 32), (3 * topk, 64)
+    ]
+    routed = remap.call_args.kwargs
+    if topk > 1:
+        assert routed["hidden_states"].dtype == torch.float8_e4m3fn
+        assert routed["hidden_states_scales"].shape == (3, 1)
+        assert first.call_args.kwargs["ptr_A_scale"] is routed[
+            "remapped_hidden_states_scales"]
+    else:
+        assert routed["hidden_states"] is x

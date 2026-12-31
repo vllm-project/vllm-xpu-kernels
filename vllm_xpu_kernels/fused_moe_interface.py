@@ -1085,18 +1085,16 @@ class XpuFusedMoe:
         # INT4 uses a tile map distinct from the MXFP4 decode plan. Both
         # projections have the same routed rows and tile height.
         share_int4_plan = recipe == "int4" and not self._uses_xe2
-        # Keep the checkpoint recipe and high-precision activation function.
-        # Quantize both GEMM inputs for decode and prefill.
-        int4_fp8 = (share_int4_plan and not act_quant
-                    and gemm_hidden_size % 32 == 0
+        # apply() can already supply quantized rows. Direct apply_experts()
+        # callers may still supply high-precision activations.
+        int4_fp8 = (share_int4_plan and gemm_hidden_size % 32 == 0
                     and self.inter_size % 32 == 0
-                    and remapped_hidden_states.dtype in (torch.bfloat16,
-                                                         torch.float16))
+                    and (remapped_hidden_states.dtype == torch.float8_e4m3fn
+                         or (not act_quant and remapped_hidden_states.dtype
+                             in (torch.bfloat16, torch.float16))))
 
         if share_int4_plan:
-            # Match run_int4 for both projections, including supplied FP8 A.
-            fp8 = (int4_fp8 or
-                   remapped_hidden_states.dtype == torch.float8_e4m3fn)
+            fp8 = int4_fp8
             experts = self.num_experts
             if num_moe_inputs < ((experts + 1) // 2 if fp8 else experts):
                 tile = 1
@@ -1243,7 +1241,8 @@ class XpuFusedMoe:
             gemm1_output = torch.empty((num_moe_inputs, 2 * self.inter_size),
                                        dtype=gemm_output_dtype,
                                        device=output.device)
-            if int4_fp8:
+            if (int4_fp8
+                    and remapped_hidden_states.dtype != torch.float8_e4m3fn):
                 remapped_hidden_states, gemm1_act_scale = (
                     _quant_int4_fp8_activation(remapped_hidden_states))
             self.forward_gemm_l1(
@@ -1262,7 +1261,7 @@ class XpuFusedMoe:
             act_output, gemm2_act_scale = self.forward_act_quant(
                 gemm1_output=gemm1_output,
                 rows_per_expert=rows_per_expert,
-                act_quant=act_quant,
+                act_quant=act_quant and not int4_fp8,
                 a2_scale=a2_scale,
                 expert_scale_desc=expert_scale_desc,
                 padded_scale_rows=padded_scale_rows,
@@ -1309,6 +1308,13 @@ class XpuFusedMoe:
     ):
         num_rows, hidden_size = hidden_states.shape
         num_moe_inputs = self.n_experts_per_token * num_rows
+        # Quantize each source token once. Remap fans out both the E4M3
+        # values and their FP32 scales, avoiding top-k redundant reductions.
+        if (self.recipe == "int4" and not self._uses_xe2
+                and self.n_experts_per_token > 1 and a1q_scale is None
+                and hidden_states.dtype in (torch.bfloat16, torch.float16)
+                and hidden_size % 32 == 0 and self.inter_size % 32 == 0):
+            hidden_states, a1q_scale = _quant_int4_fp8_activation(hidden_states)
         act_quant = a1q_scale is not None
         # Per-tensor fp8 uses a single global scalar that is invariant under
         # the row permutation/duplication, so it is passed straight through

@@ -314,3 +314,21 @@ def test_int4_fp8_prepack_matches_original(dtype, group_size, m):
         return out
 
     assert torch.equal(run(original, scales, False), run(packed, sw, True))
+
+
+def test_int4_fp8_all_packed_bytes():
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    # Identity input exposes each decoded nibble, including both signs and
+    # all adjacent pairs, without rounding from scales or summation.
+    b = torch.arange(-128, 128, dtype=torch.int8).reshape(1, 16, 16)
+    lo = (b << 4) >> 4
+    hi = b >> 4
+    expected = torch.stack((lo, hi), dim=-1).reshape(16, 32).T
+    a = torch.eye(32).to(torch.float8_e4m3fn).xpu()
+    sx = torch.ones(32, 1, device="xpu")
+    out = torch.empty(32, 16, device="xpu", dtype=torch.bfloat16)
+    counts = torch.tensor([32], device="xpu", dtype=torch.int32)
+    torch.ops._xpu_C.cutlass_grouped_gemm_interface(
+        a, sx, b.xpu(), out.new_ones((1, 16, 1)), None, out, counts, 16, 32, 1)
+    assert torch.equal(out.cpu(), expected.bfloat16())

@@ -6,12 +6,21 @@
 
 namespace gpu::cutlass_kernel::grouped_gemm {
 namespace {
-// Signed INT4 codes 0..7, -8..-1 are all exact E4M3 values.
-inline uint8_t int4_to_e4m3(unsigned nibble) {
-  // Pack the lookup table into two immediate values for register shifts.
-  const uint64_t table =
-      nibble < 8 ? 0x4e4c4a4844403800ULL : 0xb8c0c4c8caccced0ULL;
-  return static_cast<uint8_t>(table >> (8 * (nibble & 7)));
+// Decode four signed INT4 values in parallel, one low nibble per byte.
+// All magnitudes are <= 8, so byte sums below never carry into a neighbor.
+inline uint32_t int4x4_to_e4m3(uint32_t packed) {
+  constexpr uint32_t ones = 0x01010101u;
+  const uint32_t codes = packed & 0x0f0f0f0fu;
+  const uint32_t sign = (codes >> 3) & ones;
+  const uint32_t mag = (codes ^ (sign * 15)) + sign;
+
+  // Adding (16 - threshold) sets bit 4 for magnitudes >= threshold.
+  // Expand those bits to byte masks and encode the three E4M3 ranges:
+  // 0,1 -> 0x00,0x38; 2,3 -> 0x40,0x44; 4..8 -> 0x48..0x50.
+  const uint32_t ge4 = (((mag + 12 * ones) >> 4) & ones) * 255;
+  const uint32_t ge2 = (((mag + 14 * ones) >> 4) & ones) * 255;
+  return (sign << 7) | (ge4 & (0x40404040u + (mag << 1))) |
+         (~ge4 & ge2 & (0x38383838u + (mag << 2))) | ((~ge2 & mag) * 0x38);
 }
 
 template <typename T, int Tile, bool GroupSize32, bool SplitK, bool Prepacked>
@@ -79,9 +88,13 @@ void int4_fp8(
                 uint32_t packed;
                 __builtin_memcpy(&packed, w + offset, sizeof(packed));
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                  const auto bits = int4_to_e4m3((packed >> (j * 4)) & 15);
-                  b[4 * j + h] = sycl::bit_cast<Operand>(bits);
+                for (int p = 0; p < 2; ++p) {
+                  const uint32_t bits = int4x4_to_e4m3(packed >> (4 * p));
+#pragma unroll
+                  for (int j = 0; j < 4; ++j) {
+                    const auto value = static_cast<uint8_t>(bits >> (8 * j));
+                    b[4 * (2 * j + p) + h] = sycl::bit_cast<Operand>(value);
+                  }
                 }
               }
               const int64_t wg = GroupSize32 ? g : g / groups_per_scale;
