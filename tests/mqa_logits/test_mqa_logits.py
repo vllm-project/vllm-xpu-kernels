@@ -7,6 +7,10 @@ import torch
 import vllm_xpu_kernels._xpu_C  # noqa: F401
 from tests.utils import run_with_xpu_graph
 
+pytestmark = pytest.mark.skipif(
+    not hasattr(torch.ops._xpu_C, "fp8_mqa_logits"),
+    reason="MQA logits kernels not built")
+
 DEVICES = ["xpu:0"]
 
 
