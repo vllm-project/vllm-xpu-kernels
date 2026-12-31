@@ -108,13 +108,18 @@ def test_int4_xe3_count_bounds(counts, expected, fp8):
 
 
 @pytest.mark.parametrize("tokens", [1, 3, 9, 16])
-def test_int4_xe3_fused_moe(tokens):
+@pytest.mark.parametrize("fp8", [False, True])
+def test_int4_xe3_fused_moe(monkeypatch, tokens, fp8):
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
     if not torch.ops._xpu_C.is_xe3p_arch():
         pytest.skip("requires Xe3P")
     torch.manual_seed(92)
     dtype = torch.bfloat16
+    if fp8:
+        monkeypatch.setenv("VLLM_XPU_INT4_USE_FP8", "1")
+    else:
+        monkeypatch.delenv("VLLM_XPU_INT4_USE_FP8", raising=False)
     experts, hidden, inter = 4, 256, 128
 
     def checkpoint(n, k):
@@ -128,12 +133,20 @@ def test_int4_xe3_fused_moe(tokens):
     w2, s2, ref2 = checkpoint(hidden, inter)
     moe = XpuFusedMoe(w13, s13, None, w2, s2, None, 2, "silu", experts)
     moe.prepack_weights()
-    assert not moe._use_ref and not moe._uses_xe2 and moe.b_prepacked
+    assert not moe._use_ref and not moe._uses_xe2
+    assert moe.b_prepacked is fp8
     assert w13.dtype == w2.dtype == torch.int8
     # A second wrapper must reuse both the packed weights and their scales.
     moe = XpuFusedMoe(w13, s13, None, w2, s2, None, 2, "silu", experts)
-    assert moe.b_prepacked
+    assert moe.b_prepacked is fp8
     moe.prepack_weights()
+    # The existing layer keeps its precision when the environment changes.
+    if fp8:
+        monkeypatch.setenv("VLLM_XPU_INT4_USE_FP8", "0")
+        with pytest.raises(ValueError, match="prepacked for FP8"):
+            XpuFusedMoe(w13, s13, None, w2, s2, None, 2, "silu", experts)
+    else:
+        monkeypatch.setenv("VLLM_XPU_INT4_USE_FP8", "1")
 
     # Skewed top-2 routing with one empty expert.
     ids = torch.tensor([[0, 2], [3, 0], [0, 3]] * 6, dtype=torch.int32)[:tokens]
@@ -143,6 +156,8 @@ def test_int4_xe3_fused_moe(tokens):
     moe.apply(out, x.xpu(), weights.xpu(), ids.xpu())
 
     def activation(v):
+        if not fp8:
+            return v.float()
         groups = v.float().reshape(-1, 32)
         scales = groups.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448.
         q = (groups / scales).clamp(-448, 448).to(torch.float8_e4m3fn)
@@ -209,6 +224,7 @@ def test_int4_xe3_shared_plan(m, tiles, k):
     (2816, 704, 32),
     (128, 256, 64),
     (128, 512, 128),
+    (128, 512, 256),
 ])
 @pytest.mark.parametrize("fp8", [False, True])
 def test_int4_xe3_tiles(dtype, n, k, group_size, fp8):
@@ -286,7 +302,7 @@ def test_int4_fp8_rejects_invalid_input(invalid):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("group_size", [32, 64, 128])
+@pytest.mark.parametrize("group_size", [32, 64, 128, 256])
 @pytest.mark.parametrize("m", [1, 7, 26])
 def test_int4_fp8_prepack_matches_original(dtype, group_size, m):
     from vllm_xpu_kernels.fused_moe_interface import (
@@ -295,7 +311,7 @@ def test_int4_fp8_prepack_matches_original(dtype, group_size, m):
     if not torch.ops._xpu_C.is_xe3p_arch():
         pytest.skip("requires Xe3P")
     torch.manual_seed(92)
-    e, n, k = 4, 48, 384
+    e, n, k = 4, 48, 512
     checkpoint = torch.randint(256, (e, n, k // 2), dtype=torch.uint8,
                                device="xpu")
     scales = torch.rand(e, n, k // group_size, dtype=dtype, device="xpu")
@@ -332,3 +348,49 @@ def test_int4_fp8_all_packed_bytes():
     torch.ops._xpu_C.cutlass_grouped_gemm_interface(
         a, sx, b.xpu(), out.new_ones((1, 16, 1)), None, out, counts, 16, 32, 1)
     assert torch.equal(out.cpu(), expected.bfloat16())
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_int4_ep_graph_replay(monkeypatch, fp8):
+    """Reuse a captured plan while the number of local rows changes."""
+    from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
+
+    if not torch.ops._xpu_C.is_xe3p_arch():
+        pytest.skip("requires Xe3P")
+    monkeypatch.setenv("VLLM_XPU_INT4_USE_FP8", "1" if fp8 else "0")
+    torch.manual_seed(92)
+    e, h, inter = 4, 256, 128
+
+    def checkpoint(n, k):
+        w = torch.randint(256, (e, n, k // 2), dtype=torch.uint8, device="xpu")
+        s = torch.rand(e, n, k // 32, dtype=torch.bfloat16, device="xpu")
+        return w, s / 32
+
+    w13, s13 = checkpoint(2 * inter, h)
+    w2, s2 = checkpoint(h, inter)
+    expert_map = torch.tensor([0, -1, 1, -1, 2, -1, 3, -1],
+                              dtype=torch.int32, device="xpu")
+    moe = XpuFusedMoe(w13, s13, None, w2, s2, None, 2, "silu", e,
+                      ep_size=2, expert_map=expert_map)
+    moe.prepack_weights()
+    local = XpuFusedMoe(w13, s13, None, w2, s2, None, 2, "silu", e)
+    x = torch.randn(17, h, dtype=torch.bfloat16, device="xpu")
+    weights = torch.tensor([[0.75, 0.25]] * len(x), device="xpu")
+    ids = torch.tensor([[0, 2]] * len(x), dtype=torch.int32, device="xpu")
+    out = torch.empty_like(x)
+    ref = torch.empty_like(x)
+    moe.apply(out, x, weights, ids)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        moe.apply(out, x, weights, ids)
+
+    for pair in ([2, 5], [1, 3], [6, 0]):
+        ids.copy_(torch.tensor([pair] * len(x), device="xpu"))
+        graph.replay()
+        # Simulate non-local routes by zeroing their gather weights.
+        mapped = expert_map[ids.long()]
+        local.apply(ref, x, weights * (mapped >= 0), mapped.clamp_min(0))
+        torch.testing.assert_close(out, ref, rtol=0.01, atol=0.01)
+        if pair == [1, 3]:
+            assert torch.count_nonzero(out) == 0

@@ -40,6 +40,10 @@ void int4_fp8(
     int64_t experts,
     int64_t weight_groups) {
   constexpr int Rows = Tile < 8 ? Tile : 8;
+  // Dense tiles load two adjacent E4M3 activations per lane. Match that
+  // order in B by grouping the even and odd K values of each 8-value slice.
+  // Keep the original register order for short, latency-sensitive tiles.
+  constexpr bool PairLoad = Tile == 16;
   using Mma = cute::XE_DPAS_TT<Rows, float, cute::float_e4m3_t>;
   using Operand = std::remove_cvref_t<decltype(typename Mma::AVector{}[0])>;
   const int64_t groups = k / 32;
@@ -70,8 +74,7 @@ void int4_fp8(
             float acc[Height] = {};
             for (int64_t g = part; g < groups; g += parts) {
               typename Mma::BVector b;
-          // Permute K inside each 32-value group for both operands.
-          // VNNI lane l owns a contiguous eight-weight slice (l % 4).
+          // VNNI lane l owns eight weights starting at (l % 4) * 8.
 #pragma unroll
               for (int h = 0; h < 4; ++h) {
                 int64_t offset;
@@ -93,7 +96,8 @@ void int4_fp8(
 #pragma unroll
                   for (int j = 0; j < 4; ++j) {
                     const auto value = static_cast<uint8_t>(bits >> (8 * j));
-                    b[4 * (2 * j + p) + h] = sycl::bit_cast<Operand>(value);
+                    const int slot = PairLoad ? j + 4 * p : 2 * j + p;
+                    b[4 * slot + h] = sycl::bit_cast<Operand>(value);
                   }
                 }
               }
@@ -110,10 +114,21 @@ void int4_fp8(
 #pragma unroll
                 for (int i = 0; i < Rows; ++i) {
                   const int r = block * Rows + i;
-                  const int64_t offset = (row + (r < valid ? r : 0)) * k +
-                                         g * 32 + (lane % 4) * 8 + lane / 4;
-                  a[2 * i] = sycl::bit_cast<Operand>(x[offset]);
-                  a[2 * i + 1] = sycl::bit_cast<Operand>(x[offset + 4]);
+                  const int64_t base =
+                      (row + (r < valid ? r : 0)) * k + g * 32 + (lane % 4) * 8;
+                  if constexpr (PairLoad) {
+                    uint16_t pair;
+                    __builtin_memcpy(
+                        &pair, x + base + 2 * (lane / 4), sizeof(pair));
+                    a[2 * i] =
+                        sycl::bit_cast<Operand>(static_cast<uint8_t>(pair));
+                    a[2 * i + 1] = sycl::bit_cast<Operand>(
+                        static_cast<uint8_t>(pair >> 8));
+                  } else {
+                    a[2 * i] = sycl::bit_cast<Operand>(x[base + lane / 4]);
+                    a[2 * i + 1] =
+                        sycl::bit_cast<Operand>(x[base + lane / 4 + 4]);
+                  }
                 }
                 typename Mma::DVector dot;
                 Mma::fma(dot, a, b);
