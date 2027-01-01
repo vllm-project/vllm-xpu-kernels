@@ -1,9 +1,16 @@
+#include <algorithm>
+#include <limits>
 #include <vector>
 #include "fp4_gemm_w4a4.h"
 #include "fp8_gemm_w8a8.h"
 #include "fp8_gemm_w8a16.h"
 #include "int4_gemm_w4a16.h"
 #include "int4_gemm_w4a8.h"
+#include "mxfp4_gemm_w4a16.h"
+#ifdef VLLM_MXFP4_BMG_AVAILABLE
+  #include "utils.h"
+  #include "xpu/gemv/xe_2/mxfp4_w4a16.h"
+#endif
 
 inline bool is_supported_fp8(at::ScalarType t) {
   return (t == at::ScalarType::Float8_e5m2) ||
@@ -251,6 +258,80 @@ torch::Tensor fp4_gemm(
   // check if nt format
   bool is_nt = B.strides()[B.dim() - 2] == 1;
   oneDNN::dnnl_matmul_w4a4_fp4(result, A, B, is_nt, bias, A_scale, B_scale);
+  return result;
+}
+
+#ifdef VLLM_MXFP4_BMG_AVAILABLE
+namespace {
+bool aligned64(const at::Tensor& t) {
+  return reinterpret_cast<uintptr_t>(t.data_ptr()) % 64 == 0;
+}
+
+bool use_bmg_mxfp4(int64_t m, int64_t n, int64_t k, at::ScalarType dtype) {
+  if (m < 9 || m > 24 || (dtype != at::kHalf && dtype != at::kBFloat16)) {
+    return false;
+  }
+  // Each lane reads a 64-byte line of B, and a group covers 16 columns.
+  if (k % 128 != 0 || n % 16 != 0) return false;
+
+  // Bound dispatch to the dense projection sizes evaluated on G31.
+  // Narrow outputs need a third DPAS tile to win on queued calls.
+  if (k < 4096 || k > 32768) return false;
+  if (n >= 2048 && n <= 4096) return m >= 17;
+  return n >= 8192 && n <= 16384 && k >= 8192;
+}
+}  // namespace
+#endif
+
+torch::Tensor mxfp4_gemm_w4a16(
+    const torch::Tensor& A,
+    const torch::Tensor& B,
+    const torch::Tensor& B_scale,
+    const std::optional<torch::Tensor>& bias) {
+  const at::DeviceGuard device_guard(A.device());
+  TORCH_CHECK(
+      A.dim() == 2 && A.stride(1) == 1, "A must be [M, K] contiguous along K");
+  TORCH_CHECK(
+      is_supported_fp4(B.scalar_type()) && B.dim() == 2 && B.stride(0) == 1,
+      "B must be a [K/2, N] f4_e2m1x2 view of an [N, K/2] tensor");
+  const int64_t K = A.size(1), N = B.size(1);
+  TORCH_CHECK(K == 2 * B.size(0), "K mismatch");
+  TORCH_CHECK(K % 32 == 0, "K must be a multiple of 32, got ", K);
+  TORCH_CHECK(
+      std::max({A.size(0), K, N}) <= std::numeric_limits<int>::max(),
+      "M, N and K must fit in int32");
+  TORCH_CHECK(
+      B_scale.scalar_type() == at::ScalarType::Float8_e8m0fnu &&
+          B_scale.is_contiguous() && B_scale.dim() == 2 &&
+          B_scale.size(0) == K / 32 && B_scale.size(1) == N,
+      "B_scale must be contiguous [K/32, N] e8m0");
+  TORCH_CHECK(
+      !bias.has_value() || bias->is_contiguous(), "bias must be contiguous");
+  torch::Tensor result = at::empty({A.size(0), B.size(1)}, A.options());
+#ifdef VLLM_MXFP4_BMG_AVAILABLE
+  const auto M = A.size(0);
+  const auto dev_id = A.get_device();
+  if (!bias && use_bmg_mxfp4(M, N, K, A.scalar_type()) && A.stride(0) == K &&
+      B.stride(1) == K / 2 && B_scale.stride(0) == N &&
+      B_scale.stride(1) == 1 && aligned64(A) && aligned64(B) &&
+      aligned64(B_scale) && aligned64(result) && A.device() == B.device() &&
+      A.device() == B_scale.device() && vllm::xpu::is_bmg_g31(dev_id)) {
+    vllm::xpu::mxfp4_w4a16_bmg(
+        vllm::xpu::vllmGetQueue(dev_id),
+        A.data_ptr(),
+        static_cast<const uint8_t*>(B.data_ptr()),
+        static_cast<const uint8_t*>(B_scale.data_ptr()),
+        result.data_ptr(),
+        M,
+        N,
+        K,
+        A.scalar_type() == at::kBFloat16);
+    return result;
+  }
+#endif
+  if (A.size(0) > 0) {
+    oneDNN::dnnl_matmul_w4a16_mxfp4(result, A, B, bias, B_scale);
+  }
   return result;
 }
 

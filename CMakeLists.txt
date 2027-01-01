@@ -837,6 +837,27 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
            "${CMAKE_CURRENT_SOURCE_DIR}/csrc/xpu/onednn/onednn_stub.cpp")
       list(APPEND VLLM_EXT_XPU_SRC ${_ONEDNN_SRC})
       include_directories(${ONEDNN_INCLUDE_DIR})
+      # The Xe2 TLA helper also targets PVC. Keep this DPAS translation unit
+      # separate and only ship it for builds that include BMG G31.
+      string(TOLOWER "${AOT_DEVICES}" _all_devices)
+      string(TOLOWER "${XE2_AOT_DEVICES}" _xe2_devices)
+      set(_bmg_g31 "(^|,)[ ]*(intel_gpu_)?bmg([_-]g31([_-]a0)?)?[ ]*(,|$)")
+      if(VLLM_XPU_ENABLE_XE2
+         AND _xe2_devices MATCHES "${_bmg_g31}"
+         AND (NOT _all_devices OR _all_devices MATCHES "${_bmg_g31}"))
+        resolve_sycl_aot_flags("bmg-g31" COMPILE_FLAGS_OUT _bmg_compile
+                               LINK_FLAGS_OUT _bmg_link)
+        add_library(mxfp4_bmg SHARED csrc/xpu/gemv/xe_2/mxfp4_w4a16.cpp)
+        target_compile_features(mxfp4_bmg PRIVATE cxx_std_20)
+        # Keep the FP16 normalization on the dot product. Reassociating 2^14
+        # with an E8M0 scale above 2^113 can turn zero sums into NaNs.
+        target_compile_options(mxfp4_bmg PRIVATE ${SYCL_COMPILE_FLAGS_BASE}
+                                                 -fno-fast-math ${_bmg_compile})
+        target_link_options(mxfp4_bmg PRIVATE ${SYCL_DEVICE_LINK_FLAGS}
+                            ${_bmg_link})
+        install(TARGETS mxfp4_bmg LIBRARY DESTINATION vllm_xpu_kernels
+                                          COMPONENT _xpu_C)
+      endif()
       link_libraries(${ONEDNN_LIBRARY})
     else()
       message(FATAL_ERROR "oneDNN not found!")
@@ -868,6 +889,11 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
     USE_SABI
     3
     WITH_SOABI)
+
+  if(TARGET mxfp4_bmg)
+    target_link_libraries(_xpu_C PRIVATE mxfp4_bmg)
+    target_compile_definitions(_xpu_C PRIVATE VLLM_MXFP4_BMG_AVAILABLE)
+  endif()
 
   link_xe3_companion(_xpu_C inv_rope_asm_xe_3 VLLM_INV_ROPE_ASM_AVAILABLE)
 endif()
